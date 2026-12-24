@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0c0a18" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="GAEM" />
+  <link rel="manifest" href="./manifest.webmanifest?v=__GAEM_BUILD_VER__" />
+  <link rel="apple-touch-icon" href="./icon-192.png?v=__GAEM_BUILD_VER__" />
+  <title>GAEM — Midnight Crypt</title>
+  <link rel="stylesheet" href="./style.css?v=__GAEM_BUILD_VER__" />
+</head>
+<body>
+  <canvas id="gaem-canvas"></canvas>
+  <div id="safe-probe" class="safe-probe" aria-hidden="true"></div>
+
+  <!-- Immediate Boot Loading Overlay (hidden once first world snapshot arrives) -->
+  <div id="boot-loader" class="boot-loader">
+    <div class="boot-card">
+      <div class="boot-title">GAEM</div>
+      <div class="boot-sub">MIDNIGHT CRYPT</div>
+      <div class="boot-bar-wrap">
+        <div id="boot-bar-fill" class="boot-bar-fill"></div>
+      </div>
+      <div id="boot-status" class="boot-status">Downloading Crypt...</div>
+    </div>
+  </div>
+
+  <!-- Top-left HUD + Toolbar Stack (leaves top-right 100% clear for the Rust minimap) -->
+  <div id="hud-left-stack" class="hud-left-stack">
+    <div id="hud-top-left" class="hud-panel">
+      <div class="hud-title-row">
+        <span class="game-logo">GAEM</span>
+        <span id="room-label" class="room-badge">Midnight Crypt</span>
+        <span id="backend-badge" class="backend-badge">...</span>
+      </div>
+      <div class="hp-bar-wrap">
+        <div id="hp-bar-trail" class="hp-bar-trail"></div>
+        <div id="hp-bar-fill" class="hp-bar-fill hp-high"></div>
+        <div id="hp-bar-ward" class="hp-bar-ward"></div>
+        <div class="hp-bar-gloss"></div>
+        <span id="hp-bar-text" class="hp-bar-text">-- / --</span>
+      </div>
+      <div id="party-list" class="party-list"></div>
+      <div id="status-chips" class="status-chips"></div>
+    </div>
+
+    <div id="hud-toolbar" class="hud-toolbar">
+      <button id="btn-menu-toggle" class="icon-btn menu-toggle-btn" title="Menu" aria-expanded="false">☰ MENU</button>
+      <div id="hud-toolbar-items" class="hud-toolbar-items">
+        <button id="btn-cheatsheet" class="icon-btn" title="Spell Guide (Tab)">? SPELLS</button>
+        <button id="btn-hub" class="icon-btn" title="Wizard &amp; Leaderboard">CRYPT</button>
+        <button id="btn-bgm" class="icon-btn" title="Toggle BGM">BGM ON</button>
+        <button id="btn-mute" class="icon-btn" title="Mute Audio">SFX ON</button>
+        <button id="btn-touch-toggle" class="icon-btn" title="Toggle Touch Controls">TOUCH</button>
+        <button id="btn-dpr" class="icon-btn" title="Toggle Retina 2x / Battery 1x Resolution">2× DPR</button>
+        <button id="btn-fps" class="icon-btn" title="Toggle Native ProMotion MAX / 60Hz Cap">MAX FPS</button>
+        <button id="btn-fullscreen" class="icon-btn" title="Fullscreen / iOS Home Screen">FULL</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top-center Boss bar & Summon prompt -->
+  <div id="boss-banner" class="boss-banner hidden">
+    <div class="boss-header">
+      <span>THE RELIQUARY LICH</span>
+      <span id="boss-ward-tag" class="ward-tag">WARDED</span>
+    </div>
+    <div class="boss-bar-wrap">
+      <div id="boss-bar-fill" class="boss-bar-fill"></div>
+    </div>
+  </div>
+
+  <div id="summon-banner" class="summon-banner hidden">
+    <span id="summon-text">STEP ON SUMMON CIRCLE TO BEGIN</span>
+    <div class="summon-bar-wrap"><div id="summon-bar-fill"></div></div>
+  </div>
+
+  <!-- Bottom-center Element Queue & Desktop Keycaps (Colemak/QWERTY physical scan codes) -->
+  <div id="desktop-bar" class="desktop-bar">
+    <div class="elem-slot" data-el="0">
+      <span class="elem-dot el-fire"></span>
+      <span class="elem-name">FIRE</span>
+      <kbd id="key-fire">1/Q</kbd>
+    </div>
+    <div class="elem-slot" data-el="1">
+      <span class="elem-dot el-ice"></span>
+      <span class="elem-name">ICE</span>
+      <kbd id="key-ice">2/E</kbd>
+    </div>
+    <div class="elem-slot" data-el="2">
+      <span class="elem-dot el-shock"></span>
+      <span class="elem-name">SHOCK</span>
+      <kbd id="key-shock">3/R</kbd>
+    </div>
+    <div class="elem-slot" data-el="3">
+      <span class="elem-dot el-shield"></span>
+      <span class="elem-name">SHIELD</span>
+      <kbd id="key-shield">4/F</kbd>
+    </div>
+    <div class="bar-divider"></div>
+    <div class="cast-hint"><kbd>LMB</kbd> Cast</div>
+    <div class="cast-hint"><kbd>SHIFT</kbd> Self</div>
+    <div class="cast-hint"><kbd>RMB/SPC</kbd> Area</div>
+    <div class="cast-hint"><kbd id="key-interact">G</kbd> Use</div>
+    <div class="cast-hint"><kbd id="key-clear">C</kbd> Clr</div>
+    <button id="btn-keymap" class="keymap-btn" title="Toggle displayed keycap legend (physical scan codes always work)">QWERTY</button>
+  </div>
+
+  <!-- Mobile Multi-Touch Overlay (Brawl-Stars Aim-Stick + Curved 4-Element Arc) -->
+  <div id="touch-layer" class="touch-layer hidden">
+    <div id="move-zone" class="move-zone">
+      <div id="move-stick-base" class="stick-base hidden">
+        <div id="move-stick-knob" class="stick-knob"></div>
+      </div>
+    </div>
+
+    <div class="right-controls">
+      <button class="touch-el el-fire" data-el="0" id="t-el-0" aria-label="Fire">
+        <svg class="el-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="currentColor" fill-rule="evenodd" d="M12.7 2.2c.4 2.8-1 4.8-2.4 6.3-.6.7-1.1 1.4-1.2 2.2-.8-.7-1.2-1.8-1.1-3C5.8 9.4 4.5 11.7 4.5 14.3 4.5 18.6 7.8 22 12 22s7.5-3.4 7.5-7.7c0-4.9-3.2-9.4-6.8-12.1zm-.7 16.8c-1.8 0-3.2-1.4-3.2-3.2 0-1.4.8-2.6 2-3.4-.1 1 .5 1.8 1.3 2.2.3-1 .8-1.9 1.6-2.6 1 1 1.5 2.4 1.5 3.8 0 1.8-1.4 3.2-3.2 3.2z"/>
+        </svg>
+        <span class="el-lbl">FIRE</span>
+      </button>
+      <button class="touch-el el-ice" data-el="1" id="t-el-1" aria-label="Ice">
+        <svg class="el-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 2.5v19M3.8 7.25l16.4 9.5M20.2 7.25l-16.4 9.5M9.5 4.8L12 7.2l2.5-2.4M9.5 19.2L12 16.8l2.5 2.4M5 10.6l2.8-.6-.8-2.7M19 13.4l-2.8.6.8 2.7M19 10.6l-2.8-.6.8-2.7M5 13.4l2.8.6-.8 2.7"/>
+        </svg>
+        <span class="el-lbl">ICE</span>
+      </button>
+      <button class="touch-el el-shock" data-el="2" id="t-el-2" aria-label="Zap">
+        <svg class="el-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="currentColor" d="M13.8 2L4.8 13.4h6.1L9.6 22l9.6-12.1h-6.2L13.8 2z"/>
+        </svg>
+        <span class="el-lbl">ZAP</span>
+      </button>
+      <button class="touch-el el-shield" data-el="3" id="t-el-3" aria-label="Shield">
+        <svg class="el-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="currentColor" d="M12 2.2L4.2 5.4v6.1c0 5 3.3 9.4 7.8 10.7 4.5-1.3 7.8-5.7 7.8-10.7V5.4L12 2.2zm0 3.1l4.8 2v4.2c0 3.4-2 6.5-4.8 7.6V5.3z"/>
+        </svg>
+        <span class="el-lbl">SHIELD</span>
+      </button>
+
+      <button class="touch-aux" id="t-self">SELF</button>
+      <button class="touch-aux" id="t-nova">AREA</button>
+      <button class="touch-aux touch-use" id="t-use">USE</button>
+      <button class="touch-aux touch-clear" id="t-clear">CLR</button>
+
+      <div id="cast-stick" class="cast-stick">
+        <div id="cast-stick-aim-line" class="cast-stick-aim-line hidden"></div>
+        <div id="cast-stick-knob" class="cast-stick-knob">CAST</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Collapsible Spell & Alchemy Cheat-Sheet -->
+  <div id="cheatsheet-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>SPELL &amp; ALCHEMY GUIDE</h2>
+        <button class="close-btn" data-close="cheatsheet-modal">X</button>
+      </div>
+      <div class="guide-grid">
+        <div class="guide-sec">
+          <h3>2-STEP CASTING</h3>
+          <p>Queue 1–3 elements (overhead pips), then release via <b>Forward (Cast)</b> (drag/hold for beams &amp; flamethrower; drag back to center on mobile to cancel), <b>Self</b>, or <b>Area</b>. Keyboard uses physical scan codes (Colemak/QWERTY-safe).</p>
+          <h3>KEY COMBOS</h3>
+          <ul>
+            <li><b>Shield (Cast)</b>: <b>Directional Force-Push</b> (launch boulders, casks, prisms &amp; foes where you aim!) / Wall on open floor</li>
+            <li><b>Shield (Area)</b>: <b>360° Kinetic Shove</b> (blast boulders, casks, frozen pals &amp; foes all around!)</li>
+            <li><b>Fire + Fire / FFF</b>: <b>Cluster Mortar</b> (4 bouncing mini-fireballs) / <b>Hellfire Wave</b> (cracks walls!)</li>
+            <li><b>Ice + Ice / III</b>: <b>3-Way Ice Fan</b> (wide ice runway) / <b>Glacial Spike Chain</b></li>
+            <li><b>Fire + Zap (Hold)</b>: Roaring <b>Flamethrower Cone</b></li>
+            <li><b>Zap / Zap+Ice (Hold)</b>: <b>Forked Beam</b> (<b>ZZ</b> chains arcs; refracts off Glass Prisms!)</li>
+            <li><b>Fire + Ice</b>: <b>Steam Geyser</b> (3-way billowing Wet knockback → Zap crits!)</li>
+            <li><b>Shield + Fire</b>: <b>Magma Landmines</b> (3 pulsing mines that detonate on foes!)</li>
+            <li><b>Shield + Zap</b>: <b>Tesla Storm Turret</b> (auto-zaps nearby enemies!)</li>
+            <li><b>Fire + Fire + Zap</b>: <b>Sky Meteor</b> (breaks Cracked Walls &amp; Lich Ward!)</li>
+            <li><b>Ice (Self)</b>: Self-Freeze Bowling! Teammates launch you with Shield</li>
+            <li><b>Shield + Zap + Fire</b>: Instant Revive &bull; <b>Ice + Zap + Shield</b>: Phase Blink</li>
+          </ul>
+        </div>
+        <div class="guide-sec">
+          <h3>EMERGENT ALCHEMY</h3>
+          <ul>
+            <li><b>Ice Floor + Boulder</b>: Slide heavy boulders onto pressure plates or enemies</li>
+            <li><b>Fire into Shield Dome</b>: Cooks into exploding <b>Molten Bell</b></li>
+            <li><b>Shock into Ice Wall</b>: Shatters into homing <b>Storm Shards</b></li>
+            <li><b>Cross 2 Beams</b>: Spawns gravity <b>Rift Singularity</b></li>
+            <li><b>Fire → Ice on Glass Prism</b>: Thermal shatter shrapnel!</li>
+            <li><b>Fire on Bone-Piles</b>: Cremate before Necromancers raise them (sabotages active chants!)</li>
+            <li><b>Reliquary Lich Ward</b>: Crack with sliding Boulders, Oil/Molten blasts, Prism beams, or Rifts</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hub Loadout & Crypt Leaderboard Modal -->
+  <div id="hub-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>MIDNIGHT CRYPT — WIZARD &amp; LEADERBOARD</h2>
+        <button class="close-btn" data-close="hub-modal">X</button>
+      </div>
+      <div class="hub-grid">
+        <div class="hub-col">
+          <h3>WIZARD LOADOUT</h3>
+          <label class="field-label">Display Name
+            <input id="input-name" type="text" maxlength="20" placeholder="Wizard" />
+          </label>
+          <div class="field-label">Robe Palette</div>
+          <div id="robe-picker" class="swatch-row"></div>
+          <div class="field-label">Headgear</div>
+          <div id="hat-picker" class="pill-row"></div>
+          <div class="toggle-row">
+            <label><input type="checkbox" id="toggle-ff" checked /> Friendly Fire (Classic Chaos)</label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-save-loadout" class="primary-btn">SAVE WIZARD</button>
+            <button id="btn-return-hub" class="ghost-btn">RETURN TO HUB</button>
+          </div>
+        </div>
+        <div class="hub-col">
+          <h3>CRYPT MONOLITH (LEADERBOARD)</h3>
+          <div id="leaderboard-table" class="lb-table">Loading...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Relic Draft Modal -->
+  <div id="relic-modal" class="modal hidden">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <h2>CHOOSE A CRYPT RELIC</h2>
+        <span id="relic-timer" class="timer-pill">12s</span>
+      </div>
+      <div id="relic-choices" class="relic-choices"></div>
+    </div>
+  </div>
+
+  <!-- Victory / Game Over Modal -->
+  <div id="end-modal" class="modal hidden">
+    <div class="modal-card narrow center">
+      <h2 id="end-title">CRYPT CLEARED!</h2>
+      <p id="end-subtitle"></p>
+      <div class="btn-row center">
+        <button id="btn-endless" class="primary-btn">DESCEND ENDLESS CRYPT</button>
+        <button id="btn-end-hub" class="ghost-btn">BACK TO CAMPFIRE HUB</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="conn-toast" class="conn-toast hidden">Connecting to Midnight Crypt...</div>
+
+  <script type="module" src="./main.js?v=__GAEM_BUILD_VER__"></script>
+</body>
+</html>

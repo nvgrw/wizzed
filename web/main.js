@@ -1,0 +1,1656 @@
+// Thin web shell for GAEM: mounts pure-Rust WASM (wgpu 3/4 top-down renderer +
+// procedural audio), bridges WebSocket inputs/snapshots, and provides Colemak-safe
+// scan-code keyboard controls + Brawl-Stars-style mobile multi-touch ergonomics.
+
+import init, { GaemWebClient } from "./pkg/gaem_web.js?v=__GAEM_BUILD_VER__";
+
+const ASSET_VER = "__GAEM_BUILD_VER__";
+
+// Fallback metadata (replaced dynamically from GaemWebClient.metadata_json() on boot)
+let ROBES = [
+  { id: "Crimson", hex: "#c62c3e" },
+  { id: "Teal", hex: "#2eaeb2" },
+  { id: "Amethyst", hex: "#984cd6" },
+  { id: "Ochre", hex: "#da9830" },
+  { id: "Emerald", hex: "#38b86c" },
+  { id: "Cobalt", hex: "#4476e2" },
+  { id: "Rose", hex: "#e0609c" },
+  { id: "Bone", hex: "#dad4c6" },
+];
+
+let HATS = [
+  { id: "PointedHood", label: "Hood" },
+  { id: "TinBucket", label: "Tin Bucket" },
+  { id: "SparkCrown", label: "Spark Crown" },
+  { id: "PlagueBeak", label: "Plague Beak" },
+  { id: "JesterCowl", label: "Jester Cowl" },
+];
+
+let ELEMENTS = ["Fire", "Ice", "Shock", "Shield"];
+
+let RELIC_INFO = {
+  SteamDetonator: ["Boilburst Core", "Melting Ice with Fire triggers a Steam blast."],
+  BoneSpark: ["Ashskull Charm", "Cremating bones summons a friendly flaming skull."],
+  PrismSplit: ["Tri-Lens Shard", "Glass Prisms split beams into 3-way fans."],
+  FrostSkates: ["Glaze Greaves", "Faster Ice sliding & +50% Self-Freeze Bowling impact."],
+  MoltenResonance: ["Bellringer Wax", "Molten Bells pull foes in and blast wider."],
+  StaticChain: ["Copper Braid", "Shock arcs jump +2 extra Wet targets."],
+  HeavyShove: ["Ram's Knuckle", "Shield AoE shoves boulders & foes 60% harder."],
+  CursedOvercharge: ["Cracked Halo", "3-element spells +45% dmg; you take +20% dmg."],
+};
+
+const KEYMAP_PRESETS = {
+  QWERTY: { fire: "1/Q", ice: "2/E", shock: "3/R", shield: "4/F", clear: "C", interact: "G" },
+  COLEMAK: { fire: "1/Q", ice: "2/F", shock: "3/P", shield: "4/T", clear: "C", interact: "D" },
+};
+
+let canvas = document.getElementById("gaem-canvas");
+const connToast = document.getElementById("conn-toast");
+const bootLoader = document.getElementById("boot-loader");
+const bootStatus = document.getElementById("boot-status");
+const bootBarFill = document.getElementById("boot-bar-fill");
+
+const isCoarsePointer = () =>
+  window.matchMedia("(pointer: coarse)").matches || "ontouchstart" in window;
+
+let client = null;
+let ws = null;
+let seq = 0;
+let reconnectTimer = null;
+let livenessTimer = null;
+let lastWsMsgMs = 0;
+let firstSnapshotReceived = false;
+let resetTouchSticksFn = null;
+
+// Audio state
+let audioCtx = null;
+let audioInitPending = false;
+let audioReady = false;
+let muted = false;
+let bgmEnabled = true;
+
+let myProfile = { display_name: "Wizard", robe: "Crimson", hat: "PointedHood" };
+let myPlayerId = null;
+let backendLabel = "";
+let toastHideTimer = null;
+
+// Performance / display preferences (auto-upgraded to Retina 2x + MAX ProMotion on WebGPU!)
+let dprCap = 1;
+let fpsCap60 = true;
+
+// Diff cache for HUD DOM updates (prevents Safari style/layout churn on 20Hz snapshots)
+const hudCache = {
+  roomLabel: null,
+  friendlyFire: null,
+  hpWidth: null,
+  hpTier: null,
+  hpWardWidth: null,
+  hpText: null,
+  chipsHtml: "",
+  partyHtml: "",
+  bossVisible: null,
+  bossWidth: null,
+  bossWard: null,
+  summonVisible: null,
+  summonText: null,
+  summonWidth: null,
+  draftKey: "",
+  relicVisible: null,
+  relicTimer: null,
+  endKey: "",
+};
+
+// Physical scan-code state (Colemak / QWERTY / Dvorak layout-agnostic!)
+const keysDown = new Set();
+let keymapMode = "QWERTY";
+let lastInputMode = "mouse"; // "mouse" | "touch"
+
+// World-space aim vectors (orthogonal 3/4 top-down)
+let mouseAimWorld = { x: 1.0, y: 0.0 };
+let mouseLeftDown = false;
+let mousePointerId = null;
+
+// Touch state
+let touchMoveId = null;
+let touchMoveOrigin = { x: 0, y: 0 };
+let touchMoveScreen = { x: 0, y: 0 };
+let castStickId = null;
+let castStickCenter = { x: 0, y: 0 };
+let castStickDragged = false;
+let castStickCanceled = false;
+let castStickDown = false;
+let castStickAimWorld = { x: 1.0, y: 0.0 };
+
+// Ordered discrete actions queue (preserves rapid multi-taps & push/clear/cast ordering)
+const pendingActions = [];
+let lastInputSendMs = 0;
+let lastSentState = { mx: 0, my: 0, ax: 0, ay: 0, down: false };
+
+// Orthogonal 3/4 top-down: screen direction maps 1:1 to world direction (normalized).
+function screenToWorldDir(sx, sy) {
+  const len = Math.hypot(sx, sy);
+  if (len < 1e-5) return null;
+  return { x: sx / len, y: sy / len };
+}
+
+function setBootProgress(pct, text, isError = false) {
+  if (!bootLoader) return;
+  if (bootBarFill) bootBarFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  if (bootStatus) {
+    bootStatus.textContent = text;
+    bootStatus.classList.toggle("error", isError);
+  }
+}
+
+function hideBootLoader() {
+  if (!firstSnapshotReceived) {
+    firstSnapshotReceived = true;
+    if (bootLoader) bootLoader.classList.add("hidden");
+  }
+}
+
+function showToast(msg, autoHideMs = 0) {
+  if (toastHideTimer !== null) {
+    clearTimeout(toastHideTimer);
+    toastHideTimer = null;
+  }
+  if (!msg) {
+    connToast.classList.add("hidden");
+  } else {
+    connToast.textContent = msg;
+    connToast.classList.remove("hidden");
+    if (autoHideMs > 0) {
+      toastHideTimer = setTimeout(() => {
+        toastHideTimer = null;
+        connToast.classList.add("hidden");
+      }, autoHideMs);
+    }
+  }
+}
+
+function sendMsg(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+    return true;
+  }
+  return false;
+}
+
+function loadMetadataFromWasm() {
+  try {
+    let raw = null;
+    if (client && typeof client.metadata_json === "function") {
+      raw = client.metadata_json();
+    } else if (typeof GaemWebClient.metadata_json === "function") {
+      raw = GaemWebClient.metadata_json();
+    }
+    if (!raw) return;
+    const meta = JSON.parse(raw);
+    if (Array.isArray(meta.robes) && meta.robes.length) {
+      ROBES = meta.robes.map((r) => ({ id: r.id, hex: r.hex, name: r.name || r.id }));
+    }
+    if (Array.isArray(meta.hats) && meta.hats.length) {
+      HATS = meta.hats.map((h) => ({ id: h.id, label: h.label || h.id }));
+    }
+    if (Array.isArray(meta.elements) && meta.elements.length) {
+      ELEMENTS = meta.elements.map((e) => e.id);
+    }
+    if (Array.isArray(meta.relics) && meta.relics.length) {
+      const map = {};
+      for (const r of meta.relics) {
+        map[r.id] = [r.name, r.description];
+      }
+      RELIC_INFO = map;
+    }
+  } catch (err) {
+    console.warn("Metadata load fallback:", err);
+  }
+}
+
+async function setupAudioGraph() {
+  if (!audioCtx || audioReady || audioInitPending) return;
+  audioInitPending = true;
+  try {
+    if (audioCtx.sampleRate && client) {
+      client.set_sample_rate(audioCtx.sampleRate);
+    }
+
+    if (audioCtx.audioWorklet && window.isSecureContext) {
+      try {
+        await audioCtx.audioWorklet.addModule(`./audio-worklet.js?v=${ASSET_VER}`);
+        const workletNode = new AudioWorkletNode(audioCtx, "gaem-pcm-processor", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        const fillAndPost = (buf) => {
+          if (client && !document.hidden) {
+            client.render_audio(buf);
+          } else {
+            buf.fill(0);
+          }
+          workletNode.port.postMessage(buf, [buf.buffer]);
+        };
+        workletNode.port.onmessage = (ev) => {
+          const recycled = ev.data;
+          if (recycled instanceof Float32Array) {
+            fillAndPost(recycled);
+          }
+        };
+        workletNode.connect(audioCtx.destination);
+        // Prime 3 zero-GC buffers (~64ms ring at 48kHz)
+        for (let i = 0; i < 3; i++) {
+          fillAndPost(new Float32Array(1024));
+        }
+        audioReady = true;
+        return;
+      } catch (workletErr) {
+        console.warn("AudioWorklet unavailable, using ScriptProcessor fallback:", workletErr);
+      }
+    }
+
+    // Fallback for non-HTTPS local LAN testing
+    const node = audioCtx.createScriptProcessor(2048, 0, 1);
+    node.onaudioprocess = (ev) => {
+      const out = ev.outputBuffer.getChannelData(0);
+      if (client && !document.hidden) {
+        client.render_audio(out);
+      } else {
+        out.fill(0);
+      }
+    };
+    node.connect(audioCtx.destination);
+    audioReady = true;
+  } catch (e) {
+    console.warn("Audio init skipped:", e);
+  } finally {
+    audioInitPending = false;
+  }
+}
+
+function unlockAudio() {
+  if (!client) return;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) {
+      audioCtx = new AC();
+      setupAudioGraph();
+    }
+    if (audioCtx.state !== "running") {
+      audioCtx.resume().catch(() => {});
+    }
+  } catch (e) {
+    console.warn("Audio resume skipped:", e);
+  }
+}
+
+function applyKeycapPreset(mode) {
+  keymapMode = mode === "COLEMAK" ? "COLEMAK" : "QWERTY";
+  const p = KEYMAP_PRESETS[keymapMode];
+  document.getElementById("key-fire").textContent = p.fire;
+  document.getElementById("key-ice").textContent = p.ice;
+  document.getElementById("key-shock").textContent = p.shock;
+  document.getElementById("key-shield").textContent = p.shield;
+  document.getElementById("key-clear").textContent = p.clear;
+  const interactEl = document.getElementById("key-interact");
+  if (interactEl) interactEl.textContent = p.interact;
+  const btn = document.getElementById("btn-keymap");
+  if (btn) btn.textContent = keymapMode;
+}
+
+async function initKeyboardLayoutLabels() {
+  try {
+    const saved = localStorage.getItem("gaem_keymap");
+    if (saved === "COLEMAK" || saved === "QWERTY") {
+      applyKeycapPreset(saved);
+      return;
+    }
+  } catch {}
+
+  try {
+    if (!navigator.keyboard || !navigator.keyboard.getLayoutMap) return;
+    const map = await navigator.keyboard.getLayoutMap();
+    const k = (code, fallback) => (map.get(code) || fallback).toUpperCase();
+    const kE = k("KeyE", "E");
+    const kR = k("KeyR", "R");
+    if (kE === "F" && kR === "P") {
+      applyKeycapPreset("COLEMAK");
+      return;
+    }
+    document.getElementById("key-fire").textContent = `1/${k("KeyQ", "Q")}`;
+    document.getElementById("key-ice").textContent = `2/${kE}`;
+    document.getElementById("key-shock").textContent = `3/${kR}`;
+    document.getElementById("key-shield").textContent = `4/${k("KeyF", "F")}`;
+    document.getElementById("key-clear").textContent = k("KeyC", "C");
+    const interactEl = document.getElementById("key-interact");
+    if (interactEl) interactEl.textContent = k("KeyG", "G");
+  } catch {
+    // Fallback static labels stay as-is
+  }
+}
+
+function isTypingInInput() {
+  const el = document.activeElement;
+  return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA");
+}
+
+function isAnyModalOpen() {
+  return !!document.querySelector(".modal:not(.hidden)");
+}
+
+function clearHeldDesktopInputs() {
+  keysDown.clear();
+  if (mouseLeftDown) {
+    mouseLeftDown = false;
+    mousePointerId = null;
+    flushInput(true);
+  }
+}
+
+function pushAction(action) {
+  if (pendingActions.length >= 8) {
+    pendingActions.shift();
+  }
+  pendingActions.push(action);
+  flushInput(true);
+}
+
+function computeCurrentInput() {
+  // 1. Movement (orthogonal 3/4 top-down 1:1 world space)
+  let mx = 0;
+  let my = 0;
+  let sx = 0;
+  let sy = 0;
+  if (keysDown.has("KeyW") || keysDown.has("ArrowUp")) sy -= 1;
+  if (keysDown.has("KeyS") || keysDown.has("ArrowDown")) sy += 1;
+  if (keysDown.has("KeyA") || keysDown.has("ArrowLeft")) sx -= 1;
+  if (keysDown.has("KeyD") || keysDown.has("ArrowRight")) sx += 1;
+
+  if (sx !== 0 || sy !== 0) {
+    const w = screenToWorldDir(sx, sy);
+    if (w) {
+      mx = w.x;
+      my = w.y;
+    }
+  } else {
+    const tMag = Math.hypot(touchMoveScreen.x, touchMoveScreen.y);
+    if (tMag > 0.08) {
+      const w = screenToWorldDir(touchMoveScreen.x, touchMoveScreen.y);
+      if (w) {
+        const clampedMag = Math.min(1.0, tMag);
+        mx = w.x * clampedMag;
+        my = w.y * clampedMag;
+      }
+    }
+  }
+
+  // 2. Aim (respects lastInputMode so quick-tap touch casts never fall back to mouseAim)
+  const useTouchAim = lastInputMode === "touch" || castStickId !== null;
+  const aim = useTouchAim ? castStickAimWorld : mouseAimWorld;
+  const down = mouseLeftDown || castStickDown;
+
+  return { mx, my, ax: aim.x, ay: aim.y, down };
+}
+
+function syncLocalMotion() {
+  if (!client) return;
+  const { mx, my, ax, ay } = computeCurrentInput();
+  client.set_local_motion(mx, my, ax, ay);
+}
+
+function flushInput(forceImmediate = false) {
+  if (document.hidden && !forceImmediate) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    // Discard stale queued edge actions if disconnected
+    if (pendingActions.length > 0 && (!ws || ws.readyState !== WebSocket.CONNECTING)) {
+      pendingActions.length = 0;
+    }
+    return;
+  }
+
+  const now = performance.now();
+  const cur = computeCurrentInput();
+  if (client) {
+    client.set_local_motion(cur.mx, cur.my, cur.ax, cur.ay);
+  }
+
+  const hasActions = pendingActions.length > 0;
+  const moving = Math.abs(cur.mx) > 0.01 || Math.abs(cur.my) > 0.01;
+  const wasMoving =
+    Math.abs(lastSentState.mx) > 0.01 || Math.abs(lastSentState.my) > 0.01;
+  const startedMoving = moving && !wasMoving;
+  const stoppedMoving = !moving && wasMoving;
+  const moveDirChanged =
+    moving &&
+    wasMoving &&
+    Math.hypot(cur.mx - lastSentState.mx, cur.my - lastSentState.my) > 0.35 &&
+    now - lastInputSendMs >= 20;
+  const downChanged = cur.down !== lastSentState.down;
+  const aimChanged =
+    Math.hypot(cur.ax - lastSentState.ax, cur.ay - lastSentState.ay) > 0.015;
+  const active = moving || cur.down || stoppedMoving || downChanged || aimChanged;
+
+  // Use 45ms (not 50ms) so 60Hz rAF (3 * 16.67ms = 50ms +/- jitter) hits every 20Hz server tick
+  const minInterval = active ? 45 : 250;
+  if (
+    !forceImmediate &&
+    !hasActions &&
+    !startedMoving &&
+    !stoppedMoving &&
+    !moveDirChanged &&
+    !downChanged &&
+    now - lastInputSendMs < minInterval
+  ) {
+    return;
+  }
+
+  const actions = pendingActions.splice(0, pendingActions.length);
+  seq = (seq + 1) >>> 0;
+  lastInputSendMs = now;
+  lastSentState = cur;
+
+  if (client && typeof client.record_sent_input === "function") {
+    client.record_sent_input(seq, cur.mx, cur.my);
+  }
+
+  sendMsg({
+    Input: {
+      seq,
+      move_x: cur.mx,
+      move_y: cur.my,
+      aim_x: cur.ax,
+      aim_y: cur.ay,
+      cast_forward_down: cur.down,
+      actions,
+    },
+  });
+}
+
+function bindDesktopControls() {
+  const keymapBtn = document.getElementById("btn-keymap");
+  if (keymapBtn) {
+    keymapBtn.addEventListener("click", (e) => {
+      e.currentTarget.blur();
+      const next = keymapMode === "QWERTY" ? "COLEMAK" : "QWERTY";
+      applyKeycapPreset(next);
+      try {
+        localStorage.setItem("gaem_keymap", next);
+      } catch {}
+    });
+  }
+
+  window.addEventListener("keydown", (e) => {
+    unlockAudio();
+
+    // Always allow Escape to close modals, even while focused inside a text input
+    if (e.code === "Escape") {
+      if (isTypingInInput()) document.activeElement.blur();
+      document.querySelectorAll(".modal").forEach((m) => m.classList.add("hidden"));
+      return;
+    }
+
+    if (isTypingInInput()) return;
+
+    // Never hijack browser shortcuts (Cmd+R, Ctrl+C, Cmd+W, Alt+Tab, etc.)
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if (e.code === "Tab") {
+      e.preventDefault();
+      document.getElementById("cheatsheet-modal").classList.toggle("hidden");
+      if (isAnyModalOpen()) clearHeldDesktopInputs();
+      return;
+    }
+
+    // Block gameplay keys while any modal overlay is open
+    if (isAnyModalOpen()) return;
+
+    lastInputMode = "mouse";
+    const wasDown = keysDown.has(e.code);
+    keysDown.add(e.code);
+    if (!wasDown) {
+      syncLocalMotion();
+      flushInput(false);
+    }
+
+    if (e.repeat) return;
+
+    // Physical scan codes: identical finger positions on Colemak, QWERTY, Dvorak, etc.
+    if (e.code === "Digit1" || e.code === "KeyQ") pushAction({ Push: "Fire" });
+    else if (e.code === "Digit2" || e.code === "KeyE") pushAction({ Push: "Ice" });
+    else if (e.code === "Digit3" || e.code === "KeyR") pushAction({ Push: "Shock" });
+    else if (e.code === "Digit4" || e.code === "KeyF") pushAction({ Push: "Shield" });
+    else if (e.code === "KeyC") pushAction("Clear");
+    else if (e.code === "ShiftLeft" || e.code === "ShiftRight") pushAction({ Cast: "SelfCast" });
+    else if (e.code === "Space") {
+      e.preventDefault();
+      pushAction({ Cast: "AoE" });
+    } else if (e.code === "KeyG") pushAction("Interact");
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (keysDown.delete(e.code)) {
+      syncLocalMotion();
+      flushInput(false);
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    clearHeldDesktopInputs();
+  });
+
+  const updateMouseAim = (clientX, clientY) => {
+    const rect = canvas.getBoundingClientRect();
+    const dx = clientX - (rect.left + rect.width * 0.5);
+    const dy = clientY - (rect.top + rect.height * 0.5);
+    if (Math.hypot(dx, dy) > 4) {
+      const w = screenToWorldDir(dx, dy);
+      if (w) {
+        mouseAimWorld = w;
+        syncLocalMotion();
+      }
+    }
+  };
+
+  // Use window pointermove filtered to mouse so holding LMB over HUD never freezes beam aim
+  window.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse") return;
+    lastInputMode = "mouse";
+    updateMouseAim(e.clientX, e.clientY);
+  });
+
+  // Filter canvas pointerdown strictly to mouse so iOS Safari taps never synthesize casts
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "mouse") return;
+    if (isAnyModalOpen()) return;
+    unlockAudio();
+    lastInputMode = "mouse";
+    updateMouseAim(e.clientX, e.clientY);
+
+    if (e.button === 0) {
+      mouseLeftDown = true;
+      mousePointerId = e.pointerId;
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {}
+      pushAction({ Cast: "Forward" });
+    } else if (e.button === 1) {
+      e.preventDefault();
+      pushAction({ Cast: "SelfCast" });
+    } else if (e.button === 2) {
+      e.preventDefault();
+      pushAction({ Cast: "AoE" });
+    }
+  });
+
+  const endMouseLeft = (e) => {
+    if (e.pointerType !== "mouse") return;
+    if (mouseLeftDown && (mousePointerId === null || e.pointerId === mousePointerId)) {
+      mouseLeftDown = false;
+      mousePointerId = null;
+      flushInput(true);
+    }
+  };
+  window.addEventListener("pointerup", endMouseLeft);
+  window.addEventListener("pointercancel", endMouseLeft);
+  canvas.addEventListener("lostpointercapture", endMouseLeft);
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  // Clickable desktop element bar slots
+  document.querySelectorAll(".elem-slot").forEach((slot) => {
+    slot.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      unlockAudio();
+      const el = ELEMENTS[Number(slot.dataset.el)];
+      if (el) pushAction({ Push: el });
+    });
+  });
+}
+
+function bindTouchControls() {
+  const touchLayer = document.getElementById("touch-layer");
+  const toggleBtn = document.getElementById("btn-touch-toggle");
+  const isCoarse = isCoarsePointer();
+  if (isCoarse) {
+    touchLayer.classList.remove("hidden");
+    toggleBtn.classList.add("active");
+    lastInputMode = "touch";
+  }
+
+  const resetAllTouchSticks = () => {
+    touchMoveId = null;
+    touchMoveScreen = { x: 0, y: 0 };
+    document.getElementById("move-stick-base").classList.add("hidden");
+
+    castStickId = null;
+    castStickDragged = false;
+    castStickCanceled = false;
+    if (castStickDown) {
+      castStickDown = false;
+      flushInput(true);
+    }
+    const castStick = document.getElementById("cast-stick");
+    const castKnob = document.getElementById("cast-stick-knob");
+    const aimLine = document.getElementById("cast-stick-aim-line");
+    castStick.classList.remove("active", "cancel");
+    castKnob.style.transform = "translate(0px, 0px)";
+    castKnob.textContent = "CAST";
+    aimLine.classList.add("hidden");
+  };
+  resetTouchSticksFn = resetAllTouchSticks;
+
+  toggleBtn.addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    const hidden = touchLayer.classList.toggle("hidden");
+    toggleBtn.classList.toggle("active", !hidden);
+    if (hidden) resetAllTouchSticks();
+  });
+
+  // Left floating virtual stick
+  const moveZone = document.getElementById("move-zone");
+  const stickBase = document.getElementById("move-stick-base");
+  const stickKnob = document.getElementById("move-stick-knob");
+  const MAX_R = 44;
+
+  moveZone.addEventListener("pointerdown", (e) => {
+    if (touchMoveId !== null || isAnyModalOpen()) return;
+    unlockAudio();
+    lastInputMode = "touch";
+    e.preventDefault();
+    try {
+      moveZone.setPointerCapture(e.pointerId);
+    } catch {}
+    touchMoveId = e.pointerId;
+    touchMoveOrigin = { x: e.clientX, y: e.clientY };
+    const rect = moveZone.getBoundingClientRect();
+    stickBase.style.left = `${e.clientX - rect.left}px`;
+    stickBase.style.top = `${e.clientY - rect.top}px`;
+    stickBase.classList.remove("hidden");
+    stickKnob.style.transform = "translate(0px, 0px)";
+  });
+
+  moveZone.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== touchMoveId) return;
+    const dx = e.clientX - touchMoveOrigin.x;
+    const dy = e.clientY - touchMoveOrigin.y;
+    const dist = Math.hypot(dx, dy);
+    const clamped = Math.min(dist, MAX_R);
+    const nx = dist > 4 ? dx / dist : 0;
+    const ny = dist > 4 ? dy / dist : 0;
+    touchMoveScreen.x = nx * (clamped / MAX_R);
+    touchMoveScreen.y = ny * (clamped / MAX_R);
+    stickKnob.style.transform = `translate(${nx * clamped}px, ${ny * clamped}px)`;
+    syncLocalMotion();
+    flushInput(false);
+  });
+
+  const endMove = (e) => {
+    if (e.pointerId !== touchMoveId) return;
+    touchMoveId = null;
+    touchMoveScreen.x = 0;
+    touchMoveScreen.y = 0;
+    stickBase.classList.add("hidden");
+    syncLocalMotion();
+    flushInput(true);
+  };
+  moveZone.addEventListener("pointerup", endMove);
+  moveZone.addEventListener("pointercancel", endMove);
+  moveZone.addEventListener("lostpointercapture", endMove);
+
+  // Curved arc 4 element buttons (immediate ordered push!)
+  document.querySelectorAll(".touch-el").forEach((btn) => {
+    btn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      unlockAudio();
+      lastInputMode = "touch";
+      btn.classList.add("pressed");
+      const el = ELEMENTS[Number(btn.dataset.el)];
+      if (el) pushAction({ Push: el });
+    });
+    const clearPress = () => btn.classList.remove("pressed");
+    btn.addEventListener("pointerup", clearPress);
+    btn.addEventListener("pointercancel", clearPress);
+    btn.addEventListener("pointerleave", clearPress);
+  });
+
+  const bindAuxBtn = (id, action) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      unlockAudio();
+      lastInputMode = "touch";
+      el.classList.add("pressed");
+      pushAction(action);
+    });
+    const clearPress = () => el.classList.remove("pressed");
+    el.addEventListener("pointerup", clearPress);
+    el.addEventListener("pointercancel", clearPress);
+    el.addEventListener("pointerleave", clearPress);
+  };
+
+  bindAuxBtn("t-self", { Cast: "SelfCast" });
+  bindAuxBtn("t-nova", { Cast: "AoE" });
+  bindAuxBtn("t-use", "Interact");
+  bindAuxBtn("t-clear", "Clear");
+
+  // Right-bottom Brawl-Stars CAST aim-stick:
+  // - Quick tap (< deadzone): auto-aims along movement vector & fires instant spell
+  // - Drag past deadzone: aims live + streams channeled beams/flamethrower
+  // - Drag back into center: enters red cancel zone (release aborts without firing!)
+  // - pointercancel / lostpointercapture: always aborts cleanly without firing!
+  const castStick = document.getElementById("cast-stick");
+  const castKnob = document.getElementById("cast-stick-knob");
+  const aimLine = document.getElementById("cast-stick-aim-line");
+  const CAST_R = 36;
+  const DEADZONE = 12;
+  const CANCEL_R = 14;
+
+  const resetCastVisual = () => {
+    castStick.classList.remove("active", "cancel");
+    castKnob.style.transform = "translate(0px, 0px)";
+    castKnob.textContent = "CAST";
+    aimLine.classList.add("hidden");
+  };
+
+  castStick.addEventListener("pointerdown", (e) => {
+    if (castStickId !== null || isAnyModalOpen()) return;
+    unlockAudio();
+    lastInputMode = "touch";
+    e.preventDefault();
+    try {
+      castStick.setPointerCapture(e.pointerId);
+    } catch {}
+    castStickId = e.pointerId;
+    const rect = castStick.getBoundingClientRect();
+    castStickCenter = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    castStickDragged = false;
+    castStickCanceled = false;
+    castStickDown = false; // Wait until dragged past deadzone before channeling!
+    castStick.classList.add("active");
+  });
+
+  castStick.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== castStickId) return;
+    const dx = e.clientX - castStickCenter.x;
+    const dy = e.clientY - castStickCenter.y;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist > DEADZONE) {
+      castStickDragged = true;
+      castStickCanceled = false;
+      const sx = dx / dist;
+      const sy = dy / dist;
+      const clamped = Math.min(dist, CAST_R);
+      castKnob.style.transform = `translate(${sx * clamped}px, ${sy * clamped}px)`;
+      castKnob.textContent = "AIM";
+      castStick.classList.remove("cancel");
+
+      const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+      aimLine.style.transform = `rotate(${angleDeg}deg)`;
+      aimLine.classList.remove("hidden");
+
+      const w = screenToWorldDir(sx, sy);
+      if (w) castStickAimWorld = w;
+
+      const wasDown = castStickDown;
+      castStickDown = true;
+      syncLocalMotion();
+      if (!wasDown) flushInput(true);
+    } else if (castStickDragged && dist <= CANCEL_R) {
+      castStickCanceled = true;
+      castKnob.style.transform = "translate(0px, 0px)";
+      castKnob.textContent = "✕";
+      castStick.classList.add("cancel");
+      aimLine.classList.add("hidden");
+      if (castStickDown) {
+        castStickDown = false;
+        flushInput(true);
+      }
+    }
+  });
+
+  const finishCastUp = (e) => {
+    if (e.pointerId !== castStickId) return;
+    const wasDragged = castStickDragged;
+    const wasCanceled = castStickCanceled;
+    castStickId = null;
+    castStickDown = false;
+    castStickDragged = false;
+    castStickCanceled = false;
+    resetCastVisual();
+
+    if (wasCanceled) {
+      flushInput(true);
+      return;
+    }
+
+    if (!wasDragged) {
+      // Quick tap: aim along current movement direction if moving
+      const moveLen = Math.hypot(touchMoveScreen.x, touchMoveScreen.y);
+      if (moveLen > 0.18) {
+        const w = screenToWorldDir(touchMoveScreen.x, touchMoveScreen.y);
+        if (w) castStickAimWorld = w;
+      }
+    }
+
+    // Release aimed instant spell (safe no-op if a channeled beam already emptied the queue)
+    syncLocalMotion();
+    pushAction({ Cast: "Forward" });
+  };
+
+  const abortCast = (e) => {
+    if (e.pointerId !== castStickId) return;
+    castStickId = null;
+    castStickDown = false;
+    castStickDragged = false;
+    castStickCanceled = false;
+    resetCastVisual();
+    flushInput(true);
+  };
+
+  castStick.addEventListener("pointerup", finishCastUp);
+  castStick.addEventListener("pointercancel", abortCast);
+  castStick.addEventListener("lostpointercapture", abortCast);
+}
+
+function buildHubUI() {
+  const robePicker = document.getElementById("robe-picker");
+  robePicker.innerHTML = "";
+  ROBES.forEach((r) => {
+    const b = document.createElement("button");
+    b.className = "swatch";
+    b.style.background = r.hex;
+    b.title = r.name || r.id;
+    b.dataset.robe = r.id;
+    b.onclick = () => {
+      myProfile.robe = r.id;
+      syncHubSelections();
+    };
+    robePicker.appendChild(b);
+  });
+
+  const hatPicker = document.getElementById("hat-picker");
+  hatPicker.innerHTML = "";
+  HATS.forEach((h) => {
+    const b = document.createElement("button");
+    b.className = "pill";
+    b.textContent = h.label;
+    b.dataset.hat = h.id;
+    b.onclick = () => {
+      myProfile.hat = h.id;
+      syncHubSelections();
+    };
+    hatPicker.appendChild(b);
+  });
+
+  // Mobile collapsible menu toggle
+  const toolbar = document.getElementById("hud-toolbar");
+  const menuBtn = document.getElementById("btn-menu-toggle");
+  menuBtn.onclick = (e) => {
+    e.currentTarget.blur();
+    const isOpen = toolbar.classList.toggle("open");
+    menuBtn.setAttribute("aria-expanded", String(isOpen));
+    menuBtn.textContent = isOpen ? "✕ MENU" : "☰ MENU";
+  };
+
+  const closeMobileMenu = () => {
+    toolbar.classList.remove("open");
+    menuBtn.setAttribute("aria-expanded", "false");
+    menuBtn.textContent = "☰ MENU";
+  };
+
+  document.getElementById("btn-save-loadout").onclick = async (e) => {
+    e.currentTarget.blur();
+    const name = document.getElementById("input-name").value.trim() || myProfile.display_name;
+    myProfile.display_name = name;
+    const sentViaWs = sendMsg({
+      SetLoadout: {
+        robe: myProfile.robe,
+        hat: myProfile.hat,
+        display_name: name,
+      },
+    });
+    // Avoid duplicate DB writes when WS is open; only POST as fallback if WS is disconnected
+    if (!sentViaWs) {
+      try {
+        await fetch("./api/profile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ robe: myProfile.robe, hat: myProfile.hat, display_name: name }),
+        });
+      } catch {}
+    }
+    document.getElementById("hub-modal").classList.add("hidden");
+  };
+
+  document.getElementById("toggle-ff").onchange = (e) => {
+    sendMsg({ ToggleFriendlyFire: e.target.checked });
+  };
+
+  document.getElementById("btn-return-hub").onclick = (e) => {
+    e.currentTarget.blur();
+    sendMsg("ReturnToHub");
+    document.getElementById("hub-modal").classList.add("hidden");
+  };
+
+  document.getElementById("btn-endless").onclick = (e) => {
+    e.currentTarget.blur();
+    sendMsg("ContinueEndless");
+    document.getElementById("end-modal").classList.add("hidden");
+  };
+  document.getElementById("btn-end-hub").onclick = (e) => {
+    e.currentTarget.blur();
+    sendMsg("ReturnToHub");
+    document.getElementById("end-modal").classList.add("hidden");
+  };
+
+  document.getElementById("btn-cheatsheet").onclick = (e) => {
+    e.currentTarget.blur();
+    closeMobileMenu();
+    document.getElementById("cheatsheet-modal").classList.toggle("hidden");
+    if (isAnyModalOpen()) clearHeldDesktopInputs();
+  };
+  document.getElementById("btn-hub").onclick = (e) => {
+    e.currentTarget.blur();
+    closeMobileMenu();
+    const modal = document.getElementById("hub-modal");
+    modal.classList.toggle("hidden");
+    if (!modal.classList.contains("hidden")) {
+      clearHeldDesktopInputs();
+      syncHubSelections();
+      refreshLeaderboard();
+    }
+  };
+
+  document.getElementById("btn-mute").onclick = (e) => {
+    e.currentTarget.blur();
+    unlockAudio();
+    muted = !muted;
+    if (client) client.set_muted(muted);
+    e.currentTarget.textContent = muted ? "SFX OFF" : "SFX ON";
+  };
+
+  document.getElementById("btn-bgm").onclick = (e) => {
+    e.currentTarget.blur();
+    unlockAudio();
+    bgmEnabled = !bgmEnabled;
+    if (client) client.set_bgm_enabled(bgmEnabled);
+    e.currentTarget.textContent = bgmEnabled ? "BGM ON" : "BGM OFF";
+  };
+
+  const dprBtn = document.getElementById("btn-dpr");
+  const fpsBtn = document.getElementById("btn-fps");
+  const syncPerfButtons = () => {
+    if (dprBtn) {
+      dprBtn.textContent = dprCap >= 2 ? "2× DPR" : "1× DPR";
+      dprBtn.classList.toggle("active", dprCap >= 2);
+    }
+    if (fpsBtn) {
+      fpsBtn.textContent = fpsCap60 ? "60 FPS" : "MAX FPS";
+      fpsBtn.classList.toggle("active", !fpsCap60);
+    }
+  };
+  syncPerfButtons();
+
+  if (dprBtn) {
+    dprBtn.onclick = (e) => {
+      e.currentTarget.blur();
+      dprCap = dprCap >= 2 ? 1 : 2;
+      try {
+        localStorage.setItem("gaem_dpr_cap", String(dprCap));
+      } catch {}
+      syncPerfButtons();
+      applyResizeNow();
+    };
+  }
+
+  if (fpsBtn) {
+    fpsBtn.onclick = (e) => {
+      e.currentTarget.blur();
+      fpsCap60 = !fpsCap60;
+      try {
+        localStorage.setItem("gaem_fps_cap60", fpsCap60 ? "1" : "0");
+      } catch {}
+      syncPerfButtons();
+    };
+  }
+
+  const fullBtn = document.getElementById("btn-fullscreen");
+  if (fullBtn) {
+    const syncFullBtn = () => {
+      const isFs =
+        !!document.fullscreenElement ||
+        window.navigator.standalone === true ||
+        window.matchMedia("(display-mode: standalone)").matches;
+      fullBtn.classList.toggle("active", isFs);
+      fullBtn.textContent = isFs ? "FULL ON" : "FULL";
+    };
+    syncFullBtn();
+    document.addEventListener("fullscreenchange", syncFullBtn);
+    fullBtn.onclick = (e) => {
+      e.currentTarget.blur();
+      closeMobileMenu();
+      const isStandalone =
+        window.navigator.standalone === true ||
+        window.matchMedia("(display-mode: standalone)").matches;
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      } else if (document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {
+          showToast("iPhone fullscreen: tap Share → Add to Home Screen, then launch GAEM!", 5500);
+        });
+      } else if (isStandalone) {
+        showToast("Already running in fullscreen mode!", 2800);
+      } else {
+        showToast("iPhone fullscreen: tap Share → Add to Home Screen, then launch GAEM!", 5500);
+      }
+    };
+  }
+
+  document.querySelectorAll(".close-btn").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.currentTarget.blur();
+      document.getElementById(btn.dataset.close).classList.add("hidden");
+    };
+  });
+}
+
+function syncHubSelections() {
+  document.getElementById("input-name").value = myProfile.display_name || "Wizard";
+  document.querySelectorAll(".swatch").forEach((el) => {
+    el.classList.toggle("selected", el.dataset.robe === myProfile.robe);
+  });
+  document.querySelectorAll(".pill").forEach((el) => {
+    el.classList.toggle("selected", el.dataset.hat === myProfile.hat);
+  });
+}
+
+async function refreshLeaderboard() {
+  const box = document.getElementById("leaderboard-table");
+  try {
+    const res = await fetch("./api/leaderboard");
+    const rows = await res.json();
+    if (!rows.length) {
+      box.innerHTML = `<div class="lb-row">No runs recorded yet. Step on the Summon Circle!</div>`;
+      return;
+    }
+    box.innerHTML =
+      `<div class="lb-row head"><span>WIZARD</span><span>FLR</span><span>LICH</span><span>FF</span></div>` +
+      rows
+        .map((r) => {
+          const lich = r.stats.fastest_lich_secs != null ? `${r.stats.fastest_lich_secs.toFixed(1)}s` : "—";
+          return `<div class="lb-row">
+            <span>${escapeHtml(r.display_name)}</span>
+            <span>F${r.stats.best_floor}</span>
+            <span>${lich}</span>
+            <span title="Friendly-Fire Kills">${r.stats.friendly_fire_kills}</span>
+          </div>`;
+        })
+        .join("");
+  } catch {
+    box.textContent = "Leaderboard unavailable.";
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function updateHud(data) {
+  if (data.kind === "welcome") {
+    myPlayerId = data.player_id;
+    myProfile = {
+      display_name: data.account.display_name,
+      robe: data.account.robe,
+      hat: data.account.hat,
+    };
+    const ff = !!data.friendly_fire;
+    if (hudCache.friendlyFire !== ff) {
+      hudCache.friendlyFire = ff;
+      document.getElementById("toggle-ff").checked = ff;
+    }
+    syncHubSelections();
+    return;
+  }
+
+  if (data.kind !== "hud") return;
+
+  hideBootLoader();
+
+  if (hudCache.roomLabel !== data.room_label) {
+    hudCache.roomLabel = data.room_label;
+    document.getElementById("room-label").textContent = data.room_label;
+  }
+
+  const ff = !!data.friendly_fire;
+  if (hudCache.friendlyFire !== ff) {
+    hudCache.friendlyFire = ff;
+    document.getElementById("toggle-ff").checked = ff;
+  }
+
+  if (data.local) {
+    const maxHp = Math.max(1, data.local.max_hp);
+    const ratio = Math.max(0, Math.min(1, data.local.hp / maxHp));
+    const pct = ratio * 100;
+    const widthStr = `${pct.toFixed(1)}%`;
+    if (hudCache.hpWidth !== widthStr) {
+      hudCache.hpWidth = widthStr;
+      document.getElementById("hp-bar-fill").style.width = widthStr;
+      document.getElementById("hp-bar-trail").style.width = widthStr;
+    }
+
+    const hpTier = ratio > 0.6 ? "hp-high" : ratio > 0.3 ? "hp-mid" : "hp-low";
+    if (hudCache.hpTier !== hpTier) {
+      hudCache.hpTier = hpTier;
+      const fillEl = document.getElementById("hp-bar-fill");
+      fillEl.classList.remove("hp-high", "hp-mid", "hp-low");
+      fillEl.classList.add(hpTier);
+    }
+
+    const wardHp = Number(data.local.ward_hp) || 0;
+    const wardPct = wardHp > 0.5 ? Math.max(12, Math.min(100, (wardHp / maxHp) * 100)) : 0;
+    const wardWidthStr = `${wardPct.toFixed(1)}%`;
+    if (hudCache.hpWardWidth !== wardWidthStr) {
+      hudCache.hpWardWidth = wardWidthStr;
+      document.getElementById("hp-bar-ward").style.width = wardWidthStr;
+    }
+
+    const hpText = data.local.alive
+      ? `${Math.ceil(data.local.hp)} / ${Math.ceil(maxHp)}`
+      : "DOWN • REVIVE";
+    if (hudCache.hpText !== hpText) {
+      hudCache.hpText = hpText;
+      document.getElementById("hp-bar-text").textContent = hpText;
+    }
+
+    const chips = [];
+    if (data.local.ward_element && data.local.ward_hp > 0) chips.push(`WARD: ${data.local.ward_element}`);
+    if (data.local.self_frozen > 0) chips.push("BOWLING ICE!");
+    if (data.local.status_wet > 0) chips.push("WET");
+    if (data.local.status_burn > 0) chips.push("BURNING");
+    if (data.local.second_wind_ready && data.player_count === 1) chips.push("PHOENIX READY");
+    if (data.local.relics && data.local.relics.length) {
+      chips.push(`RELICS: ${data.local.relics.length}`);
+    }
+    const chipsHtml = chips.map((c) => `<span class="chip">${c}</span>`).join("");
+    if (chipsHtml !== hudCache.chipsHtml) {
+      hudCache.chipsHtml = chipsHtml;
+      document.getElementById("status-chips").innerHTML = chipsHtml;
+    }
+  }
+
+  // Party list (diffed)
+  const partyHtml = (data.players || [])
+    .map((p) => {
+      const tag = p.alive ? `${Math.ceil(p.hp)}HP` : "DOWN";
+      return `<div class="party-row"><span>${escapeHtml(p.name)}${p.id === myPlayerId ? " (you)" : ""}</span><span>${tag}</span></div>`;
+    })
+    .join("");
+  if (partyHtml !== hudCache.partyHtml) {
+    hudCache.partyHtml = partyHtml;
+    document.getElementById("party-list").innerHTML = partyHtml;
+  }
+
+  // Boss banner (diffed)
+  const bossEl = document.getElementById("boss-banner");
+  const showBoss = !!(data.boss && data.boss.hp > 0);
+  if (hudCache.bossVisible !== showBoss) {
+    hudCache.bossVisible = showBoss;
+    bossEl.classList.toggle("hidden", !showBoss);
+  }
+  if (showBoss) {
+    const bw = `${((data.boss.hp / Math.max(1, data.boss.max_hp)) * 100).toFixed(1)}%`;
+    if (hudCache.bossWidth !== bw) {
+      hudCache.bossWidth = bw;
+      document.getElementById("boss-bar-fill").style.width = bw;
+    }
+    const wardText = data.boss.ward_active
+      ? `PHASE ${data.boss.phase} • WARDED`
+      : `PHASE ${data.boss.phase} • EXPOSED!`;
+    if (hudCache.bossWard !== wardText) {
+      hudCache.bossWard = wardText;
+      document.getElementById("boss-ward-tag").textContent = wardText;
+    }
+  }
+
+  // Hub summon banner (diffed)
+  const summonEl = document.getElementById("summon-banner");
+  const showSummon = data.phase === "Hub";
+  if (hudCache.summonVisible !== showSummon) {
+    hudCache.summonVisible = showSummon;
+    summonEl.classList.toggle("hidden", !showSummon);
+  }
+  if (showSummon) {
+    const sText =
+      data.players_on_summon > 0
+        ? `SUMMONING CRYPT... (${data.players_on_summon}/${Math.max(1, data.player_count)})`
+        : "STEP ON THE CENTER SUMMON CIRCLE TO START A RUN";
+    if (hudCache.summonText !== sText) {
+      hudCache.summonText = sText;
+      document.getElementById("summon-text").textContent = sText;
+    }
+    const sw = `${Math.min(100, data.summon_progress * 100).toFixed(1)}%`;
+    if (hudCache.summonWidth !== sw) {
+      hudCache.summonWidth = sw;
+      document.getElementById("summon-bar-fill").style.width = sw;
+    }
+  }
+
+  // Relic draft modal (diffed)
+  const relicModal = document.getElementById("relic-modal");
+  const hasDraft = !!(data.phase && data.phase.RelicDraft);
+  if (hasDraft) {
+    const rd = data.phase.RelicDraft;
+    const alreadyPicked = (rd.picked_by || []).includes(myPlayerId);
+    const showRelic = !alreadyPicked;
+    if (hudCache.relicVisible !== showRelic) {
+      hudCache.relicVisible = showRelic;
+      relicModal.classList.toggle("hidden", !showRelic);
+      if (showRelic) clearHeldDesktopInputs();
+    }
+    if (showRelic) {
+      const timerStr = `${Math.ceil(rd.time_left)}s`;
+      if (hudCache.relicTimer !== timerStr) {
+        hudCache.relicTimer = timerStr;
+        document.getElementById("relic-timer").textContent = timerStr;
+      }
+      const key = rd.choices.join(",");
+      if (key !== hudCache.draftKey) {
+        hudCache.draftKey = key;
+        const wrap = document.getElementById("relic-choices");
+        wrap.innerHTML = "";
+        rd.choices.forEach((rk) => {
+          const [title, desc] = RELIC_INFO[rk] || [rk, ""];
+          const card = document.createElement("button");
+          card.className = "relic-card";
+          card.innerHTML = `<h4>${escapeHtml(title)}</h4><p>${escapeHtml(desc)}</p>`;
+          card.onclick = () => {
+            sendMsg({ PickRelic: rk });
+            hudCache.relicVisible = false;
+            relicModal.classList.add("hidden");
+          };
+          wrap.appendChild(card);
+        });
+      }
+    }
+  } else {
+    if (hudCache.relicVisible !== false) {
+      hudCache.relicVisible = false;
+      relicModal.classList.add("hidden");
+    }
+    hudCache.draftKey = "";
+  }
+
+  // Victory / GameOver modal (diffed)
+  const endModal = document.getElementById("end-modal");
+  if (data.phase && data.phase.Victory) {
+    const v = data.phase.Victory;
+    const key = `V:${v.floor}:${v.seed}`;
+    if (hudCache.endKey !== key) {
+      hudCache.endKey = key;
+      clearHeldDesktopInputs();
+      endModal.classList.remove("hidden");
+      document.getElementById("end-title").textContent = `FLOOR ${v.floor} CLEARED!`;
+      document.getElementById("end-subtitle").textContent = `The Reliquary Lich fell in ${v.clear_secs.toFixed(1)}s (Seed ${v.seed}).`;
+      document.getElementById("btn-endless").classList.remove("hidden");
+    }
+  } else if (data.phase && data.phase.GameOver) {
+    const g = data.phase.GameOver;
+    const key = `G:${g.floor}:${g.rooms_cleared}:${g.seed}`;
+    if (hudCache.endKey !== key) {
+      hudCache.endKey = key;
+      clearHeldDesktopInputs();
+      endModal.classList.remove("hidden");
+      document.getElementById("end-title").textContent = "PARTY WIPED";
+      document.getElementById("end-subtitle").textContent = `Reached Floor ${g.floor}, cleared ${g.rooms_cleared} chambers (Seed ${g.seed}).`;
+      document.getElementById("btn-endless").classList.add("hidden");
+    }
+  } else if (hudCache.endKey !== "") {
+    hudCache.endKey = "";
+    endModal.classList.add("hidden");
+  }
+}
+
+function connectWebSocket() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const basePath = location.pathname.endsWith("/") ? location.pathname : `${location.pathname}/`;
+  const params = new URLSearchParams(location.search);
+  const guest = params.get("guest");
+  const wsUrl = `${proto}//${location.host}${basePath}ws${guest ? `?guest=${encodeURIComponent(guest)}` : ""}`;
+
+  if (!firstSnapshotReceived) {
+    setBootProgress(82, "Connecting to Midnight Crypt...");
+  } else {
+    showToast("Connecting to Midnight Crypt...");
+  }
+
+  ws = new WebSocket(wsUrl);
+
+  ws.onopen = () => {
+    lastWsMsgMs = performance.now();
+    showToast(null);
+    if (!firstSnapshotReceived) {
+      setBootProgress(94, "Entering Midnight Crypt...");
+    }
+    flushInput(true);
+    if (livenessTimer !== null) clearInterval(livenessTimer);
+    livenessTimer = setInterval(() => {
+      if (document.hidden || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const silentMs = performance.now() - lastWsMsgMs;
+      if (silentMs > 16000) {
+        try {
+          ws.close();
+        } catch {}
+      } else if (silentMs > 8000) {
+        sendMsg({ Ping: Date.now() });
+      }
+    }, 4000);
+  };
+
+  ws.onmessage = (ev) => {
+    lastWsMsgMs = performance.now();
+    if (!client) return;
+    try {
+      const hudJson = client.on_server_message(ev.data);
+      if (hudJson) updateHud(JSON.parse(hudJson));
+    } catch (err) {
+      console.error("Message error:", err);
+    }
+  };
+
+  ws.onclose = () => {
+    if (livenessTimer !== null) {
+      clearInterval(livenessTimer);
+      livenessTimer = null;
+    }
+    if (firstSnapshotReceived) {
+      showToast("Disconnected — reconnecting...");
+    } else {
+      setBootProgress(80, "Reconnecting to Midnight Crypt...");
+    }
+    reconnectTimer = setTimeout(connectWebSocket, 1500);
+  };
+}
+
+let resizeRafId = null;
+let lastCanvasW = 0;
+let lastCanvasH = 0;
+
+function formatErr(err) {
+  if (err == null) return "unknown error";
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message || String(err);
+  return String(err);
+}
+
+function replaceCanvasElement() {
+  const fresh = document.createElement("canvas");
+  fresh.id = "gaem-canvas";
+  fresh.width = Math.max(1, lastCanvasW || canvas.width || 1);
+  fresh.height = Math.max(1, lastCanvasH || canvas.height || 1);
+  canvas.replaceWith(fresh);
+  canvas = fresh;
+  return fresh;
+}
+
+async function createClientWithFallback(sampleRate) {
+  const w = Math.max(1, canvas.width);
+  const h = Math.max(1, canvas.height);
+  const hasCreateWithBackend = typeof GaemWebClient.create_with_backend === "function";
+
+  if (!hasCreateWithBackend) {
+    return await GaemWebClient.create(canvas, w, h, sampleRate);
+  }
+
+  let webgpuErr = null;
+  if (typeof navigator !== "undefined" && "gpu" in navigator && navigator.gpu) {
+    try {
+      setBootProgress(58, "Booting WebGPU...");
+      return await GaemWebClient.create_with_backend(canvas, w, h, sampleRate, true);
+    } catch (err) {
+      webgpuErr = err;
+      console.warn("WebGPU init failed, swapping fresh <canvas> for WebGL2:", err);
+      // Replace <canvas> so browser/Safari context lock from WebGPU never blocks WebGL2
+      replaceCanvasElement();
+    }
+  }
+
+  try {
+    setBootProgress(66, "Booting WebGL2...");
+    return await GaemWebClient.create_with_backend(
+      canvas,
+      Math.max(1, canvas.width),
+      Math.max(1, canvas.height),
+      sampleRate,
+      false,
+    );
+  } catch (webglErr) {
+    const detail = webgpuErr
+      ? `WebGPU failed (${formatErr(webgpuErr)}); WebGL2 fallback failed (${formatErr(webglErr)})`
+      : `WebGL2 failed (${formatErr(webglErr)})`;
+    throw new Error(detail);
+  }
+}
+
+function initPerformanceDefaults() {
+  const isWebGpu = backendLabel === "WebGPU";
+  const coarse = isCoarsePointer();
+
+  // Default: Retina 2x + native ProMotion MAX on WebGPU (e.g. iPhone 18 Pro Max) & desktop;
+  // Battery-friendly 1x + 60Hz on coarse WebGL2 fallback. User overrides persist in localStorage.
+  dprCap = isWebGpu || !coarse ? 2 : 1;
+  fpsCap60 = coarse && !isWebGpu;
+
+  try {
+    const savedDpr = localStorage.getItem("gaem_dpr_cap");
+    if (savedDpr === "1" || savedDpr === "2") dprCap = Number(savedDpr);
+    const savedFps = localStorage.getItem("gaem_fps_cap60");
+    if (savedFps === "0" || savedFps === "1") fpsCap60 = savedFps === "1";
+  } catch {}
+}
+
+function syncSafeInsets() {
+  if (!client || typeof client.set_safe_insets !== "function") return;
+  const probe = document.getElementById("safe-probe");
+  if (!probe) return;
+  const cs = getComputedStyle(probe);
+  const cssTop = parseFloat(cs.paddingTop) || 0;
+  const cssRight = parseFloat(cs.paddingRight) || 0;
+  const cssBottom = parseFloat(cs.paddingBottom) || 0;
+  const cssLeft = parseFloat(cs.paddingLeft) || 0;
+  const vw = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 1;
+  const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 1;
+  const scaleX = canvas.width / Math.max(1, vw);
+  const scaleY = canvas.height / Math.max(1, vh);
+  client.set_safe_insets(
+    cssTop * scaleY,
+    cssRight * scaleX,
+    cssBottom * scaleY,
+    cssLeft * scaleX,
+  );
+}
+
+function applyResizeNow() {
+  resizeRafId = null;
+  const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+  const vw = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 320;
+  const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 240;
+  const w = Math.max(1, Math.floor(vw * dpr));
+  const h = Math.max(1, Math.floor(vh * dpr));
+  if (w !== lastCanvasW || h !== lastCanvasH || canvas.width !== w || canvas.height !== h) {
+    lastCanvasW = w;
+    lastCanvasH = h;
+    canvas.width = w;
+    canvas.height = h;
+    if (client) client.resize(w, h);
+  }
+  syncSafeInsets();
+}
+
+function scheduleResize() {
+  if (resizeRafId !== null) return;
+  resizeRafId = requestAnimationFrame(applyResizeNow);
+}
+
+function bindIosZoomGuards() {
+  // Block iOS Safari pinch/double-tap zoom (Safari ignores user-scalable=no in viewport meta).
+  const preventGesture = (e) => e.preventDefault();
+  document.addEventListener("gesturestart", preventGesture, { passive: false });
+  document.addEventListener("gesturechange", preventGesture, { passive: false });
+  document.addEventListener("gestureend", preventGesture, { passive: false });
+
+  document.addEventListener(
+    "dblclick",
+    (e) => {
+      const target = e.target;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      e.preventDefault();
+    },
+    { passive: false },
+  );
+
+  // Rapid sequential double-tap guard on touchend without interfering with single taps or multi-touch sticks.
+  let lastTouchEndMs = 0;
+  let lastTouchEndX = 0;
+  let lastTouchEndY = 0;
+  document.addEventListener(
+    "touchend",
+    (e) => {
+      const target = e.target;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (e.changedTouches.length !== 1) return;
+
+      const t = e.changedTouches[0];
+      const now = performance.now();
+      const dt = now - lastTouchEndMs;
+      const dist = Math.hypot(t.clientX - lastTouchEndX, t.clientY - lastTouchEndY);
+      lastTouchEndMs = now;
+      lastTouchEndX = t.clientX;
+      lastTouchEndY = t.clientY;
+
+      if (dt > 0 && dt < 350 && dist < 48) {
+        e.preventDefault();
+        // Keep rapid double-taps working on click-based HUD/modal buttons without triggering Safari zoom.
+        const btn = target && target.closest ? target.closest("button") : null;
+        if (btn && !btn.classList.contains("touch-el") && !btn.classList.contains("touch-aux")) {
+          btn.click();
+        }
+      }
+    },
+    { passive: false },
+  );
+}
+
+async function main() {
+  bindIosZoomGuards();
+  setBootProgress(20, "Downloading Crypt...");
+  await init({
+    module_or_path: new URL(`./pkg/gaem_web_bg.wasm?v=${ASSET_VER}`, import.meta.url),
+  });
+
+  setBootProgress(55, "Booting GPU...");
+  applyResizeNow();
+
+  const sampleRate = 44100;
+  client = await createClientWithFallback(sampleRate);
+  loadMetadataFromWasm();
+
+  backendLabel = client.backend_name();
+  const badgeEl = document.getElementById("backend-badge");
+  badgeEl.textContent = backendLabel;
+
+  // Upgrade to Retina 2x DPR & native ProMotion refresh immediately when WebGPU is active
+  initPerformanceDefaults();
+  applyResizeNow();
+  syncSafeInsets();
+
+  window.addEventListener("resize", scheduleResize);
+  window.addEventListener("orientationchange", scheduleResize);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", scheduleResize);
+  }
+
+  initKeyboardLayoutLabels();
+  bindDesktopControls();
+  bindTouchControls();
+  buildHubUI();
+  connectWebSocket();
+
+  // Pause rendering, input heartbeat & audio cleanly when tab/app is backgrounded on iOS
+  let rafId = null;
+  let lastDrawTs = 0;
+  let fpsFrames = 0;
+  let fpsStart = performance.now();
+  // When 60Hz cap is active, 11.5ms skips odd 8.33ms ticks on 120Hz ProMotion (-> locked 60Hz)
+  // while NEVER skipping 16.67ms ticks on 60Hz iPhones (eliminates 16ms/33ms judder!).
+  const MIN_CAP60_FRAME_MS = 11.5;
+
+  function loop(now) {
+    rafId = null;
+    if (document.hidden) return;
+    rafId = requestAnimationFrame(loop);
+
+    if (fpsCap60 && lastDrawTs > 0 && now - lastDrawTs < MIN_CAP60_FRAME_MS) {
+      return;
+    }
+
+    const dt = lastDrawTs > 0 ? Math.min(0.05, Math.max(0.001, (now - lastDrawTs) / 1000)) : 1 / 60;
+    lastDrawTs = now;
+
+    // Push live motion every rendered frame before prediction + keep 20Hz network cadence synced
+    syncLocalMotion();
+    flushInput(false);
+    if (client) client.frame(dt);
+
+    fpsFrames += 1;
+    if (now - fpsStart >= 1000) {
+      const fps = Math.round((fpsFrames * 1000) / (now - fpsStart));
+      const text = `${backendLabel} ${fps}fps`;
+      if (badgeEl.textContent !== text) badgeEl.textContent = text;
+      fpsFrames = 0;
+      fpsStart = now;
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      clearHeldDesktopInputs();
+      if (resetTouchSticksFn) resetTouchSticksFn();
+      if (audioCtx && audioCtx.state === "running") {
+        audioCtx.suspend().catch(() => {});
+      }
+    } else {
+      lastDrawTs = 0;
+      fpsFrames = 0;
+      fpsStart = performance.now();
+      scheduleResize();
+      if (audioCtx && audioCtx.state !== "running") {
+        audioCtx.resume().catch(() => {});
+      }
+      if (rafId === null) {
+        rafId = requestAnimationFrame(loop);
+      }
+    }
+  });
+
+  rafId = requestAnimationFrame(loop);
+}
+
+main().catch((err) => {
+  const msg = `Renderer boot error: ${formatErr(err)}`;
+  console.error("Failed to boot GAEM:", err);
+  if (bootLoader) bootLoader.classList.remove("hidden");
+  setBootProgress(100, msg, true);
+  showToast(msg);
+});

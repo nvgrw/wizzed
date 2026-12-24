@@ -1,0 +1,24 @@
+services:
+  gaem:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gaem
+    restart: unless-stopped
+    environment:
+      - GAEM_BIND=0.0.0.0:8080
+      - GAEM_STATIC_DIR=/app/web
+      - GAEM_DB_PATH=/data/gaem.db
+      - GAEM_ALLOW_DEV_AUTH=1
+      - RUST_LOG=gaem_server=info
+    volumes:
+      - gaem-data:/data
+    networks:
+      - vibe-proxy
+
+volumes:
+  gaem-data:
+
+networks:
+  vibe-proxy:
+    external: true

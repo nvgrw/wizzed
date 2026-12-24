@@ -1,0 +1,25 @@
+FROM rust:1-bookworm
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends binaryen && \
+    rm -rf /var/lib/apt/lists/* && \
+    wasm-opt --version
+
+RUN rustup target add wasm32-unknown-unknown
+
+# Install wasm-bindgen-cli pinned to exact crate version 0.2.100 (fast prebuilt binary, cargo fallback)
+RUN ARCH="$(uname -m)" && \
+    if [ "$ARCH" = "x86_64" ]; then WB_ARCH="x86_64-unknown-linux-musl"; \
+    elif [ "$ARCH" = "aarch64" ]; then WB_ARCH="aarch64-unknown-linux-musl"; \
+    else WB_ARCH=""; fi && \
+    if [ -n "$WB_ARCH" ] && curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.100/wasm-bindgen-0.2.100-${WB_ARCH}.tar.gz" -o /tmp/wb.tar.gz; then \
+      tar -xzf /tmp/wb.tar.gz -C /tmp && \
+      mv /tmp/wasm-bindgen-0.2.100-${WB_ARCH}/wasm-bindgen /usr/local/bin/wasm-bindgen && \
+      chmod +x /usr/local/bin/wasm-bindgen && \
+      rm -rf /tmp/wb.tar.gz /tmp/wasm-bindgen-0.2.100-${WB_ARCH}; \
+    else \
+      cargo install --locked wasm-bindgen-cli --version 0.2.100; \
+    fi && \
+    wasm-bindgen --version
+
+WORKDIR /workspace/gaem

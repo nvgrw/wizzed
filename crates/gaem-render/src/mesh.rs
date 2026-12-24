@@ -1,0 +1,1339 @@
+//! Procedural 3D dungeon geometry & dynamic 3D prop mesh builders for the
+//! True 3D HD-2D Midnight Crypt renderer.
+//!
+//! Coordinate system:
+//! - Sim `(x, y)` maps directly to 3D `(X = x, Y = height, Z = y)`.
+//! - Floor sits at `Y = 0.0`, `+Y` is UP, `+Z` faces south toward the camera.
+//! - Walls extrude from `Y = 0.0` to `Y = WALL_HEIGHT (1.65)` with baked floor-edge AO.
+//! - Water basins sit recessed at `Y = WATER_Y (-0.12)` with stone curbs (`0.0..-0.22`).
+//! - Pits drop into dark abyss chasms (`Y = 0.0..-2.2`).
+
+use crate::atlas::SpriteId;
+use bytemuck::{Pod, Zeroable};
+use gaem_proto::{RoomKind, TileKind, WorldSnapshot};
+use glam::Vec3;
+
+pub const WALL_HEIGHT: f32 = 1.65;
+pub const WATER_Y: f32 = -0.12;
+pub const WATER_FLOOR_Y: f32 = -0.24;
+pub const PIT_DEPTH: f32 = -2.2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct WorldVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// `rgb` = baked vertex AO / face shading tint, `a` = emissive lift (0..1)
+    pub color_ao: [f32; 4],
+}
+
+pub struct CpuMesh {
+    pub vertices: Vec<WorldVertex>,
+    pub indices: Vec<u32>,
+}
+
+impl CpuMesh {
+    pub fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(verts: usize, inds: usize) -> Self {
+        Self {
+            vertices: Vec::with_capacity(verts),
+            indices: Vec::with_capacity(inds),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+    }
+
+    /// Push a quad with 4 vertices `(v0, v1, v2, v3)` in CCW order.
+    #[inline]
+    pub fn push_quad(
+        &mut self,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        p3: [f32; 3],
+        normal: [f32; 3],
+        uv: [f32; 4],
+        c0: [f32; 4],
+        c1: [f32; 4],
+        c2: [f32; 4],
+        c3: [f32; 4],
+    ) {
+        let base = self.vertices.len() as u32;
+        self.vertices.push(WorldVertex {
+            pos: p0,
+            normal,
+            uv: [uv[0], uv[1]],
+            color_ao: c0,
+        });
+        self.vertices.push(WorldVertex {
+            pos: p1,
+            normal,
+            uv: [uv[2], uv[1]],
+            color_ao: c1,
+        });
+        self.vertices.push(WorldVertex {
+            pos: p2,
+            normal,
+            uv: [uv[2], uv[3]],
+            color_ao: c2,
+        });
+        self.vertices.push(WorldVertex {
+            pos: p3,
+            normal,
+            uv: [uv[0], uv[3]],
+            color_ao: c3,
+        });
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    /// Push an axis-aligned 3D stone box `(x0..x1, y0..y1, z0..z1)` with 5 visible faces (top + 4 sides)
+    /// and floor-to-top AO shading!
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_box(
+        &mut self,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        z0: f32,
+        z1: f32,
+        top_uv: [f32; 4],
+        side_uv: [f32; 4],
+        top_col: [f32; 4],
+        hi_col: [f32; 4],
+        lo_col: [f32; 4],
+    ) {
+        // Top
+        self.push_quad(
+            [x0, y1, z0],
+            [x1, y1, z0],
+            [x1, y1, z1],
+            [x0, y1, z1],
+            [0.0, 1.0, 0.0],
+            top_uv,
+            top_col,
+            top_col,
+            top_col,
+            top_col,
+        );
+        // South (+Z)
+        self.push_quad(
+            [x0, y1, z1],
+            [x1, y1, z1],
+            [x1, y0, z1],
+            [x0, y0, z1],
+            [0.0, 0.0, 1.0],
+            side_uv,
+            hi_col,
+            hi_col,
+            lo_col,
+            lo_col,
+        );
+        // North (-Z)
+        let n_hi = [hi_col[0] * 0.78, hi_col[1] * 0.78, hi_col[2] * 0.82, hi_col[3]];
+        let n_lo = [lo_col[0] * 0.78, lo_col[1] * 0.78, lo_col[2] * 0.82, lo_col[3]];
+        self.push_quad(
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [0.0, 0.0, -1.0],
+            side_uv,
+            n_hi,
+            n_hi,
+            n_lo,
+            n_lo,
+        );
+        // East (+X)
+        let e_hi = [hi_col[0] * 0.86, hi_col[1] * 0.86, hi_col[2] * 0.90, hi_col[3]];
+        let e_lo = [lo_col[0] * 0.86, lo_col[1] * 0.86, lo_col[2] * 0.90, lo_col[3]];
+        self.push_quad(
+            [x1, y1, z1],
+            [x1, y1, z0],
+            [x1, y0, z0],
+            [x1, y0, z1],
+            [1.0, 0.0, 0.0],
+            side_uv,
+            e_hi,
+            e_hi,
+            e_lo,
+            e_lo,
+        );
+        // West (-X)
+        let w_hi = [hi_col[0] * 0.92, hi_col[1] * 0.92, hi_col[2] * 0.96, hi_col[3]];
+        let w_lo = [lo_col[0] * 0.92, lo_col[1] * 0.92, lo_col[2] * 0.96, lo_col[3]];
+        self.push_quad(
+            [x0, y1, z0],
+            [x0, y1, z1],
+            [x0, y0, z1],
+            [x0, y0, z0],
+            [-1.0, 0.0, 0.0],
+            side_uv,
+            w_hi,
+            w_hi,
+            w_lo,
+            w_lo,
+        );
+    }
+
+    #[inline]
+    pub fn push_tri(
+        &mut self,
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        uv2: [f32; 2],
+        color_ao: [f32; 4],
+    ) {
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        let norm = [n.x, n.y, n.z];
+        let base = self.vertices.len() as u32;
+        self.vertices.push(WorldVertex {
+            pos: p0.to_array(),
+            normal: norm,
+            uv: uv0,
+            color_ao,
+        });
+        self.vertices.push(WorldVertex {
+            pos: p1.to_array(),
+            normal: norm,
+            uv: uv1,
+            color_ao,
+        });
+        self.vertices.push(WorldVertex {
+            pos: p2.to_array(),
+            normal: norm,
+            uv: uv2,
+            color_ao,
+        });
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+}
+
+impl Default for CpuMesh {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Build the cached static 3D gothic dungeon mesh for `snap.map` (rebuilt ONLY when `tiles_rev` changes!).
+/// Includes:
+/// - Tall 3-tier ornate 3D Carved Stone Columns (`Y = 0..2.25`) for isolated 1x1 pillars
+/// - 3D Gothic Stone Archways + keystones spanning doorways & portcullises
+/// - Context-aware crimson runner carpets, beveled wall flagstones, mossy water curbs,
+///   ossuary bone mosaics & arcane puzzle conduits
+/// - Aqueduct stone bridge parapets spanning water basins
+/// - Draped gothic wall banners, wall-edge stone sarcophagi, corner rubble & tiny glowing wax candles
+pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
+    out.clear();
+    let w = snap.map.width as i32;
+    let h = snap.map.height as i32;
+    if w <= 0 || h <= 0 || snap.map.tiles.len() != (w * h) as usize {
+        return;
+    }
+
+    let tile_at = |tx: i32, ty: i32| -> TileKind {
+        if tx < 0 || ty < 0 || tx >= w || ty >= h {
+            TileKind::Void
+        } else {
+            snap.map.tiles[(ty * w + tx) as usize]
+        }
+    };
+
+    let is_wall_block = |t: TileKind| -> bool {
+        matches!(
+            t,
+            TileKind::Wall | TileKind::CrackedWall | TileKind::PortcullisClosed
+        )
+    };
+
+    let is_door_tile = |t: TileKind| -> bool {
+        matches!(
+            t,
+            TileKind::DoorOpen | TileKind::PortcullisOpen | TileKind::PortcullisClosed
+        )
+    };
+
+    let is_isolated_pillar = |tx: i32, ty: i32| -> bool {
+        if tile_at(tx, ty) != TileKind::Wall {
+            return false;
+        }
+        let open_n = (!is_wall_block(tile_at(tx, ty - 1)) && tile_at(tx, ty - 1) != TileKind::Void) as u8;
+        let open_s = (!is_wall_block(tile_at(tx, ty + 1)) && tile_at(tx, ty + 1) != TileKind::Void) as u8;
+        let open_e = (!is_wall_block(tile_at(tx + 1, ty)) && tile_at(tx + 1, ty) != TileKind::Void) as u8;
+        let open_w = (!is_wall_block(tile_at(tx - 1, ty)) && tile_at(tx - 1, ty) != TileKind::Void) as u8;
+        (open_n + open_s + open_e + open_w) >= 3
+    };
+
+    let room_for = |tx: i32, ty: i32| -> Option<&gaem_proto::RoomInfo> {
+        snap.map.rooms.iter().find(|r| {
+            tx >= r.x as i32
+                && tx < (r.x + r.w) as i32
+                && ty >= r.y as i32
+                && ty < (r.y + r.h) as i32
+        })
+    };
+
+    let wall_uv = SpriteId::Wall.uv_rect();
+    let wall_top_uv = SpriteId::WallTop.uv_rect();
+    let cracked_uv = SpriteId::CrackedWall.uv_rect();
+    let portcullis_uv = SpriteId::PortcullisClosed.uv_rect();
+    let pit_uv = SpriteId::Pit.uv_rect();
+    let water_uv = SpriteId::Water.uv_rect();
+    let pillar_uv = SpriteId::PillarStone.uv_rect();
+    let trim_uv = SpriteId::FloorTrim.uv_rect();
+    let sarc_uv = SpriteId::SarcophagusTop.uv_rect();
+    let banner_red_uv = SpriteId::BannerCrimson.uv_rect();
+    let banner_vio_uv = SpriteId::BannerViolet.uv_rect();
+    let white_uv = SpriteId::WhitePixel.uv_rect();
+
+    // Brick-face sub-rect from `SpriteId::Wall` (lower brick portion) for crisp vertical masonry
+    let brick_uv = [
+        wall_uv[0],
+        wall_uv[1] + (wall_uv[3] - wall_uv[1]) * 0.25,
+        wall_uv[2],
+        wall_uv[3],
+    ];
+
+    for ty in 0..h {
+        for tx in 0..w {
+            let tile = tile_at(tx, ty);
+            if tile == TileKind::Void {
+                continue;
+            }
+            let x0 = tx as f32;
+            let x1 = x0 + 1.0;
+            let z0 = ty as f32;
+            let z1 = z0 + 1.0;
+            let room_opt = room_for(tx, ty);
+            let room_kind = room_opt.map(|r| r.kind);
+
+            // 1. Ornate 3-tier Carved 3D Gothic Stone Column for isolated 1x1 pillars!
+            if is_isolated_pillar(tx, ty) {
+                // Ground floor pad beneath plinth so column base sits seamlessly on stone
+                let base_ao = [0.64, 0.62, 0.72, 0.0];
+                out.push_quad(
+                    [x0, 0.0, z0],
+                    [x1, 0.0, z0],
+                    [x1, 0.0, z1],
+                    [x0, 0.0, z1],
+                    [0.0, 1.0, 0.0],
+                    trim_uv,
+                    base_ao,
+                    base_ao,
+                    base_ao,
+                    base_ao,
+                );
+                // Tier 1: Stepped stone plinth base (Y = 0.0..0.28)
+                out.push_box(
+                    x0 + 0.04,
+                    x1 - 0.04,
+                    0.0,
+                    0.28,
+                    z0 + 0.04,
+                    z1 - 0.04,
+                    trim_uv,
+                    brick_uv,
+                    [0.98, 0.96, 1.04, 0.0],
+                    [0.92, 0.90, 0.98, 0.0],
+                    [0.54, 0.52, 0.62, 0.0],
+                );
+                // Tier 2: Fluted carved column shaft (Y = 0.28..1.94)
+                out.push_box(
+                    x0 + 0.16,
+                    x1 - 0.16,
+                    0.28,
+                    1.94,
+                    z0 + 0.16,
+                    z1 - 0.16,
+                    wall_top_uv,
+                    pillar_uv,
+                    [1.0, 0.98, 1.06, 0.0],
+                    [1.04, 1.02, 1.08, 0.04],
+                    [0.68, 0.66, 0.76, 0.0],
+                );
+                // Tier 3: Wide overhanging carved gothic capital (Y = 1.94..2.26)
+                out.push_box(
+                    x0 + 0.01,
+                    x1 - 0.01,
+                    1.94,
+                    2.26,
+                    z0 + 0.01,
+                    z1 - 0.01,
+                    trim_uv,
+                    pillar_uv,
+                    [1.12, 1.08, 1.14, 0.04],
+                    [1.06, 1.02, 1.08, 0.02],
+                    [0.72, 0.68, 0.80, 0.0],
+                );
+                continue;
+            }
+
+            // 2. Solid walls, cracked secret walls, closed portcullises
+            if is_wall_block(tile) {
+                let (top_uv, side_uv, em) = match tile {
+                    TileKind::CrackedWall => (cracked_uv, cracked_uv, 0.36),
+                    TileKind::PortcullisClosed => (portcullis_uv, portcullis_uv, 0.0),
+                    _ => (wall_top_uv, brick_uv, 0.0),
+                };
+                let wh = if tile == TileKind::PortcullisClosed {
+                    1.42
+                } else {
+                    WALL_HEIGHT
+                };
+
+                // Top cap (Y = wh)
+                let top_c = [1.06, 1.04, 1.10, em];
+                out.push_quad(
+                    [x0, wh, z0],
+                    [x1, wh, z0],
+                    [x1, wh, z1],
+                    [x0, wh, z1],
+                    [0.0, 1.0, 0.0],
+                    top_uv,
+                    top_c,
+                    top_c,
+                    top_c,
+                    top_c,
+                );
+
+                // Neighbor check: skip hidden shared interior faces between full solid walls
+                let hides_face = |nt: TileKind, ntx: i32, nty: i32| -> bool {
+                    matches!(nt, TileKind::Wall | TileKind::CrackedWall)
+                        && tile != TileKind::PortcullisClosed
+                        && !is_isolated_pillar(ntx, nty)
+                };
+
+                // South front face (+Z, facing camera!) with grounded floor-edge vertex AO
+                let south_exposed = !hides_face(tile_at(tx, ty + 1), tx, ty + 1);
+                if south_exposed {
+                    let hi = [1.02, 1.00, 1.06, em];
+                    let lo = [0.56, 0.54, 0.64, em * 0.7];
+                    out.push_quad(
+                        [x0, wh, z1],
+                        [x1, wh, z1],
+                        [x1, 0.0, z1],
+                        [x0, 0.0, z1],
+                        [0.0, 0.0, 1.0],
+                        side_uv,
+                        hi,
+                        hi,
+                        lo,
+                        lo,
+                    );
+
+                    // Draped gothic wall tapestries / banners on select south-facing interior walls!
+                    let south_t = tile_at(tx, ty + 1);
+                    if tile == TileKind::Wall
+                        && south_t == TileKind::Floor
+                        && is_wall_block(tile_at(tx - 1, ty))
+                        && is_wall_block(tile_at(tx + 1, ty))
+                        && ((tx.wrapping_mul(31) ^ ty.wrapping_mul(17)).rem_euclid(5) == 0)
+                    {
+                        let south_room = room_for(tx, ty + 1).map(|r| r.kind);
+                        let b_uv = match south_room {
+                            Some(RoomKind::Puzzle | RoomKind::RelicSide | RoomKind::SecretRoom) => {
+                                banner_vio_uv
+                            }
+                            _ => banner_red_uv,
+                        };
+                        let b_hi = [1.05, 1.02, 1.05, 0.08];
+                        let b_lo = [0.76, 0.72, 0.80, 0.04];
+                        out.push_quad(
+                            [x0 + 0.14, 1.48, z1 + 0.035],
+                            [x1 - 0.14, 1.48, z1 + 0.035],
+                            [x1 - 0.14, 0.34, z1 + 0.035],
+                            [x0 + 0.14, 0.34, z1 + 0.035],
+                            [0.0, 0.0, 1.0],
+                            b_uv,
+                            b_hi,
+                            b_hi,
+                            b_lo,
+                            b_lo,
+                        );
+                    }
+                }
+
+                // North back face (-Z)
+                if !hides_face(tile_at(tx, ty - 1), tx, ty - 1) {
+                    let hi = [0.76, 0.74, 0.84, em];
+                    let lo = [0.46, 0.44, 0.54, em * 0.7];
+                    out.push_quad(
+                        [x1, wh, z0],
+                        [x0, wh, z0],
+                        [x0, 0.0, z0],
+                        [x1, 0.0, z0],
+                        [0.0, 0.0, -1.0],
+                        side_uv,
+                        hi,
+                        hi,
+                        lo,
+                        lo,
+                    );
+                }
+
+                // East side face (+X)
+                if !hides_face(tile_at(tx + 1, ty), tx + 1, ty) {
+                    let hi = [0.84, 0.82, 0.92, em];
+                    let lo = [0.50, 0.48, 0.58, em * 0.7];
+                    out.push_quad(
+                        [x1, wh, z1],
+                        [x1, wh, z0],
+                        [x1, 0.0, z0],
+                        [x1, 0.0, z1],
+                        [1.0, 0.0, 0.0],
+                        side_uv,
+                        hi,
+                        hi,
+                        lo,
+                        lo,
+                    );
+                }
+
+                // West side face (-X)
+                if !hides_face(tile_at(tx - 1, ty), tx - 1, ty) {
+                    let hi = [0.90, 0.88, 0.98, em];
+                    let lo = [0.54, 0.52, 0.62, em * 0.7];
+                    out.push_quad(
+                        [x0, wh, z0],
+                        [x0, wh, z1],
+                        [x0, 0.0, z1],
+                        [x0, 0.0, z0],
+                        [-1.0, 0.0, 0.0],
+                        side_uv,
+                        hi,
+                        hi,
+                        lo,
+                        lo,
+                    );
+                }
+
+                // Closed portcullises still wear an ornate overhead gothic stone archway!
+                if tile == TileKind::PortcullisClosed {
+                    let wn = is_wall_block(tile_at(tx, ty - 1));
+                    let ws = is_wall_block(tile_at(tx, ty + 1));
+                    let ww = is_wall_block(tile_at(tx - 1, ty));
+                    let we = is_wall_block(tile_at(tx + 1, ty));
+                    let dn = is_door_tile(tile_at(tx, ty - 1));
+                    let ds = is_door_tile(tile_at(tx, ty + 1));
+                    emit_door_archway(out, tx, ty, wn, ws, ww, we, dn || ds || (wn && ws), trim_uv, pillar_uv, brick_uv);
+                }
+                continue;
+            }
+
+            if tile == TileKind::Pit {
+                let abyss = [0.06, 0.05, 0.10, 0.0];
+                out.push_quad(
+                    [x0, PIT_DEPTH, z0],
+                    [x1, PIT_DEPTH, z0],
+                    [x1, PIT_DEPTH, z1],
+                    [x0, PIT_DEPTH, z1],
+                    [0.0, 1.0, 0.0],
+                    pit_uv,
+                    abyss,
+                    abyss,
+                    abyss,
+                    abyss,
+                );
+                let rim = [0.68, 0.64, 0.78, 0.0];
+                let deep = [0.06, 0.05, 0.10, 0.0];
+                if tile_at(tx, ty - 1) != TileKind::Pit {
+                    out.push_quad(
+                        [x0, 0.0, z0],
+                        [x1, 0.0, z0],
+                        [x1, PIT_DEPTH, z0],
+                        [x0, PIT_DEPTH, z0],
+                        [0.0, 0.0, 1.0],
+                        brick_uv,
+                        rim,
+                        rim,
+                        deep,
+                        deep,
+                    );
+                }
+                if tile_at(tx, ty + 1) != TileKind::Pit {
+                    out.push_quad(
+                        [x1, 0.0, z1],
+                        [x0, 0.0, z1],
+                        [x0, PIT_DEPTH, z1],
+                        [x1, PIT_DEPTH, z1],
+                        [0.0, 0.0, -1.0],
+                        brick_uv,
+                        rim,
+                        rim,
+                        deep,
+                        deep,
+                    );
+                }
+                if tile_at(tx - 1, ty) != TileKind::Pit {
+                    out.push_quad(
+                        [x0, 0.0, z1],
+                        [x0, 0.0, z0],
+                        [x0, PIT_DEPTH, z0],
+                        [x0, PIT_DEPTH, z1],
+                        [1.0, 0.0, 0.0],
+                        brick_uv,
+                        rim,
+                        rim,
+                        deep,
+                        deep,
+                    );
+                }
+                if tile_at(tx + 1, ty) != TileKind::Pit {
+                    out.push_quad(
+                        [x1, 0.0, z0],
+                        [x1, 0.0, z1],
+                        [x1, PIT_DEPTH, z1],
+                        [x1, PIT_DEPTH, z0],
+                        [-1.0, 0.0, 0.0],
+                        brick_uv,
+                        rim,
+                        rim,
+                        deep,
+                        deep,
+                    );
+                }
+                continue;
+            }
+
+            if tile == TileKind::Water {
+                let bed = [0.22, 0.34, 0.48, 0.0];
+                out.push_quad(
+                    [x0, WATER_FLOOR_Y, z0],
+                    [x1, WATER_FLOOR_Y, z0],
+                    [x1, WATER_FLOOR_Y, z1],
+                    [x0, WATER_FLOOR_Y, z1],
+                    [0.0, 1.0, 0.0],
+                    water_uv,
+                    bed,
+                    bed,
+                    bed,
+                    bed,
+                );
+                let curb_hi = [0.74, 0.72, 0.86, 0.0];
+                let curb_lo = [0.34, 0.38, 0.52, 0.0];
+                if tile_at(tx, ty - 1) != TileKind::Water {
+                    out.push_quad(
+                        [x0, 0.0, z0],
+                        [x1, 0.0, z0],
+                        [x1, WATER_FLOOR_Y, z0],
+                        [x0, WATER_FLOOR_Y, z0],
+                        [0.0, 0.0, 1.0],
+                        brick_uv,
+                        curb_hi,
+                        curb_hi,
+                        curb_lo,
+                        curb_lo,
+                    );
+                }
+                if tile_at(tx, ty + 1) != TileKind::Water {
+                    out.push_quad(
+                        [x1, 0.0, z1],
+                        [x0, 0.0, z1],
+                        [x0, WATER_FLOOR_Y, z1],
+                        [x1, WATER_FLOOR_Y, z1],
+                        [0.0, 0.0, -1.0],
+                        brick_uv,
+                        curb_hi,
+                        curb_hi,
+                        curb_lo,
+                        curb_lo,
+                    );
+                }
+                if tile_at(tx - 1, ty) != TileKind::Water {
+                    out.push_quad(
+                        [x0, 0.0, z1],
+                        [x0, 0.0, z0],
+                        [x0, WATER_FLOOR_Y, z0],
+                        [x0, WATER_FLOOR_Y, z1],
+                        [1.0, 0.0, 0.0],
+                        brick_uv,
+                        curb_hi,
+                        curb_hi,
+                        curb_lo,
+                        curb_lo,
+                    );
+                }
+                if tile_at(tx + 1, ty) != TileKind::Water {
+                    out.push_quad(
+                        [x1, 0.0, z0],
+                        [x1, 0.0, z1],
+                        [x1, WATER_FLOOR_Y, z1],
+                        [x1, WATER_FLOOR_Y, z0],
+                        [-1.0, 0.0, 0.0],
+                        brick_uv,
+                        curb_hi,
+                        curb_hi,
+                        curb_lo,
+                        curb_lo,
+                    );
+                }
+                continue;
+            }
+
+            // 3. Context-aware Walkable Floor Tiles (Carpets, Mossy Water Edges, Flagstone Trim, Ossuary, Conduit)
+            let adj_water_n = tile_at(tx, ty - 1) == TileKind::Water;
+            let adj_water_s = tile_at(tx, ty + 1) == TileKind::Water;
+            let adj_water_e = tile_at(tx + 1, ty) == TileKind::Water;
+            let adj_water_w = tile_at(tx - 1, ty) == TileKind::Water;
+            let adj_water = adj_water_n || adj_water_s || adj_water_e || adj_water_w;
+
+            let adj_wall_n = is_wall_block(tile_at(tx, ty - 1));
+            let adj_wall_s = is_wall_block(tile_at(tx, ty + 1));
+            let adj_wall_e = is_wall_block(tile_at(tx + 1, ty));
+            let adj_wall_w = is_wall_block(tile_at(tx - 1, ty));
+            let adj_wall = adj_wall_n || adj_wall_s || adj_wall_e || adj_wall_w;
+
+            let (floor_sp, em) = match tile {
+                TileKind::Floor => {
+                    let mut chosen: Option<(SpriteId, f32)> = None;
+
+                    // Royal crimson woven carpets along room center aisles!
+                    if let Some(r) = room_opt {
+                        let rcx = r.x as i32 + (r.w as i32) / 2;
+                        let rcy = r.y as i32 + (r.h as i32) / 2;
+                        let in_inner = tx >= r.x as i32 + 2
+                            && tx <= (r.x + r.w) as i32 - 3
+                            && ty >= r.y as i32 + 2
+                            && ty <= (r.y + r.h) as i32 - 3;
+                        match r.kind {
+                            RoomKind::Hub if in_inner && !adj_water => {
+                                let on_x = (ty - rcy).abs() <= 1 && (tx - rcx).abs() <= 5;
+                                let on_y = (tx - rcx).abs() <= 1 && (ty - rcy).abs() <= 4;
+                                if on_x || on_y {
+                                    let is_end = (tx - rcx).abs() == 5 || (ty - rcy).abs() == 4;
+                                    chosen = Some((
+                                        if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
+                                        0.04,
+                                    ));
+                                }
+                            }
+                            RoomKind::BossSanctum if in_inner && !adj_water => {
+                                if (ty - rcy).abs() <= 1 || (tx - rcx).abs() <= 1 {
+                                    chosen = Some((SpriteId::CarpetMid, 0.05));
+                                }
+                            }
+                            RoomKind::Combat if in_inner && !adj_water => {
+                                if ty == rcy && (tx - rcx).abs() <= 4 {
+                                    let is_end = (tx - rcx).abs() == 4;
+                                    chosen = Some((
+                                        if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
+                                        0.03,
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some(res) = chosen {
+                        res
+                    } else if adj_water {
+                        (SpriteId::FloorMoss, 0.0)
+                    } else if adj_wall {
+                        (SpriteId::FloorTrim, 0.0)
+                    } else if room_kind == Some(RoomKind::BossSanctum) {
+                        (SpriteId::FloorOssuary, 0.03)
+                    } else if room_kind == Some(RoomKind::Puzzle) {
+                        let hval = ((tx.wrapping_mul(29) ^ ty.wrapping_mul(53)) & 3) as u32;
+                        if hval == 0 {
+                            (SpriteId::FloorConduit, 0.14)
+                        } else {
+                            (SpriteId::Floor0, 0.0)
+                        }
+                    } else {
+                        let hval = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 7) as u32;
+                        let sp = match hval {
+                            0 => SpriteId::Floor1,
+                            1 => SpriteId::Floor2,
+                            _ => SpriteId::Floor0,
+                        };
+                        (sp, 0.0)
+                    }
+                }
+                TileKind::DoorOpen => (SpriteId::DoorOpen, 0.06),
+                TileKind::PortcullisOpen => (SpriteId::PortcullisOpen, 0.0),
+                TileKind::PressurePlate => (SpriteId::FloorTrim, 0.0),
+                TileKind::SummonCircle => (SpriteId::SummonCircle, 0.35),
+                TileKind::PrismPedestal => (SpriteId::PrismPedestal, 0.18),
+                TileKind::BeamSensor => (SpriteId::BeamSensor, 0.28),
+                TileKind::RelicPedestal => (SpriteId::RelicPedestal, 0.24),
+                TileKind::CursedAltar => (SpriteId::CursedAltarTile, 0.28),
+                _ => (SpriteId::Floor0, 0.0),
+            };
+
+            // Per-corner baked ambient occlusion darkening where walls meet the floor!
+            let corner_ao = |dx: i32, dy: i32| -> [f32; 4] {
+                let s1 = is_wall_block(tile_at(tx + dx, ty)) as u8;
+                let s2 = is_wall_block(tile_at(tx, ty + dy)) as u8;
+                let diag = is_wall_block(tile_at(tx + dx, ty + dy)) as u8;
+                let occ = s1 + s2 + if s1 + s2 == 0 { diag } else { 0 };
+                let f = match occ {
+                    0 => 1.0,
+                    1 => 0.70,
+                    _ => 0.52,
+                };
+                [f, f, (f + 0.04).min(1.0), em]
+            };
+
+            let c_nw = corner_ao(-1, -1);
+            let c_ne = corner_ao(1, -1);
+            let c_se = corner_ao(1, 1);
+            let c_sw = corner_ao(-1, 1);
+
+            out.push_quad(
+                [x0, 0.0, z0],
+                [x1, 0.0, z0],
+                [x1, 0.0, z1],
+                [x0, 0.0, z1],
+                [0.0, 1.0, 0.0],
+                floor_sp.uv_rect(),
+                c_nw,
+                c_ne,
+                c_se,
+                c_sw,
+            );
+
+            // 4. 3D Gothic Stone Archways over open doors & portcullises (multi-tile aware: jambs ONLY against walls!)
+            if matches!(tile, TileKind::DoorOpen | TileKind::PortcullisOpen) {
+                let wn = is_wall_block(tile_at(tx, ty - 1));
+                let ws = is_wall_block(tile_at(tx, ty + 1));
+                let ww = is_wall_block(tile_at(tx - 1, ty));
+                let we = is_wall_block(tile_at(tx + 1, ty));
+                let dn = is_door_tile(tile_at(tx, ty - 1));
+                let ds = is_door_tile(tile_at(tx, ty + 1));
+                emit_door_archway(out, tx, ty, wn, ws, ww, we, dn || ds || (wn && ws), trim_uv, pillar_uv, brick_uv);
+            }
+
+            // 5. Low Aqueduct Stone Bridge / Jetty Parapet Curbs along water-facing edges!
+            if tile == TileKind::Floor && adj_water {
+                let hi = [0.96, 0.94, 1.04, 0.0];
+                let lo = [0.54, 0.52, 0.66, 0.0];
+                let coping_h = if (adj_water_n && adj_water_s) || (adj_water_e && adj_water_w) {
+                    0.15
+                } else {
+                    0.09
+                };
+                if adj_water_n {
+                    out.push_box(x0, x1, 0.0, coping_h, z0, z0 + 0.09, trim_uv, brick_uv, hi, hi, lo);
+                }
+                if adj_water_s {
+                    out.push_box(x0, x1, 0.0, coping_h, z1 - 0.09, z1, trim_uv, brick_uv, hi, hi, lo);
+                }
+                if adj_water_w {
+                    out.push_box(x0, x0 + 0.09, 0.0, coping_h, z0, z1, trim_uv, brick_uv, hi, hi, lo);
+                }
+                if adj_water_e {
+                    out.push_box(x1 - 0.09, x1, 0.0, coping_h, z0, z1, trim_uv, brick_uv, hi, hi, lo);
+                }
+            }
+
+            // 6. Safe Environmental Storytelling Props tucked flush against wall edges (never blocking walkways!)
+            if tile == TileKind::Floor {
+                let near_door = is_door_tile(tile_at(tx - 1, ty))
+                    || is_door_tile(tile_at(tx + 1, ty))
+                    || is_door_tile(tile_at(tx, ty - 1))
+                    || is_door_tile(tile_at(tx, ty + 1));
+                let hash = ((tx.wrapping_mul(193) ^ ty.wrapping_mul(97)) as u32) % 29;
+
+                // 3D Gothic Carved Stone Sarcophagus tucked flush against north wall (z0..z0+0.34)
+                if !near_door
+                    && adj_wall_n
+                    && !adj_wall_e
+                    && !adj_wall_w
+                    && !is_isolated_pillar(tx, ty - 1)
+                    && hash == 3
+                {
+                    let hi = [0.94, 0.92, 1.0, 0.0];
+                    let lo = [0.52, 0.50, 0.62, 0.0];
+                    // Base plinth
+                    out.push_box(
+                        x0 + 0.08,
+                        x1 - 0.08,
+                        0.0,
+                        0.32,
+                        z0 + 0.02,
+                        z0 + 0.34,
+                        trim_uv,
+                        brick_uv,
+                        hi,
+                        hi,
+                        lo,
+                    );
+                    // Beveled carved coffin lid
+                    out.push_box(
+                        x0 + 0.12,
+                        x1 - 0.12,
+                        0.32,
+                        0.44,
+                        z0 + 0.05,
+                        z0 + 0.31,
+                        sarc_uv,
+                        trim_uv,
+                        [1.04, 1.02, 1.08, 0.04],
+                        hi,
+                        lo,
+                    );
+                }
+
+                // Crumbled corner stone rubble clusters in safe wall corners
+                if !near_door && ((adj_wall_n && adj_wall_w) || (adj_wall_n && adj_wall_e)) && (hash % 3 == 0) {
+                    let rx = if adj_wall_w { x0 + 0.06 } else { x1 - 0.34 };
+                    let hi = [0.84, 0.80, 0.92, 0.0];
+                    let lo = [0.44, 0.42, 0.54, 0.0];
+                    out.push_box(rx, rx + 0.22, 0.0, 0.20, z0 + 0.04, z0 + 0.24, trim_uv, brick_uv, hi, hi, lo);
+                    out.push_box(
+                        rx + 0.14,
+                        rx + 0.29,
+                        0.0,
+                        0.13,
+                        z0 + 0.16,
+                        z0 + 0.30,
+                        trim_uv,
+                        brick_uv,
+                        hi,
+                        hi,
+                        lo,
+                    );
+                }
+
+                // Tiny glowing wax candle clusters tucked against north wall edges
+                if !near_door && adj_wall_n && !is_isolated_pillar(tx, ty - 1) && (hash == 11 || hash == 23) {
+                    let wax_hi = [0.96, 0.92, 0.82, 0.12];
+                    let wax_lo = [0.68, 0.62, 0.56, 0.0];
+                    let flame = [1.0, 0.78, 0.28, 0.98];
+                    for &(cx, cz, ch) in &[
+                        (x0 + 0.24, z0 + 0.12, 0.24_f32),
+                        (x0 + 0.35, z0 + 0.16, 0.17_f32),
+                        (x0 + 0.28, z0 + 0.20, 0.13_f32),
+                    ] {
+                        let r = 0.036;
+                        out.push_box(cx - r, cx + r, 0.0, ch, cz - r, cz + r, white_uv, white_uv, wax_hi, wax_hi, wax_lo);
+                        // Tiny glowing ember wick tip
+                        let fr = 0.024;
+                        out.push_box(cx - fr, cx + fr, ch, ch + 0.06, cz - fr, cz + fr, white_uv, white_uv, flame, flame, flame);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Emit a multi-tile-aware 3D Gothic Stone Archway:
+/// - Side jambs are placed ONLY on edges touching actual solid walls (so 2- and 3-tile wide
+///   passages stay 100% open with ZERO pillars blocking the walkable doorway!).
+/// - High overhead carved stone lintel (`Y = 1.66..2.06`) spans cleanly across the entire passage
+///   with a raised central keystone on the middle tile!
+#[allow(clippy::too_many_arguments)]
+fn emit_door_archway(
+    out: &mut CpuMesh,
+    tx: i32,
+    ty: i32,
+    wall_n: bool,
+    wall_s: bool,
+    wall_w: bool,
+    wall_e: bool,
+    is_ns_span: bool,
+    trim_uv: [f32; 4],
+    pillar_uv: [f32; 4],
+    brick_uv: [f32; 4],
+) {
+    let x0 = tx as f32;
+    let x1 = x0 + 1.0;
+    let z0 = ty as f32;
+    let z1 = z0 + 1.0;
+    let top_c = [1.10, 1.06, 1.14, 0.04];
+    let hi_c = [1.02, 0.98, 1.08, 0.02];
+    let lo_c = [0.60, 0.56, 0.68, 0.0];
+
+    let j = 0.14;
+    if is_ns_span {
+        // East-West corridor passing through a vertical doorway (spanning Z)
+        if wall_n {
+            out.push_box(x0 + 0.18, x1 - 0.18, 0.0, 1.68, z0, z0 + j, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+        }
+        if wall_s {
+            out.push_box(x0 + 0.18, x1 - 0.18, 0.0, 1.68, z1 - j, z1, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+        }
+        // Continuous high overhead lintel bridging cleanly from North wall to South wall
+        let lz0 = if wall_n { z0 - 0.04 } else { z0 };
+        let lz1 = if wall_s { z1 + 0.04 } else { z1 };
+        out.push_box(
+            x0 + 0.16,
+            x1 - 0.16,
+            1.66,
+            2.06,
+            lz0,
+            lz1,
+            trim_uv,
+            brick_uv,
+            top_c,
+            hi_c,
+            lo_c,
+        );
+        // Raised central keystone only on the center tile of the arch
+        if (!wall_n && !wall_s) || (wall_n && wall_s) {
+            out.push_box(
+                x0 + 0.10,
+                x1 - 0.10,
+                1.60,
+                2.20,
+                z0 + 0.30,
+                z1 - 0.30,
+                trim_uv,
+                pillar_uv,
+                [1.14, 1.10, 1.18, 0.06],
+                top_c,
+                hi_c,
+            );
+        }
+    } else {
+        // North-South corridor passing through a horizontal doorway (spanning X)
+        if wall_w {
+            out.push_box(x0, x0 + j, 0.0, 1.68, z0 + 0.18, z1 - 0.18, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+        }
+        if wall_e {
+            out.push_box(x1 - j, x1, 0.0, 1.68, z0 + 0.18, z1 - 0.18, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+        }
+        // Continuous high overhead lintel bridging cleanly from West wall to East wall
+        let lx0 = if wall_w { x0 - 0.04 } else { x0 };
+        let lx1 = if wall_e { x1 + 0.04 } else { x1 };
+        out.push_box(
+            lx0,
+            lx1,
+            1.66,
+            2.06,
+            z0 + 0.16,
+            z1 - 0.16,
+            trim_uv,
+            brick_uv,
+            top_c,
+            hi_c,
+            lo_c,
+        );
+        // Raised central keystone only on the center tile of the arch
+        if (!wall_w && !wall_e) || (wall_w && wall_e) {
+            out.push_box(
+                x0 + 0.30,
+                x1 - 0.30,
+                1.60,
+                2.20,
+                z0 + 0.10,
+                z1 - 0.10,
+                trim_uv,
+                pillar_uv,
+                [1.14, 1.10, 1.18, 0.06],
+                top_c,
+                hi_c,
+            );
+        }
+    }
+}
+
+/// Faceted 3D chiseled stone boulder (icosahedron-like polyhedron centered at origin, radius ~0.46).
+pub fn build_boulder_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(96, 96);
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let u0 = [uv[0], uv[1]];
+    let u1 = [uv[2], uv[1]];
+    let u2 = [uv[2], uv[3]];
+
+    let phi = 1.618_034_f32;
+    let raw_verts = [
+        Vec3::new(-1.0, phi, 0.0),
+        Vec3::new(1.0, phi, 0.0),
+        Vec3::new(-1.0, -phi, 0.0),
+        Vec3::new(1.0, -phi, 0.0),
+        Vec3::new(0.0, -1.0, phi),
+        Vec3::new(0.0, 1.0, phi),
+        Vec3::new(0.0, -1.0, -phi),
+        Vec3::new(0.0, 1.0, -phi),
+        Vec3::new(phi, 0.0, -1.0),
+        Vec3::new(phi, 0.0, 1.0),
+        Vec3::new(-phi, 0.0, -1.0),
+        Vec3::new(-phi, 0.0, 1.0),
+    ];
+    let verts: Vec<Vec3> = raw_verts
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let bump = 0.90 + ((i * 37 % 11) as f32) * 0.018;
+            v.normalize() * 0.45 * bump
+        })
+        .collect();
+
+    let faces: [[usize; 3]; 20] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+
+    for (fi, [a, b, c]) in faces.iter().enumerate() {
+        let shade = 0.72 + ((fi * 29 % 7) as f32) * 0.045;
+        let col = [0.56 * shade, 0.54 * shade, 0.68 * shade, 0.0];
+        m.push_tri(verts[*a], verts[*b], verts[*c], u0, u1, u2, col);
+    }
+    m
+}
+
+/// 8-sided 3D iron-banded wooden oil cask (`Y = 0.0..0.78`, radius `0.35`).
+pub fn build_oil_cask_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(140, 210);
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let sides = 8usize;
+    let rings: [(f32, f32, [f32; 4]); 5] = [
+        (0.00, 0.30, [0.42, 0.25, 0.14, 0.0]),
+        (0.14, 0.35, [0.48, 0.50, 0.60, 0.0]), // lower iron hoop
+        (0.39, 0.37, [0.54, 0.34, 0.20, 0.0]), // oak belly
+        (0.64, 0.35, [0.48, 0.50, 0.60, 0.0]), // upper iron hoop
+        (0.78, 0.30, [0.44, 0.27, 0.16, 0.0]),
+    ];
+
+    for r in 0..(rings.len() - 1) {
+        let (y0, rad0, col0) = rings[r];
+        let (y1, rad1, col1) = rings[r + 1];
+        for i in 0..sides {
+            let a0 = (i as f32 / sides as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / sides as f32) * std::f32::consts::TAU;
+            let am = (a0 + a1) * 0.5;
+            let norm = [am.cos(), 0.0, am.sin()];
+            let p0 = [a0.cos() * rad1, y1, a0.sin() * rad1];
+            let p1 = [a1.cos() * rad1, y1, a1.sin() * rad1];
+            let p2 = [a1.cos() * rad0, y0, a1.sin() * rad0];
+            let p3 = [a0.cos() * rad0, y0, a0.sin() * rad0];
+            m.push_quad(p0, p1, p2, p3, norm, uv, col1, col1, col0, col0);
+        }
+    }
+
+    // Top lid cap
+    let top_y = 0.78;
+    let top_r = 0.30;
+    let lid_col = [0.36, 0.22, 0.14, 0.0];
+    let center = Vec3::new(0.0, top_y, 0.0);
+    let u0 = [uv[0], uv[1]];
+    let u1 = [uv[2], uv[1]];
+    let u2 = [uv[2], uv[3]];
+    for i in 0..sides {
+        let a0 = (i as f32 / sides as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / sides as f32) * std::f32::consts::TAU;
+        m.push_tri(
+            center,
+            Vec3::new(a1.cos() * top_r, top_y, a1.sin() * top_r),
+            Vec3::new(a0.cos() * top_r, top_y, a0.sin() * top_r),
+            u0,
+            u1,
+            u2,
+            lid_col,
+        );
+    }
+    m
+}
+
+/// Faceted hovering 3D crystal octahedron for Glass Prisms (`Y = -0.45..+0.45`, centered at origin).
+pub fn build_prism_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(48, 48);
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let u0 = [uv[0], uv[1]];
+    let u1 = [uv[2], uv[1]];
+    let u2 = [uv[2], uv[3]];
+
+    let top = Vec3::new(0.0, 0.46, 0.0);
+    let bot = Vec3::new(0.0, -0.42, 0.0);
+    let r = 0.30;
+    let ring = [
+        Vec3::new(r, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, r),
+        Vec3::new(-r, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, -r),
+    ];
+
+    for i in 0..4 {
+        let a = ring[i];
+        let b = ring[(i + 1) % 4];
+        let hi_col = if i % 2 == 0 {
+            [0.65, 0.96, 1.0, 0.65]
+        } else {
+            [0.82, 0.72, 1.0, 0.65]
+        };
+        let lo_col = [0.36, 0.76, 0.96, 0.45];
+        m.push_tri(top, b, a, u0, u1, u2, hi_col);
+        m.push_tri(bot, a, b, u0, u1, u2, lo_col);
+    }
+    m
+}
+
+/// Tall 6-sided faceted crystal pillar (`Y = 0.0..1.35`, radius `0.34`) for Shield Monoliths & Ice Walls.
+pub fn build_crystal_pillar_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(96, 144);
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let u0 = [uv[0], uv[1]];
+    let u1 = [uv[2], uv[1]];
+    let u2 = [uv[2], uv[3]];
+    let sides = 6usize;
+    let r_base = 0.36;
+    let r_mid = 0.30;
+    let y_mid = 1.05;
+    let y_tip = 1.38;
+
+    for i in 0..sides {
+        let a0 = (i as f32 / sides as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / sides as f32) * std::f32::consts::TAU;
+        let am = (a0 + a1) * 0.5;
+        let norm = [am.cos(), 0.1, am.sin()];
+        let shade = if i % 2 == 0 { 1.0 } else { 0.84 };
+        let hi = [shade, shade, shade, 0.35];
+        let lo = [0.62 * shade, 0.60 * shade, 0.68 * shade, 0.15];
+
+        let p0 = [a0.cos() * r_mid, y_mid, a0.sin() * r_mid];
+        let p1 = [a1.cos() * r_mid, y_mid, a1.sin() * r_mid];
+        let p2 = [a1.cos() * r_base, 0.0, a1.sin() * r_base];
+        let p3 = [a0.cos() * r_base, 0.0, a0.sin() * r_base];
+        m.push_quad(p0, p1, p2, p3, norm, uv, hi, hi, lo, lo);
+
+        // Pointed crystal spire cap
+        m.push_tri(
+            Vec3::new(0.0, y_tip, 0.0),
+            Vec3::from_array(p1),
+            Vec3::from_array(p0),
+            u0,
+            u1,
+            u2,
+            [1.0, 1.0, 1.0, 0.55],
+        );
+    }
+    m
+}
+
+/// 3D wrought-iron torch sconce brazier post (`Y = 0.0..0.68`).
+pub fn build_brazier_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(96, 144);
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let sides = 6usize;
+    let rings: [(f32, f32, [f32; 4]); 4] = [
+        (0.00, 0.22, [0.28, 0.28, 0.36, 0.0]),
+        (0.14, 0.11, [0.42, 0.44, 0.54, 0.0]),
+        (0.50, 0.11, [0.46, 0.48, 0.58, 0.0]),
+        (0.68, 0.24, [0.62, 0.52, 0.46, 0.15]),
+    ];
+
+    for r in 0..(rings.len() - 1) {
+        let (y0, rad0, col0) = rings[r];
+        let (y1, rad1, col1) = rings[r + 1];
+        for i in 0..sides {
+            let a0 = (i as f32 / sides as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / sides as f32) * std::f32::consts::TAU;
+            let am = (a0 + a1) * 0.5;
+            let norm = [am.cos(), 0.0, am.sin()];
+            m.push_quad(
+                [a0.cos() * rad1, y1, a0.sin() * rad1],
+                [a1.cos() * rad1, y1, a1.sin() * rad1],
+                [a1.cos() * rad0, y0, a1.sin() * rad0],
+                [a0.cos() * rad0, y0, a0.sin() * rad0],
+                norm,
+                uv,
+                col1,
+                col1,
+                col0,
+                col0,
+            );
+        }
+    }
+
+    // Glowing amber ember bowl cap
+    let u0 = [uv[0], uv[1]];
+    let u1 = [uv[2], uv[1]];
+    let u2 = [uv[2], uv[3]];
+    let center = Vec3::new(0.0, 0.68, 0.0);
+    for i in 0..sides {
+        let a0 = (i as f32 / sides as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / sides as f32) * std::f32::consts::TAU;
+        m.push_tri(
+            center,
+            Vec3::new(a1.cos() * 0.22, 0.66, a1.sin() * 0.22),
+            Vec3::new(a0.cos() * 0.22, 0.66, a0.sin() * 0.22),
+            u0,
+            u1,
+            u2,
+            [1.0, 0.58, 0.16, 0.85],
+        );
+    }
+    m
+}
+
+/// Smooth translucent 3D hemisphere dome (`radius = 1.0`, `Y = 0.0..1.0`) for Shield Domes & Molten Bells.
+pub fn build_dome_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(160, 420);
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let slices = 12usize;
+    let stacks = 5usize;
+
+    for st in 0..stacks {
+        let t0 = (st as f32 / stacks as f32) * std::f32::consts::FRAC_PI_2;
+        let t1 = ((st + 1) as f32 / stacks as f32) * std::f32::consts::FRAC_PI_2;
+        let (y0, r0) = (t0.sin(), t0.cos());
+        let (y1, r1) = (t1.sin(), t1.cos());
+        // Brighter rim near base for crisp magical forcefield Fresnel look
+        let rim0 = 0.65 + 0.35 * (1.0 - y0);
+        let rim1 = 0.65 + 0.35 * (1.0 - y1);
+        let c0 = [rim0, rim0, rim0, 0.72];
+        let c1 = [rim1, rim1, rim1, 0.72];
+
+        for sl in 0..slices {
+            let a0 = (sl as f32 / slices as f32) * std::f32::consts::TAU;
+            let a1 = ((sl + 1) as f32 / slices as f32) * std::f32::consts::TAU;
+            let p0 = [a0.cos() * r1, y1, a0.sin() * r1];
+            let p1 = [a1.cos() * r1, y1, a1.sin() * r1];
+            let p2 = [a1.cos() * r0, y0, a1.sin() * r0];
+            let p3 = [a0.cos() * r0, y0, a0.sin() * r0];
+            let nm = Vec3::new((a0 + a1) * 0.5, 0.0, 0.0);
+            let _ = nm;
+            let mid_a = (a0 + a1) * 0.5;
+            let mid_t = (t0 + t1) * 0.5;
+            let norm = [
+                mid_a.cos() * mid_t.cos(),
+                mid_t.sin(),
+                mid_a.sin() * mid_t.cos(),
+            ];
+            m.push_quad(p0, p1, p2, p3, norm, uv, c1, c1, c0, c0);
+        }
+    }
+    m
+}
+
+/// Faceted 3D ice cube (`0.84 x 0.96 x 0.84`) for Self-Frozen bowling wizards.
+pub fn build_ice_cube_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(24, 36);
+    let uv = SpriteId::OverlayIce.uv_rect();
+    let hx = 0.42;
+    let hz = 0.42;
+    let h = 0.96;
+    let top_c = [0.90, 0.98, 1.0, 0.62];
+    let hi_c = [0.76, 0.94, 1.0, 0.52];
+    let lo_c = [0.46, 0.78, 0.96, 0.42];
+
+    // Top
+    m.push_quad([-hx, h, -hz], [hx, h, -hz], [hx, h, hz], [-hx, h, hz], [0.0, 1.0, 0.0], uv, top_c, top_c, top_c, top_c);
+    // South
+    m.push_quad([-hx, h, hz], [hx, h, hz], [hx, 0.0, hz], [-hx, 0.0, hz], [0.0, 0.0, 1.0], uv, hi_c, hi_c, lo_c, lo_c);
+    // North
+    m.push_quad([hx, h, -hz], [-hx, h, -hz], [-hx, 0.0, -hz], [hx, 0.0, -hz], [0.0, 0.0, -1.0], uv, hi_c, hi_c, lo_c, lo_c);
+    // East
+    m.push_quad([hx, h, hz], [hx, h, -hz], [hx, 0.0, -hz], [hx, 0.0, hz], [1.0, 0.0, 0.0], uv, hi_c, hi_c, lo_c, lo_c);
+    // West
+    m.push_quad([-hx, h, -hz], [-hx, h, hz], [-hx, 0.0, hz], [-hx, 0.0, -hz], [-1.0, 0.0, 0.0], uv, hi_c, hi_c, lo_c, lo_c);
+    m
+}

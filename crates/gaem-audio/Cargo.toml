@@ -1,0 +1,8 @@
+[package]
+name = "gaem-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gaem-proto = { path = "../gaem-proto" }
