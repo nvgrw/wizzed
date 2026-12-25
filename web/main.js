@@ -1485,7 +1485,7 @@ function updateHud(data) {
     if (data.local.self_frozen > 0) chips.push("BOWLING ICE!");
     if (data.local.status_wet > 0) chips.push("WET");
     if (data.local.status_burn > 0) chips.push("BURNING");
-    if (data.local.second_wind_ready && data.player_count === 1) chips.push("PHOENIX READY");
+    if (data.local.second_wind_ready && data.player_count === 1) chips.push("REVIVE READY");
     const chipsHtml = chips.map((c) => `<span class="chip">${c}</span>`).join("");
     if (chipsHtml !== hudCache.chipsHtml) {
       hudCache.chipsHtml = chipsHtml;
