@@ -215,6 +215,7 @@ pub struct GaemWebClient {
     pending_audio_cmds: Vec<i32>,
     last_bgm_cmd: Option<(u32, u32)>,
     last_beam_cmd: Option<(bool, u32, i32)>,
+    last_biome_cmd: Option<(u8, u32)>,
     auth_solid_props: Vec<(f32, f32, f32)>,
     cached_tiles: Vec<TileKind>,
     latest_snap: Option<WorldSnapshot>,
@@ -279,6 +280,7 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         pending_audio_cmds: Vec::with_capacity(64),
         last_bgm_cmd: None,
         last_beam_cmd: None,
+        last_biome_cmd: None,
         auth_solid_props: Vec::with_capacity(32),
         cached_tiles: Vec::new(),
         latest_snap: None,
@@ -523,6 +525,17 @@ impl GaemWebClient {
         arr
     }
 
+    /// Clears cached biome, BGM, and beam audio state so the next snapshot cleanly replays
+    /// active biome, music mode, and held beams after iOS AudioContext unlock/interruption.
+    pub fn on_audio_reset(&mut self) {
+        self.last_bgm_cmd = None;
+        self.last_beam_cmd = None;
+        self.last_biome_cmd = None;
+        if self.fallback_audio_active {
+            self.audio.reset_sfx();
+        }
+    }
+
     /// Feed a serialized `ServerMsg` JSON frame from the WebSocket.
     /// Returns a compact JSON string for the thin HTML HUD overlay ONLY when HUD
     /// state has actually changed (returns `""` otherwise to avoid JS JSON/DOM churn).
@@ -557,6 +570,7 @@ impl GaemWebClient {
                 self.last_hud_json.clear();
                 self.last_bgm_cmd = None;
                 self.last_beam_cmd = None;
+                self.last_biome_cmd = None;
                 let out = serde_json::json!({
                     "kind": "welcome",
                     "protocol_version": protocol_version,
@@ -603,7 +617,7 @@ impl GaemWebClient {
 
         // 1a. SFX events -> kind 1: [1, sfx_id, gain_milli, pan_milli, pitch_milli]
         for ev in &snap.events {
-            if let Some((sfx_id, gain, pan, pitch)) = event_to_sfx(ev, lx) {
+            if let Some((sfx_id, gain, pan, pitch)) = event_to_sfx(ev, lx, ly) {
                 self.pending_audio_cmds.extend_from_slice(&[
                     1,
                     sfx_id as i32,
@@ -703,7 +717,25 @@ impl GaemWebClient {
                     })
                     .unwrap_or(false));
 
-        // 1c. BGM mode & enemy intensity -> kind 2: [2, mode, intensity, 0, 0]
+        // 1c. Biome & procedural composer seed -> kind 4: [4, biome_id, biome_seed, 0, 0]
+        let biome_id: u8 = match snap.map.biome {
+            BiomeKind::HighlandRuins => 0,
+            BiomeKind::AutumnSanctuary => 1,
+            BiomeKind::MidnightCrypt => 2,
+            BiomeKind::ObsidianCitadel => 3,
+        };
+        if self.last_biome_cmd != Some((biome_id, snap.map.biome_seed)) {
+            self.last_biome_cmd = Some((biome_id, snap.map.biome_seed));
+            self.pending_audio_cmds.extend_from_slice(&[
+                4,
+                biome_id as i32,
+                snap.map.biome_seed as i32,
+                0,
+                0,
+            ]);
+        }
+
+        // 1d. BGM mode & enemy intensity -> kind 2: [2, mode, intensity, 0, 0]
         let bgm_mode_id: u32 = if is_boss {
             2
         } else if in_combat {
@@ -743,6 +775,7 @@ impl GaemWebClient {
 
         // Keep fallback ScriptProcessor AudioEngine synced only when fallback is actually active.
         if self.fallback_audio_active {
+            self.audio.set_biome(biome_id, snap.map.biome_seed);
             self.audio.process_events(&snap.events, lx, ly);
             self.audio
                 .set_beam_audio(beam_active, beam_kind_id, (beam_pan_milli as f32) * 0.001);

@@ -3,19 +3,21 @@
 //!
 //! 100% allocation-free fixed-capacity voice pool suitable for `AudioWorklet` WASM.
 
-use std::f32::consts::TAU;
+use std::f64::consts::TAU as TAU_F64;
 
 use gaem_proto::{CastMode, ChannelKind, Element, SimEvent};
 
 use crate::osc::{
-    constant_power_pan, midi_to_hz, DutyCycle, LfsrNoise, NesOsc, PitchCurve, PitchEnv, Voice,
-    VolumeEnv, Waveform, MAX_PAN,
+    constant_power_pan, flush_denormal, midi_to_hz, DutyCycle, LfsrNoise, NesOsc, PitchCurve,
+    PitchEnv, Voice, VolumeEnv, Waveform, MAX_PAN,
 };
 
 const MAX_SFX_VOICES: usize = 64;
 const HARD_MAX_SFX_VOICES: usize = MAX_SFX_VOICES + 16;
 const EVENT_THROTTLE_SLOTS: usize = 9;
 const PAN_WORLD_SPAN: f32 = 9.0;
+const ATTEN_FULL_DIST: f32 = 6.0;
+const ATTEN_SILENT_DIST: f32 = 22.0;
 
 /// Stable numeric SFX IDs shared across `gaem-audio`, `gaem-web`, and `gaem-audio-worklet`.
 pub mod sfx_id {
@@ -48,6 +50,61 @@ pub mod sfx_id {
     pub const BOSS_WARD_BREAK: u32 = 26;
     pub const RUN_STARTED: u32 = 27;
     pub const RUN_VICTORY: u32 = 28;
+    pub const SPELL_MEND: u32 = 29;
+    /// Packed multi-element/mode spell-chord ID space (`>= 0x1000`), keeping `0..=29` stable.
+    pub const SPELL_COMBO_BASE: u32 = 0x1000;
+}
+
+#[inline]
+fn pack_spell_combo(mode: CastMode, elements: &[Element]) -> u32 {
+    let mode_bits: u32 = match mode {
+        CastMode::Forward => 0,
+        CastMode::SelfCast => 1,
+        CastMode::AoE => 2,
+    };
+    let count = elements.len().min(4) as u32;
+    let mut elem_bits = 0u32;
+    for (i, &el) in elements.iter().take(4).enumerate() {
+        elem_bits |= ((el as u32) & 0x3) << (i * 2);
+    }
+    sfx_id::SPELL_COMBO_BASE | (mode_bits << 11) | (count << 8) | elem_bits
+}
+
+#[inline]
+fn unpack_spell_combo(id: u32) -> (CastMode, [Element; 4], usize) {
+    let mode = match (id >> 11) & 0x3 {
+        1 => CastMode::SelfCast,
+        2 => CastMode::AoE,
+        _ => CastMode::Forward,
+    };
+    let count = (((id >> 8) & 0x7) as usize).min(4);
+    let mut elems = [Element::Fire; 4];
+    for (i, slot) in elems.iter_mut().enumerate().take(count) {
+        let code = ((id >> (i * 2)) & 0x3) as u8;
+        *slot = Element::from_u8(code).unwrap_or(Element::Fire);
+    }
+    (mode, elems, count)
+}
+
+/// Smooth quadratic 2D Euclidean distance rolloff:
+/// `1.0` within `6.0` tiles, smoothly decaying to `0.0` at `>= 22.0` tiles.
+#[inline]
+pub fn distance_attenuation(x: f32, y: f32, cam_x: f32, cam_y: f32) -> f32 {
+    let dx = x - cam_x;
+    let dy = y - cam_y;
+    let dist_sq = dx * dx + dy * dy;
+    if !dist_sq.is_finite() {
+        return 1.0;
+    }
+    if dist_sq <= ATTEN_FULL_DIST * ATTEN_FULL_DIST {
+        return 1.0;
+    }
+    if dist_sq >= ATTEN_SILENT_DIST * ATTEN_SILENT_DIST {
+        return 0.0;
+    }
+    let dist = dist_sq.sqrt();
+    let t = (dist - ATTEN_FULL_DIST) / (ATTEN_SILENT_DIST - ATTEN_FULL_DIST);
+    (1.0 - t) * (1.0 - t)
 }
 
 /// Deterministic spatial pan calculation from world X relative to camera X (`±0.55`).
@@ -61,40 +118,63 @@ pub fn spatial_pan(event_x: f32, cam_x: f32) -> f32 {
     }
 }
 
-/// Maps a simulation event to `(sfx_id, gain, pan, pitch)` for event-driven AudioWorklet dispatch.
-/// Pan is computed from horizontal screen offset relative to `cam_x` (clamped `±0.55`);
-/// boss and global fanfare events are strictly centered (`pan = 0.0`).
-pub fn event_to_sfx(ev: &SimEvent, cam_x: f32) -> Option<(u32, f32, f32, f32)> {
+/// Maps a simulation event to `(sfx_id, gain, pan, pitch)` for unified AudioWorklet & fallback dispatch.
+/// Applies 2D Euclidean distance attenuation relative to `(cam_x, cam_y)` (full within 6 tiles,
+/// smooth quadratic rolloff to silent beyond 22 tiles), clamps pan to `±0.55`, and keeps boss and
+/// global fanfare events strictly centered (`pan = 0.0`).
+pub fn event_to_sfx(ev: &SimEvent, cam_x: f32, cam_y: f32) -> Option<(u32, f32, f32, f32)> {
     match ev {
         SimEvent::SpellCast {
             x,
+            y,
             elements,
             mode,
+            chant,
             ..
         } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
             let pan = spatial_pan(*x, cam_x);
+            if chant.eq_ignore_ascii_case("MEND!") || chant.to_ascii_uppercase().contains("MEND") {
+                return Some((sfx_id::SPELL_MEND, atten, pan, 1.0));
+            }
             let mode_pitch = match mode {
                 CastMode::Forward => 1.0,
                 CastMode::SelfCast => 1.12,
                 CastMode::AoE => 0.88,
             };
-            let id = match elements.first() {
-                Some(Element::Fire) => sfx_id::SPELL_FIRE,
-                Some(Element::Ice) => sfx_id::SPELL_ICE,
-                Some(Element::Shock) => sfx_id::SPELL_SHOCK,
-                Some(Element::Shield) => sfx_id::SPELL_SHIELD,
-                None => match mode {
-                    CastMode::AoE => sfx_id::SPELL_AOE_THUMP,
-                    CastMode::SelfCast => sfx_id::SPELL_SELF_SHIMMER,
-                    CastMode::Forward => sfx_id::SPELL_FIRE,
-                },
+            let (id, base_gain) = if elements.is_empty() {
+                match mode {
+                    CastMode::AoE => (sfx_id::SPELL_AOE_THUMP, 1.0),
+                    CastMode::SelfCast => (sfx_id::SPELL_SELF_SHIMMER, 1.0),
+                    CastMode::Forward => (sfx_id::SPELL_FIRE, 0.85),
+                }
+            } else if elements.len() == 1 && *mode == CastMode::Forward {
+                let single_id = match elements[0] {
+                    Element::Fire => sfx_id::SPELL_FIRE,
+                    Element::Ice => sfx_id::SPELL_ICE,
+                    Element::Shock => sfx_id::SPELL_SHOCK,
+                    Element::Shield => sfx_id::SPELL_SHIELD,
+                };
+                (single_id, 0.95)
+            } else {
+                // Multi-element spell chord or AoE/SelfCast combo: encode full recipe into ID.
+                (pack_spell_combo(*mode, elements), 1.0)
             };
-            let combo_boost = (0.85 + 0.1 * (elements.len().min(3) as f32)).min(1.15);
-            Some((id, combo_boost, pan, mode_pitch))
+            Some((id, base_gain * atten, pan, mode_pitch))
         }
         SimEvent::Explosion {
-            x, radius, element, ..
+            x,
+            y,
+            radius,
+            element,
         } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
             let pan = spatial_pan(*x, cam_x);
             let size = (radius / 2.2).clamp(0.75, 1.45);
             let id = match element {
@@ -105,33 +185,45 @@ pub fn event_to_sfx(ev: &SimEvent, cam_x: f32) -> Option<(u32, f32, f32, f32)> {
             };
             // Bigger blasts drop pitch slightly for added weight.
             let pitch = (1.15 - size * 0.18).clamp(0.78, 1.15);
-            Some((id, size.clamp(0.8, 1.25), pan, pitch))
+            Some((id, size.clamp(0.8, 1.25) * atten, pan, pitch))
         }
-        SimEvent::PrismShatter { x, thermal, .. } => {
+        SimEvent::PrismShatter { x, y, thermal } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
             let pan = spatial_pan(*x, cam_x);
             let id = if *thermal {
                 sfx_id::PRISM_SHATTER_THERMAL
             } else {
                 sfx_id::PRISM_SHATTER
             };
-            Some((id, 1.0, pan, 1.0))
+            Some((id, atten, pan, 1.0))
         }
-        SimEvent::BoneCremate { x, sabotage, .. } => {
+        SimEvent::BoneCremate { x, y, sabotage } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
             let pan = spatial_pan(*x, cam_x);
             let id = if *sabotage {
                 sfx_id::BONE_CREMATE_SABOTAGE
             } else {
                 sfx_id::BONE_CREMATE
             };
-            Some((id, if *sabotage { 1.1 } else { 0.95 }, pan, 1.0))
+            Some((id, if *sabotage { 1.1 } else { 0.95 } * atten, pan, 1.0))
         }
         SimEvent::HitImpact {
             x,
+            y,
             amount,
             friendly_fire,
             heavy,
-            ..
         } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
             let pan = spatial_pan(*x, cam_x);
             let weight = (amount / 25.0).clamp(0.65, 1.3);
             let id = if *friendly_fire {
@@ -141,20 +233,36 @@ pub fn event_to_sfx(ev: &SimEvent, cam_x: f32) -> Option<(u32, f32, f32, f32)> {
             } else {
                 sfx_id::HIT_LIGHT
             };
-            Some((id, weight, pan, 1.0))
+            Some((id, weight * atten, pan, 1.0))
         }
-        SimEvent::BeamCross { x, .. } => Some((sfx_id::BEAM_CROSS, 1.0, spatial_pan(*x, cam_x), 1.0)),
-        SimEvent::SelfFreezeBowl { x, .. } => {
-            Some((sfx_id::SELF_FREEZE_BOWL, 1.0, spatial_pan(*x, cam_x), 1.0))
+        SimEvent::BeamCross { x, y } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
+            Some((sfx_id::BEAM_CROSS, atten, spatial_pan(*x, cam_x), 1.0))
         }
-        SimEvent::BoulderCrush { x, .. } => {
-            Some((sfx_id::BOULDER_CRUSH, 1.0, spatial_pan(*x, cam_x), 1.0))
+        SimEvent::SelfFreezeBowl { x, y } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
+            Some((sfx_id::SELF_FREEZE_BOWL, atten, spatial_pan(*x, cam_x), 1.0))
         }
-        SimEvent::DoorOpened { x, .. } => {
-            Some((sfx_id::DOOR_OPENED, 0.95, spatial_pan(*x, cam_x) * 0.6, 1.0))
+        SimEvent::BoulderCrush { x, y } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y);
+            if atten <= 0.005 {
+                return None;
+            }
+            Some((sfx_id::BOULDER_CRUSH, atten, spatial_pan(*x, cam_x), 1.0))
         }
-        SimEvent::SecretFound { x, .. } => {
-            Some((sfx_id::SECRET_FOUND, 1.0, spatial_pan(*x, cam_x) * 0.5, 1.0))
+        SimEvent::DoorOpened { x, y } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y).max(0.45);
+            Some((sfx_id::DOOR_OPENED, 0.95 * atten, spatial_pan(*x, cam_x) * 0.6, 1.0))
+        }
+        SimEvent::SecretFound { x, y } => {
+            let atten = distance_attenuation(*x, *y, cam_x, cam_y).max(0.65);
+            Some((sfx_id::SECRET_FOUND, atten, spatial_pan(*x, cam_x) * 0.5, 1.0))
         }
         SimEvent::PlayerDown { friendly_fire, .. } => {
             let id = if *friendly_fire {
@@ -168,7 +276,7 @@ pub fn event_to_sfx(ev: &SimEvent, cam_x: f32) -> Option<(u32, f32, f32, f32)> {
         SimEvent::RelicPicked { .. } => Some((sfx_id::RELIC_PICKED, 1.0, 0.0, 1.0)),
         SimEvent::BossWardBreak { phase, .. } => {
             // Boss events are strictly centered (`pan = 0.0`).
-            let pitch = 2.0_f32.powf((*phase.min(&4) as f32 * 2.0) / 12.0);
+            let pitch = 2.0_f32.powf(((*phase).min(4) as f32 * 2.0) / 12.0);
             Some((sfx_id::BOSS_WARD_BREAK, 1.1, 0.0, pitch))
         }
         SimEvent::RunStarted { floor, .. } => {
@@ -290,6 +398,14 @@ impl SfxEngine {
         } else {
             1.0
         };
+
+        if id >= sfx_id::SPELL_COMBO_BASE {
+            if self.allow_throttled(0, 0.025) {
+                let (mode, elems, count) = unpack_spell_combo(id);
+                self.play_spell_cast(&elems[..count], mode, g, p);
+            }
+            return;
+        }
 
         match id {
             sfx_id::SPELL_FIRE => {
@@ -433,6 +549,11 @@ impl SfxEngine {
             sfx_id::BOSS_WARD_BREAK => self.play_boss_ward_break(pm, g),
             sfx_id::RUN_STARTED => self.play_run_started_pitch(pm),
             sfx_id::RUN_VICTORY => self.play_run_victory(),
+            sfx_id::SPELL_MEND => {
+                if self.allow_throttled(0, 0.025) {
+                    self.play_mend_heal(g, p);
+                }
+            }
             _ => {}
         }
     }
@@ -556,130 +677,46 @@ impl SfxEngine {
         }
     }
 
-    fn spatial_gain(x: f32, y: f32, lx: f32, ly: f32) -> f32 {
-        let dx = x - lx;
-        let dy = y - ly;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if !dist.is_finite() || dist <= 4.5 {
-            1.0
-        } else if dist >= 42.0 {
-            0.14
-        } else {
-            let t = (dist - 4.5) / 37.5;
-            let curve = (1.0 - t) * (1.0 - t);
-            0.14 + 0.86 * curve
+    fn trigger_event(&mut self, event: &SimEvent, lx: f32, ly: f32) {
+        // Unified dispatch path: fallback AudioEngine and AudioWorklet share the exact same
+        // `event_to_sfx -> trigger_sfx_id` mapping so both paths never diverge.
+        if let Some((id, gain, pan, pitch)) = event_to_sfx(event, lx, ly) {
+            self.trigger_sfx_id(id, gain, pan, pitch);
         }
     }
 
-    fn trigger_event(&mut self, event: &SimEvent, lx: f32, ly: f32) {
-        match event {
-            SimEvent::SpellCast {
-                x,
-                y,
-                elements,
-                mode,
-                ..
-            } => {
-                if self.allow_throttled(0, 0.025) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_spell_cast(elements, *mode, g, pan);
-                }
-            }
-            SimEvent::Explosion {
-                x,
-                y,
-                radius,
-                element,
-            } => {
-                if self.allow_throttled(1, 0.028) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_explosion(*radius, *element, g, pan, 1.0);
-                }
-            }
-            SimEvent::PrismShatter { x, y, thermal } => {
-                if self.allow_throttled(2, 0.030) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_prism_shatter(*thermal, g, pan, 1.0);
-                }
-            }
-            SimEvent::BoneCremate { x, y, sabotage } => {
-                if *sabotage || self.allow_throttled(3, 0.030) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_bone_cremate(*sabotage, g, pan);
-                }
-            }
-            SimEvent::HitImpact {
-                x,
-                y,
-                amount,
-                friendly_fire,
-                heavy,
-            } => {
-                let slot = if *friendly_fire { 8 } else { 4 };
-                if self.allow_throttled(slot, 0.028) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_hit_impact(*amount, *friendly_fire, *heavy, g, pan, 1.0);
-                }
-            }
-            SimEvent::BeamCross { x, y } => {
-                if self.allow_throttled(5, 0.045) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_beam_cross(g, pan);
-                }
-            }
-            SimEvent::SelfFreezeBowl { x, y } => {
-                if self.allow_throttled(6, 0.035) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_self_freeze_bowl(g, pan);
-                }
-            }
-            SimEvent::BoulderCrush { x, y } => {
-                if self.allow_throttled(7, 0.035) {
-                    let g = Self::spatial_gain(*x, *y, lx, ly);
-                    let pan = spatial_pan(*x, lx);
-                    self.play_boulder_crush(g, pan);
-                }
-            }
-            SimEvent::DoorOpened { x, y } => {
-                let g = Self::spatial_gain(*x, *y, lx, ly).max(0.55);
-                let pan = spatial_pan(*x, lx) * 0.6;
-                self.play_door_opened(g, pan);
-            }
-            SimEvent::SecretFound { x, y } => {
-                let g = Self::spatial_gain(*x, *y, lx, ly).max(0.75);
-                let pan = spatial_pan(*x, lx) * 0.5;
-                self.play_secret_found(g, pan);
-            }
-            SimEvent::PlayerDown { friendly_fire, .. } => {
-                self.play_player_down(*friendly_fire);
-            }
-            SimEvent::PlayerRevived { .. } => {
-                self.play_player_revived();
-            }
-            SimEvent::RelicPicked { .. } => {
-                self.play_relic_picked();
-            }
-            SimEvent::BossWardBreak { x, y, phase } => {
-                let g = Self::spatial_gain(*x, *y, lx, ly).max(0.8);
-                let pitch = 2.0_f32.powf(((*phase).min(4) as f32 * 2.0) / 12.0);
-                self.play_boss_ward_break(pitch, g);
-            }
-            SimEvent::RunStarted { floor, .. } => {
-                let shift = (floor.saturating_sub(1)).min(6) as f32;
-                let pitch = 2.0_f32.powf(shift / 12.0);
-                self.play_run_started_pitch(pitch);
-            }
-            SimEvent::RunVictory { .. } => {
-                self.play_run_victory();
-            }
+    /// Bright emerald harmonic Mend chime (`G5 -> B5 -> D6 -> G6` + warm triangle pad).
+    fn play_mend_heal(&mut self, g: f32, pan: f32) {
+        const CHIME: [f32; 4] = [79.0, 83.0, 86.0, 91.0];
+        for (i, &midi) in CHIME.iter().enumerate() {
+            let last = i == CHIME.len() - 1;
+            let s = self.next_seed();
+            self.push_voice(
+                Voice::new(
+                    Waveform::Pulse(if last { DutyCycle::D50 } else { DutyCycle::D25 }),
+                    PitchEnv::constant(midi_to_hz(midi))
+                        .with_vibrato(if last { 6.0 } else { 0.0 }, 14.0),
+                    VolumeEnv::note(0.003, 0.05, 0.65, if last { 0.18 } else { 0.04 }),
+                    if last { 0.30 } else { 0.085 },
+                    0.20 * g,
+                    s,
+                )
+                .with_pan(pan)
+                .with_delay(i as f32 * 0.042),
+            );
         }
+        let s_pad = self.next_seed();
+        self.push_voice(
+            Voice::new(
+                Waveform::Triangle,
+                PitchEnv::sweep(midi_to_hz(67.0), midi_to_hz(74.0), PitchCurve::Exp),
+                VolumeEnv::note(0.008, 0.09, 0.60, 0.14),
+                0.32,
+                0.24 * g,
+                s_pad,
+            )
+            .with_pan(pan * 0.5),
+        );
     }
 
     fn play_spell_element(&mut self, elem: Element, delay: f32, interval: f32, amp: f32, pan: f32) {
@@ -1665,7 +1702,8 @@ struct ChannelSynth {
     env: f32,
     pan: f32,
     target_pan: f32,
-    time: f32,
+    /// `f64` LFO clock wrapped cleanly modulo `2.0s` (exact integer cycles for all beam LFOs).
+    time: f64,
     osc_a: NesOsc,
     osc_b: NesOsc,
     noise_main: LfsrNoise,
@@ -1698,7 +1736,8 @@ impl ChannelSynth {
 
     fn set_sample_rate(&mut self, sample_rate: f32) {
         let sr = sample_rate.max(8000.0);
-        self.cryo_lp_alpha = (TAU * 3800.0 / (TAU * 3800.0 + sr)).clamp(0.01, 1.0);
+        let tau = std::f32::consts::TAU;
+        self.cryo_lp_alpha = (tau * 3800.0 / (tau * 3800.0 + sr)).clamp(0.01, 1.0);
         self.pan_smooth_alpha = (1.0 - (-25.0 / sr).exp()).clamp(0.0005, 1.0);
     }
 
@@ -1730,7 +1769,7 @@ impl ChannelSynth {
     }
 
     fn advance_muted(&mut self, dt_total: f32) {
-        self.time = (self.time + dt_total).rem_euclid(3600.0);
+        self.time = (self.time + dt_total as f64).rem_euclid(2.0);
         if self.active_kind.is_none() {
             self.env = 0.0;
             self.lp_state = 0.0;
@@ -1742,23 +1781,23 @@ impl ChannelSynth {
         let target = if self.active_kind.is_some() { 1.0 } else { 0.0 };
         let dt = 1.0 / sample_rate;
         let rate = if target > self.env { 45.0 } else { 22.0 };
-        self.env += (target - self.env) * (rate * dt).min(1.0);
+        self.env = flush_denormal(self.env + (target - self.env) * (rate * dt).min(1.0));
         if self.env < 0.0005 && target == 0.0 {
             self.env = 0.0;
             return (0.0, 0.0);
         }
 
         self.pan += (self.target_pan - self.pan) * self.pan_smooth_alpha;
-        self.time += dt;
-        if self.time >= 3600.0 {
-            self.time -= 3600.0;
+        self.time += 1.0 / (sample_rate as f64);
+        if self.time >= 2.0 {
+            self.time -= 2.0;
         }
         let kind = self.active_kind.unwrap_or(self.last_kind);
 
         let raw = match kind {
             ChannelKind::ShockBeam => {
-                let flutter = (self.time * 34.0 * TAU).sin();
-                let jitter = (self.time * 13.0 * TAU).sin() * 28.0;
+                let flutter = (self.time * 34.0 * TAU_F64).sin() as f32;
+                let jitter = ((self.time * 13.0 * TAU_F64).sin() as f32) * 28.0;
                 let fa = 240.0 + flutter * 42.0 + jitter;
                 let fb = 362.0 - flutter * 35.0;
                 let pa = self
@@ -1770,7 +1809,7 @@ impl ChannelSynth {
                 let crackle =
                     self.noise_crackle
                         .next_sample(3400.0 + flutter * 900.0, sample_rate, true);
-                let gate = if (self.time * 22.0 * TAU).sin() > 0.35 {
+                let gate = if (self.time * 22.0 * TAU_F64).sin() > 0.35 {
                     0.28
                 } else {
                     0.08
@@ -1778,8 +1817,8 @@ impl ChannelSynth {
                 pa * 0.14 + pb * 0.11 + crackle * gate
             }
             ChannelKind::CryoBeam => {
-                let trem = 0.65 + 0.35 * (self.time * 14.0 * TAU).sin();
-                let shimmer = (self.time * 7.5 * TAU).sin() * 18.0;
+                let trem = 0.65 + 0.35 * ((self.time * 14.0 * TAU_F64).sin() as f32);
+                let shimmer = ((self.time * 7.5 * TAU_F64).sin() as f32) * 18.0;
                 let p1 = self.osc_a.next_sample(
                     Waveform::Pulse(DutyCycle::D12_5),
                     1174.66 + shimmer,
@@ -1791,19 +1830,20 @@ impl ChannelSynth {
                     sample_rate,
                 );
                 let hiss = self.noise_main.next_sample(9600.0, sample_rate, false);
-                self.lp_state += self.cryo_lp_alpha * (hiss - self.lp_state);
+                self.lp_state = flush_denormal(self.lp_state + self.cryo_lp_alpha * (hiss - self.lp_state));
                 (p1 * 0.11 + p2 * 0.08) * trem + self.lp_state * 0.10
             }
             ChannelKind::Flamethrower => {
-                let flicker = 0.5 + 0.5 * (self.time * 11.0 * TAU).sin();
+                let flicker = 0.5 + 0.5 * ((self.time * 11.0 * TAU_F64).sin() as f32);
                 let roar_raw = self.noise_main.next_sample(
                     1650.0 + flicker * 850.0,
                     sample_rate,
                     false,
                 );
                 let cutoff = 680.0 + flicker * 520.0;
-                let alpha = (TAU * cutoff / (TAU * cutoff + sample_rate)).clamp(0.005, 1.0);
-                self.lp_state += alpha * (roar_raw - self.lp_state);
+                let tau = std::f32::consts::TAU;
+                let alpha = (tau * cutoff / (tau * cutoff + sample_rate)).clamp(0.005, 1.0);
+                self.lp_state = flush_denormal(self.lp_state + alpha * (roar_raw - self.lp_state));
 
                 let rumble = self.osc_a.next_sample(
                     Waveform::Triangle,
@@ -1812,8 +1852,9 @@ impl ChannelSynth {
                 );
 
                 let pop_noise = self.noise_crackle.next_sample(6400.0, sample_rate, false);
-                let crackle_env =
-                    ((self.time * 29.0 * TAU).sin() * (self.time * 17.0 * TAU).cos()).max(0.0);
+                let crackle_env = (((self.time * 29.0 * TAU_F64).sin()
+                    * (self.time * 17.0 * TAU_F64).cos()) as f32)
+                    .max(0.0);
                 let pop = if crackle_env > 0.72 {
                     pop_noise * 0.14
                 } else {

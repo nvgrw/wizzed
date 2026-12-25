@@ -1,10 +1,8 @@
 // Dedicated-thread Stereo WASM AudioWorkletProcessor for GAEM.
 // Runs standalone zero-wasm-bindgen `gaem_audio_worklet.wasm` directly on the
-// audio rendering thread (~3ms latency, zero SharedArrayBuffer, zero GC per
-// quantum), with a smooth 32-sample fade-out PCM fallback if ever fed raw chunks.
+// audio rendering thread (~3ms latency, zero SharedArrayBuffer, zero GC per quantum).
 
 const MAX_WASM_FRAMES = 256;
-const FADE_SAMPLES = 32;
 
 class GaemAudioProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -16,21 +14,9 @@ class GaemAudioProcessor extends AudioWorkletProcessor {
     this.bgmOn = 1;
     this.sfxOn = 1;
 
-    // Graceful fallback PCM queue (used only if WASM module fails to load)
-    this.pcmQueue = [];
-    this.pcmOffset = 0;
-    this.lastL = 0.0;
-    this.lastR = 0.0;
-    this.fadeRemaining = 0;
-
     this.port.onmessage = (ev) => {
       const msg = ev.data;
       if (!msg) return;
-
-      if (msg instanceof Float32Array && msg.length > 0) {
-        this.pcmQueue.push(msg);
-        return;
-      }
 
       if (msg.type === "init" && msg.module) {
         this.bgmOn = msg.bgmOn ? 1 : 0;
@@ -89,6 +75,8 @@ class GaemAudioProcessor extends AudioWorkletProcessor {
         exp.audio_set_bgm(a >>> 0, b >>> 0);
       } else if (kind === 3) {
         exp.audio_set_beam(a >>> 0, b >>> 0, c | 0);
+      } else if (kind === 4 && exp.audio_set_biome) {
+        exp.audio_set_biome(a >>> 0, b >>> 0);
       }
     }
   }
@@ -100,76 +88,35 @@ class GaemAudioProcessor extends AudioWorkletProcessor {
     const outR = out[1] || null;
     const totalFrames = outL.length;
 
-    if (this.exports) {
-      const exp = this.exports;
-      let offset = 0;
-      while (offset < totalFrames) {
-        const n = Math.min(MAX_WASM_FRAMES, totalFrames - offset);
-        const ptr = exp.audio_render_stereo(n) >>> 0;
-        if (this.memBuf !== exp.memory.buffer) {
-          this.memBuf = exp.memory.buffer;
-          this.memF32 = new Float32Array(this.memBuf);
-        }
-        const f32 = this.memF32;
-        const base = ptr >>> 2;
-        if (outR) {
-          for (let i = 0; i < n; i++) {
-            const l = f32[base + i * 2];
-            const r = f32[base + i * 2 + 1];
-            outL[offset + i] = l;
-            outR[offset + i] = r;
-          }
-          this.lastL = outL[offset + n - 1];
-          this.lastR = outR[offset + n - 1];
-        } else {
-          for (let i = 0; i < n; i++) {
-            const m = 0.5 * (f32[base + i * 2] + f32[base + i * 2 + 1]);
-            outL[offset + i] = m;
-          }
-          this.lastL = outL[offset + n - 1];
-          this.lastR = this.lastL;
-        }
-        offset += n;
-      }
+    const exp = this.exports;
+    if (!exp) {
+      outL.fill(0);
+      if (outR) outR.fill(0);
       return true;
     }
 
-    // Fallback: drain main-thread PCM chunks if provided, with clickless 32-sample fade on underrun
-    let written = 0;
-    while (written < totalFrames && this.pcmQueue.length > 0) {
-      const cur = this.pcmQueue[0];
-      const avail = cur.length - this.pcmOffset;
-      const take = Math.min(avail, totalFrames - written);
-      const slice = cur.subarray(this.pcmOffset, this.pcmOffset + take);
-      outL.set(slice, written);
-      if (outR) outR.set(slice, written);
-      this.lastL = slice[take - 1];
-      this.lastR = this.lastL;
-      this.fadeRemaining = FADE_SAMPLES;
-      written += take;
-      this.pcmOffset += take;
-
-      if (this.pcmOffset >= cur.length) {
-        const done = this.pcmQueue.shift();
-        this.pcmOffset = 0;
-        this.port.postMessage(done, [done.buffer]);
+    let offset = 0;
+    while (offset < totalFrames) {
+      const n = Math.min(MAX_WASM_FRAMES, totalFrames - offset);
+      const ptr = exp.audio_render_stereo(n) >>> 0;
+      if (this.memBuf !== exp.memory.buffer) {
+        this.memBuf = exp.memory.buffer;
+        this.memF32 = new Float32Array(this.memBuf);
       }
-    }
-
-    if (written < totalFrames) {
-      for (let i = written; i < totalFrames; i++) {
-        if (this.fadeRemaining > 0) {
-          const g = this.fadeRemaining / FADE_SAMPLES;
-          outL[i] = this.lastL * g;
-          if (outR) outR[i] = this.lastR * g;
-          this.fadeRemaining -= 1;
-        } else {
-          outL[i] = 0.0;
-          if (outR) outR[i] = 0.0;
+      const f32 = this.memF32;
+      const base = ptr >>> 2;
+      if (outR) {
+        for (let i = 0; i < n; i++) {
+          outL[offset + i] = f32[base + i * 2];
+          outR[offset + i] = f32[base + i * 2 + 1];
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          outL[offset + i] = 0.5 * (f32[base + i * 2] + f32[base + i * 2 + 1]);
         }
       }
+      offset += n;
     }
-
     return true;
   }
 }

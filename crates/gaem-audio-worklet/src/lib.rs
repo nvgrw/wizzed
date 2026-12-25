@@ -81,6 +81,17 @@ pub extern "C" fn audio_set_bgm(mode: u32, intensity: u32) {
     });
 }
 
+/// Set active biome (`0=HighlandRuins, 1=AutumnSanctuary, 2=MidnightCrypt, 3=ObsidianCitadel`)
+/// and deterministic procedural composer seed.
+#[no_mangle]
+pub extern "C" fn audio_set_biome(biome: u32, seed: u32) {
+    let biome_id = (biome % 4) as u8;
+    with_state(|state| {
+        let engine = ensure_engine(state);
+        engine.set_biome(biome_id, seed);
+    });
+}
+
 /// Set continuous spell beam audio (`active != 0`, `kind`: `0=Shock, 1=Cryo, 2=Flame`, `pan_milli` in `[-1000, 1000]`).
 #[no_mangle]
 pub extern "C" fn audio_set_beam(active: u32, kind: u32, pan_milli: i32) {

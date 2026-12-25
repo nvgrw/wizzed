@@ -27,6 +27,16 @@ pub fn constant_power_pan(pan: f32) -> (f32, f32) {
     (angle.cos(), angle.sin())
 }
 
+/// Snap subnormal/denormal floats to strict `0.0` to prevent CPU/WASM pipeline stalls.
+#[inline]
+pub fn flush_denormal(x: f32) -> f32 {
+    if x.abs() < 1.0e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
 /// 2nd-order PolyBLEP residual for band-limiting step discontinuities on pulse edges.
 #[inline]
 fn poly_blep(t: f64, dt: f64) -> f64 {
@@ -175,15 +185,16 @@ impl NesOsc {
                     self.phase -= 1.0;
                 }
                 let d = duty.ratio();
-                // Zero-mean pulse with PolyBLEP applied to BOTH rising (0.0) and falling (d) edges.
+                // Zero-mean pulse has unit step height (1.0, not 2.0), so scale the +/-2.0
+                // PolyBLEP residual by 0.5 on BOTH rising (0.0) and falling (d) edges.
                 let mut raw = if self.phase < d { 1.0 - d } else { -d };
-                raw += poly_blep(self.phase, dt);
+                raw += 0.5 * poly_blep(self.phase, dt);
                 let shifted = if self.phase >= d {
                     self.phase - d
                 } else {
                     self.phase - d + 1.0
                 };
-                raw -= poly_blep(shifted, dt);
+                raw -= 0.5 * poly_blep(shifted, dt);
                 ((raw * 1.12) as f32).clamp(-1.0, 1.0)
             }
             Waveform::Triangle => {
@@ -494,8 +505,9 @@ impl Voice {
         } else {
             0.0
         };
-        self.env_smooth += self.env_lp_alpha * (target_env - self.env_smooth);
+        self.env_smooth = flush_denormal(self.env_smooth + self.env_lp_alpha * (target_env - self.env_smooth));
         if self.env_smooth < 1e-5 && target_env == 0.0 {
+            self.env_smooth = 0.0;
             return (0.0, 0.0);
         }
 
@@ -533,7 +545,7 @@ impl Voice {
 
         let mut s = self.osc.next_sample(self.waveform, freq, sample_rate);
         if self.lp_cutoff_hz.is_some() {
-            self.lp_state += self.lp_alpha * (s - self.lp_state);
+            self.lp_state = flush_denormal(self.lp_state + self.lp_alpha * (s - self.lp_state));
             s = self.lp_state;
         }
 
@@ -581,7 +593,7 @@ impl DcBlocker {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let safe_x = if x.is_finite() { x } else { 0.0 };
-        let y = safe_x - self.prev_in + self.coeff * self.prev_out;
+        let y = flush_denormal(safe_x - self.prev_in + self.coeff * self.prev_out);
         self.prev_in = safe_x;
         self.prev_out = y;
         y

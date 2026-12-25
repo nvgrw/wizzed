@@ -134,7 +134,9 @@ let audioInitPending = false;
 let audioReady = false;
 let muted = false;
 let bgmEnabled = true;
+let lastBiomeCmd = null;
 let lastBgmCmd = null;
+let lastBeamCmd = null;
 let reloadTriggered = false;
 let manualRefreshPending = false;
 let localHealCd = 0;
@@ -319,15 +321,48 @@ function sendAudioGains() {
   }
 }
 
+function replayCachedAudioState(node) {
+  if (!node) return;
+  const cached = [];
+  if (lastBiomeCmd) cached.push(lastBiomeCmd);
+  if (lastBgmCmd) cached.push(lastBgmCmd);
+  if (lastBeamCmd) cached.push(lastBeamCmd);
+  if (cached.length === 0) return;
+  const merged = new Int32Array(cached.length * 5);
+  for (let i = 0; i < cached.length; i++) {
+    merged.set(cached[i], i * 5);
+  }
+  node.port.postMessage({ type: "cmds", cmds: merged }, [merged.buffer]);
+}
+
+function recoverResumedAudio() {
+  audioWasInterrupted = false;
+  if (audioWorkletNode && audioWorkletWasmReady) {
+    audioWorkletNode.port.postMessage({ type: "reset" });
+    replayCachedAudioState(audioWorkletNode);
+  }
+  if (client && typeof client.on_audio_reset === "function") {
+    try {
+      client.on_audio_reset();
+    } catch {}
+  }
+  pumpAudioCommands();
+}
+
 function pumpAudioCommands() {
   if (!client || typeof client.drain_audio_commands !== "function") return;
   const cmds = client.drain_audio_commands();
   if (!cmds || cmds.length === 0) return;
 
-  // Remember latest BGM mode/intensity so unlocking audio after boot starts the right track immediately
+  // Cache latest biome, BGM, and beam states so unlock/interruption resume replays exact audio immediately
   for (let i = 0; i + 4 < cmds.length; i += 5) {
-    if (cmds[i] === 2) {
+    const kind = cmds[i];
+    if (kind === 4) {
+      lastBiomeCmd = new Int32Array([4, cmds[i + 1], cmds[i + 2], 0, 0]);
+    } else if (kind === 2) {
       lastBgmCmd = new Int32Array([2, cmds[i + 1], cmds[i + 2], 0, 0]);
+    } else if (kind === 3) {
+      lastBeamCmd = new Int32Array([3, cmds[i + 1], cmds[i + 2], cmds[i + 3], 0]);
     }
   }
 
@@ -375,10 +410,7 @@ async function setupAudioGraph() {
       if (audioCtx.state === "interrupted" || audioCtx.state === "suspended") {
         audioWasInterrupted = true;
       } else if (audioCtx.state === "running" && audioWasInterrupted) {
-        audioWasInterrupted = false;
-        if (audioWorkletNode && audioWorkletWasmReady) {
-          audioWorkletNode.port.postMessage({ type: "reset" });
-        }
+        recoverResumedAudio();
       }
     };
 
@@ -401,23 +433,28 @@ async function setupAudioGraph() {
           outputChannelCount: [2],
         });
 
+        const fallbackFromBrokenWorklet = (reason) => {
+          console.warn("WASM AudioWorklet error, activating ScriptProcessor fallback:", reason);
+          audioWorkletWasmReady = false;
+          try {
+            workletNode.disconnect();
+          } catch {}
+          if (audioWorkletNode === workletNode) audioWorkletNode = null;
+          audioReady = false;
+          attachFallbackScriptProcessor();
+        };
+
         workletNode.port.onmessage = (ev) => {
           const msg = ev.data;
           if (msg && msg.type === "error") {
-            console.warn("WASM AudioWorklet init error, falling back:", msg.error);
-            audioWorkletWasmReady = false;
-            try {
-              workletNode.disconnect();
-            } catch {}
-            audioWorkletNode = null;
-            audioReady = false;
-            attachFallbackScriptProcessor();
+            fallbackFromBrokenWorklet(msg.error);
           }
         };
+        workletNode.onprocessorerror = (ev) => {
+          fallbackFromBrokenWorklet(ev && ev.message ? ev.message : "processorerror");
+        };
 
-        workletNode.connect(audioCtx.destination);
-        audioWorkletNode = workletNode;
-        audioWorkletWasmReady = true;
+        // Post init BEFORE connecting or marking ready so DataCloneError cleanly falls back
         workletNode.port.postMessage({
           type: "init",
           module: wasmModule,
@@ -426,9 +463,15 @@ async function setupAudioGraph() {
           sfxOn: muted ? 0 : 1,
         });
 
-        if (lastBgmCmd) {
-          const replay = new Int32Array(lastBgmCmd);
-          workletNode.port.postMessage({ type: "cmds", cmds: replay }, [replay.buffer]);
+        workletNode.connect(audioCtx.destination);
+        audioWorkletNode = workletNode;
+        audioWorkletWasmReady = true;
+
+        replayCachedAudioState(workletNode);
+        if (client && typeof client.on_audio_reset === "function") {
+          try {
+            client.on_audio_reset();
+          } catch {}
         }
         pumpAudioCommands();
         audioReady = true;
@@ -462,10 +505,7 @@ function unlockAudio() {
       audioCtx
         .resume()
         .then(() => {
-          if (wasInt && audioWorkletNode && audioWorkletWasmReady) {
-            audioWasInterrupted = false;
-            audioWorkletNode.port.postMessage({ type: "reset" });
-          }
+          if (wasInt) recoverResumedAudio();
         })
         .catch(() => {});
     }
@@ -2103,10 +2143,7 @@ async function main() {
         audioCtx
           .resume()
           .then(() => {
-            if (audioWorkletNode && audioWorkletWasmReady) {
-              audioWasInterrupted = false;
-              audioWorkletNode.port.postMessage({ type: "reset" });
-            }
+            recoverResumedAudio();
           })
           .catch(() => {});
       }
