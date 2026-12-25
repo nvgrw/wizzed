@@ -35,6 +35,7 @@ use crate::db::{AccountStore, DbWorker, SqliteAccountStore};
 
 const SIM_TICK_SECS: f32 = 0.05;
 const SIM_TICK_MS: u64 = 50;
+const DEFAULT_EMPTY_RESET_SECS: f32 = 60.0;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const EVENT_RING_TICKS: usize = 8;
@@ -188,12 +189,19 @@ async fn main() {
     let (tx_watch, _) = watch::channel::<Option<Arc<TickFrame>>>(None);
     let (world_tx, world_rx) = mpsc::channel::<WorldCmd>(WORLD_CMD_CHANNEL_CAP);
 
+    let empty_reset_secs = std::env::var("GAEM_EMPTY_RESET_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_EMPTY_RESET_SECS);
+
     spawn_world_actor(
         initial_world,
         world_rx,
         db.clone(),
         tx_watch.clone(),
         friendly_fire.clone(),
+        empty_reset_secs,
     );
 
     let state = AppState {
@@ -271,6 +279,29 @@ fn build_cors_layer(allow_dev: bool) -> CorsLayer {
     }
 }
 
+/// Advances the empty-world reset timer when 0 players are connected outside `GamePhase::Hub`.
+/// Cancels immediately if any player reconnects (preserving hot-join across brief refreshes or
+/// mobile screen locks). Returns `true` when the timeout expires and resets the world to Camp Hub.
+fn maybe_reset_empty_world(
+    world: &mut World,
+    empty_elapsed_secs: &mut f32,
+    dt: f32,
+    timeout_secs: f32,
+) -> bool {
+    if timeout_secs <= 0.0 || world.player_count() > 0 || world.is_hub() {
+        *empty_elapsed_secs = 0.0;
+        return false;
+    }
+    *empty_elapsed_secs += dt;
+    if *empty_elapsed_secs >= timeout_secs {
+        world.return_to_hub();
+        world.discard_pending_events();
+        *empty_elapsed_secs = 0.0;
+        return true;
+    }
+    false
+}
+
 /// Single-owner simulation actor: owns `World` and active account sessions exclusively
 /// with zero mutex contention, steps at 20Hz, offloads stat persistence asynchronously,
 /// and publishes coalescing `TickFrame`s over a `watch` channel.
@@ -280,6 +311,7 @@ fn spawn_world_actor(
     db: DbWorker,
     tx_watch: watch::Sender<Option<Arc<TickFrame>>>,
     friendly_fire: Arc<AtomicBool>,
+    empty_reset_secs: f32,
 ) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(SIM_TICK_MS));
@@ -291,13 +323,19 @@ fn spawn_world_actor(
         let mut event_ring: VecDeque<(u64, Vec<SimEvent>)> =
             VecDeque::with_capacity(EVENT_RING_TICKS);
         let mut cached_recent_events: Arc<Vec<(u64, Vec<SimEvent>)>> = Arc::new(Vec::new());
+        let mut empty_elapsed_secs: f32 = 0.0;
 
         loop {
             tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(c) => handle_world_cmd(&mut world, &mut sessions, &friendly_fire, c),
+                        Some(c) => {
+                            handle_world_cmd(&mut world, &mut sessions, &friendly_fire, c);
+                            if world.player_count() > 0 || world.is_hub() {
+                                empty_elapsed_secs = 0.0;
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -311,6 +349,22 @@ fn spawn_world_actor(
                     let deltas = world.drain_stat_deltas();
                     if !deltas.is_empty() {
                         db.enqueue_stat_deltas(deltas);
+                    }
+
+                    if maybe_reset_empty_world(
+                        &mut world,
+                        &mut empty_elapsed_secs,
+                        SIM_TICK_SECS,
+                        empty_reset_secs,
+                    ) {
+                        cached_tiles_rev = u32::MAX;
+                        cached_tiles_rle = Arc::new(Vec::new());
+                        event_ring.clear();
+                        cached_recent_events = Arc::new(Vec::new());
+                        info!(
+                            timeout_secs = empty_reset_secs,
+                            "World empty timeout reached — auto-reset to Camp Hub"
+                        );
                     }
 
                     if tx_watch.receiver_count() > 0 {
@@ -949,4 +1003,72 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("Shutdown signal received");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_world_resets_to_hub_after_timeout_and_cancels_on_reconnect() {
+        let mut world = World::new_run(42, 1);
+        let mut empty_elapsed = 0.0f32;
+        let timeout = 60.0f32;
+
+        // 40 seconds empty: must still be in ActiveRun so brief disconnects can hot-join
+        for _ in 0..800 {
+            assert!(!maybe_reset_empty_world(
+                &mut world,
+                &mut empty_elapsed,
+                SIM_TICK_SECS,
+                timeout
+            ));
+        }
+        assert!(!world.is_hub());
+        assert!(empty_elapsed >= 39.9);
+
+        // Player reconnects in time -> timer cancels immediately and run stays alive!
+        let pid = world.add_player(
+            "acct-1".into(),
+            "Wiz".into(),
+            RobeColor::Cobalt,
+            WizardHat::PointedHood,
+        );
+        assert!(!maybe_reset_empty_world(
+            &mut world,
+            &mut empty_elapsed,
+            SIM_TICK_SECS,
+            timeout
+        ));
+        assert_eq!(empty_elapsed, 0.0);
+        assert!(!world.is_hub());
+
+        // Player leaves for good -> after full 60s timeout, world auto-resets cleanly to Camp Hub!
+        world.remove_player(pid);
+        let mut reset_happened = false;
+        for _ in 0..1205 {
+            if maybe_reset_empty_world(&mut world, &mut empty_elapsed, SIM_TICK_SECS, timeout) {
+                reset_happened = true;
+                break;
+            }
+        }
+        assert!(reset_happened, "World must auto-reset to Camp Hub after empty timeout");
+        assert!(world.is_hub());
+        assert_eq!(empty_elapsed, 0.0);
+    }
+
+    #[test]
+    fn empty_world_reset_disabled_when_timeout_zero() {
+        let mut world = World::new_run(99, 1);
+        let mut empty_elapsed = 0.0f32;
+        for _ in 0..2000 {
+            assert!(!maybe_reset_empty_world(
+                &mut world,
+                &mut empty_elapsed,
+                SIM_TICK_SECS,
+                0.0
+            ));
+        }
+        assert!(!world.is_hub());
+    }
 }

@@ -32,6 +32,18 @@ impl World {
         self.map.tiles_rev
     }
 
+    /// True when the world is currently in the Camp Hub lobby.
+    #[inline]
+    pub fn is_hub(&self) -> bool {
+        matches!(self.phase, GamePhase::Hub)
+    }
+
+    /// Number of currently connected players in this world.
+    #[inline]
+    pub fn player_count(&self) -> usize {
+        self.players.len()
+    }
+
     /// Build a wire-ready `CompactWorldSnapshot` directly from `&mut World` (drains `pending_events`),
     /// avoiding per-tick `tiles`/`overlays` clones & full-grid overlay scans, and strictly FoW-culling
     /// both undiscovered `rooms` and overlays inside undiscovered rooms!
