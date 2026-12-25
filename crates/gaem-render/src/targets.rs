@@ -17,33 +17,37 @@ pub fn compute_virtual_size(width: u32, height: u32) -> (u32, u32) {
     (vw, vh)
 }
 
-/// Low internal 3D HDR resolution (t3ssel8r texel-density unification):
-/// targets `~320–400px` vertical height scaled by aspect ratio (`640×360` at 16:9, `640×296` on
-/// iPhone landscape, `184×400` on iPhone portrait), strictly within `240..=480` vertical height
-/// (when swapchain permits) and clamped safely to swapchain dimensions.
+/// Crisp native-resolution 3D HDR target size:
+/// renders 1:1 with the physical swapchain (`780×1688` iPhone portrait, `1688×780` iPhone landscape,
+/// `1280×720` / `1920×1080` desktop) so pixel-art tiles and 3D cel silhouettes stay Retina razor-sharp,
+/// capping proportionally only when the long edge exceeds `2048px` (e.g., 4K/5K desktop monitors).
 pub fn compute_hdr_size(swap_w: u32, swap_h: u32) -> (u32, u32) {
     let sw = swap_w.max(1);
     let sh = swap_h.max(1);
-    let aspect = sw as f32 / sh as f32;
-    let (raw_w, raw_h) = if aspect >= 1.0 {
-        let mut h = 360.0_f32;
-        let mut w = (h * aspect).round();
-        if w > 640.0 {
-            w = 640.0;
-            h = (w / aspect).clamp(240.0, 480.0);
-        }
-        (w, h)
-    } else {
-        let h = 400.0_f32;
-        let w = (h * aspect).max(160.0);
-        (w, h)
-    };
+    let max_edge = sw.max(sh);
+    if max_edge <= 2048 {
+        return (sw, sh);
+    }
+    let scale = 2048.0 / max_edge as f32;
     let even = |v: f32| -> u32 { (((v / 2.0).round() as u32) * 2).max(2) };
-    let max_h = sh.min(480);
-    let min_h = sh.min(240);
-    let hdr_h = even(raw_h).clamp(min_h, max_h).max(1);
-    let hdr_w = even(raw_w).min(sw).max(1);
+    let hdr_w = even(sw as f32 * scale).min(sw).max(1);
+    let hdr_h = even(sh as f32 * scale).min(sh).max(1);
     (hdr_w, hdr_h)
+}
+
+/// Bounded post-process / reflection base size (max 640px on the long edge) so Kawase bloom halo
+/// width, subtle DOF blur, and planar water reflections remain fast and DPR-consistent on Retina screens.
+fn compute_post_base_size(hdr_w: u32, hdr_h: u32) -> (u32, u32) {
+    let half_w = (hdr_w / 2).max(1);
+    let half_h = (hdr_h / 2).max(1);
+    let max_edge = half_w.max(half_h);
+    if max_edge <= 640 {
+        return (half_w, half_h);
+    }
+    let scale = 640.0 / max_edge as f32;
+    let pw = ((half_w as f32 * scale).round() as u32).max(1);
+    let ph = ((half_h as f32 * scale).round() as u32).max(1);
+    (pw, ph)
 }
 
 pub struct RenderTargets {
@@ -102,8 +106,7 @@ pub fn create_render_targets(
     let sh = swap_h.max(1);
     let (virt_w, virt_h) = compute_virtual_size(sw, sh);
     let (hdr_w, hdr_h) = compute_hdr_size(sw, sh);
-    let rw = (hdr_w / 2).max(1);
-    let rh = (hdr_h / 2).max(1);
+    let (rw, rh) = compute_post_base_size(hdr_w, hdr_h);
 
     let make_depth = |label: &str, w: u32, h: u32| {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -234,26 +237,26 @@ pub fn create_render_targets(
 
     let extract_uni = PostUniform {
         texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
-        params: [1.0, 0.35, 1.0, 0.0],
+        params: [1.15, 0.25, 1.0, 0.0],
     };
     let (extract_uni_buf, extract_uni_bg) =
         make_uni_bg("gaem-bloom-extract-uni", bytemuck::bytes_of(&extract_uni));
 
     let dof_uni = PostUniform {
-        texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
-        params: [0.0, 0.0, 1.20, 0.0],
+        texel_hdr: [1.0 / rw as f32, 1.0 / rh as f32, hdr_scale, inv_hdr_scale],
+        params: [0.0, 0.0, 1.15, 0.0],
     };
     let (dof_uni_buf, dof_uni_bg) =
         make_uni_bg("gaem-dof-blur-uni", bytemuck::bytes_of(&dof_uni));
 
     let (dof_blur_tex, dof_blur_view) = make_hdr_tex("gaem-dof-blur", rw, rh);
 
-    // 4-level Kawase Downsample Pyramid: 1/2, 1/4, 1/8, 1/16
+    // 4-level Kawase Downsample Pyramid starting from DPR-normalized `post_base_size` (rw×rh)
     let d_dims = [
-        ((hdr_w / 2).max(1), (hdr_h / 2).max(1)),
-        ((hdr_w / 4).max(1), (hdr_h / 4).max(1)),
-        ((hdr_w / 8).max(1), (hdr_h / 8).max(1)),
-        ((hdr_w / 16).max(1), (hdr_h / 16).max(1)),
+        (rw, rh),
+        ((rw / 2).max(1), (rh / 2).max(1)),
+        ((rw / 4).max(1), (rh / 4).max(1)),
+        ((rw / 8).max(1), (rh / 8).max(1)),
     ];
     let (bd0, bdv0) = make_hdr_tex("gaem-bloom-down-0", d_dims[0].0, d_dims[0].1);
     let (bd1, bdv1) = make_hdr_tex("gaem-bloom-down-1", d_dims[1].0, d_dims[1].1);
@@ -262,11 +265,11 @@ pub fn create_render_targets(
     let bloom_down_tex = [bd0, bd1, bd2, bd3];
     let bloom_down_view = [bdv0, bdv1, bdv2, bdv3];
 
-    // 4-level Kawase Upsample Pyramid: 1/8 (+down2), 1/4 (+down1), 1/2 (+down0), 1/1 (final tent)
+    // 4-level Kawase Upsample Pyramid: 1/4 (+down2), 1/2 (+down1), 1/1 (+down0), final smooth tent
     let (bu0, buv0) = make_hdr_tex("gaem-bloom-up-0", d_dims[2].0, d_dims[2].1);
     let (bu1, buv1) = make_hdr_tex("gaem-bloom-up-1", d_dims[1].0, d_dims[1].1);
     let (bu2, buv2) = make_hdr_tex("gaem-bloom-up-2", d_dims[0].0, d_dims[0].1);
-    let (bu3, buv3) = make_hdr_tex("gaem-bloom-up-3", hdr_w, hdr_h);
+    let (bu3, buv3) = make_hdr_tex("gaem-bloom-up-3", d_dims[0].0, d_dims[0].1);
     let bloom_up_tex = [bu0, bu1, bu2, bu3];
     let bloom_up_view = [buv0, buv1, buv2, buv3];
 

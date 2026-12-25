@@ -722,11 +722,18 @@ impl Renderer {
         // 3. Rebuild static 3D dungeon mesh & wall occluders ONLY when `tiles_rev` changes!
         self.ensure_dungeon_cached(snap);
 
+        let native_1to1 =
+            self.targets.hdr_w == self.config.width && self.targets.hdr_h == self.config.height;
+        let active_cam_pos = if native_1to1 { cam.smooth_cam_pos } else { cam.cam_pos };
+        let active_main_vp = if native_1to1 { cam.smooth_main_vp } else { cam.snapped_main_vp };
+        let active_refl_vp = if native_1to1 { cam.smooth_refl_vp } else { cam.snapped_refl_vp };
+        let active_subpixel = if native_1to1 { glam::Vec2::ZERO } else { cam.subpixel_uv };
+
         // 4. Populate pure CPU 3D scene lists & native-res 2D HUD overlays
         self.frame_lists.build_scene_3d(
             snap,
             &self.particles,
-            cam.cam_pos,
+            active_cam_pos,
             cam.cam_fwd,
             cam.focus_xz,
             t,
@@ -749,11 +756,11 @@ impl Renderer {
 
         let (main_scene_uni, refl_scene_uni) = self.lighting.build_scene_uniforms(
             snap,
-            cam.cam_pos,
+            active_cam_pos,
             cam.cam_fwd,
             cam.focus_xz,
-            cam.snapped_main_vp,
-            cam.snapped_refl_vp,
+            active_main_vp,
+            active_refl_vp,
             self.particles.impact_flash,
             self.hdr_scale,
             self.inv_hdr_scale,
@@ -766,23 +773,23 @@ impl Renderer {
             .write_buffer(&self.main_scene_uni_buf, 0, bytemuck::bytes_of(&main_scene_uni));
         self.queue
             .write_buffer(&self.refl_scene_uni_buf, 0, bytemuck::bytes_of(&refl_scene_uni));
-        let sharp_band = if aspect < 0.8 { 0.105 } else { 0.085 };
+        let sharp_band = if aspect < 0.8 { 0.125 } else { 0.105 };
         self.queue.write_buffer(
             &self.composite_uni_buf,
             0,
             bytemuck::bytes_of(&CompositeUniform {
-                subpixel_hdr_size: [cam.subpixel_uv.x, cam.subpixel_uv.y, hdr_w, hdr_h],
+                subpixel_hdr_size: [active_subpixel.x, active_subpixel.y, hdr_w, hdr_h],
                 hdr_bloom_dof: [
                     self.inv_hdr_scale,
-                    0.34,
+                    0.24,
                     cam.focus_depth,
                     if self.dof_enabled { 1.0 } else { 0.0 },
                 ],
                 surface_params: [
                     if self.surface_is_srgb { 1.0 } else { 0.0 },
-                    0.68,
+                    0.40,
                     sharp_band,
-                    0.0,
+                    if native_1to1 { 1.0 } else { 0.0 },
                 ],
             }),
         );
@@ -1506,15 +1513,14 @@ mod tests {
 
     #[test]
     fn hdr_resolution_and_light_cap_fade_behave_cleanly() {
-        assert_eq!(compute_hdr_size(1280, 720), (640, 360));
-        assert_eq!(compute_hdr_size(1920, 1080), (640, 360));
-        let (lw, lh) = compute_hdr_size(1688, 780);
-        assert_eq!(lw, 640);
-        assert!((280..=310).contains(&lh), "expected ~296px on iPhone landscape, got {lw}x{lh}");
-        let (pw, ph) = compute_hdr_size(780, 1688);
-        assert_eq!(ph, 400);
-        assert!((176..=192).contains(&pw), "expected ~184x400 on iPhone portrait, got {pw}x{ph}");
+        assert_eq!(compute_hdr_size(1280, 720), (1280, 720));
+        assert_eq!(compute_hdr_size(1920, 1080), (1920, 1080));
+        assert_eq!(compute_hdr_size(1688, 780), (1688, 780));
+        assert_eq!(compute_hdr_size(780, 1688), (780, 1688));
         assert_eq!(compute_hdr_size(320, 200), (320, 200));
+        let (uw, uh) = compute_hdr_size(3840, 2160);
+        assert_eq!(uw, 2048);
+        assert_eq!(uh, 1152);
 
         assert_eq!(compute_light_cap_fade(-20.0, Some(-19.5)), 1.0);
         assert_eq!(compute_light_cap_fade(5.0, None), 1.0);

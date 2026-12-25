@@ -24,6 +24,8 @@ pub struct CameraFrame {
     pub snapped_main_vp: Mat4,
     pub smooth_main_vp: Mat4,
     pub snapped_refl_vp: Mat4,
+    pub smooth_refl_vp: Mat4,
+    pub smooth_cam_pos: Vec3,
     pub subpixel_uv: Vec2,
     pub focus_depth: f32,
     pub focus_xz: Vec2,
@@ -159,6 +161,7 @@ impl CameraState {
         let mirror = Mat4::from_translation(Vec3::new(0.0, 2.0 * WATER_Y, 0.0))
             * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
         let snapped_refl_vp = snapped_main_vp * mirror;
+        let smooth_refl_vp = smooth_main_vp * mirror;
 
         // Wizard's normalized linear camera depth for tilt-shift DOF focus plane!
         let wizard_world = Vec3::new(wizard_world_xz.x, 0.45, wizard_world_xz.y);
@@ -173,6 +176,8 @@ impl CameraState {
             snapped_main_vp,
             smooth_main_vp,
             snapped_refl_vp,
+            smooth_refl_vp,
+            smooth_cam_pos,
             subpixel_uv,
             focus_depth,
             focus_xz: self.camera_focus,
