@@ -1641,16 +1641,16 @@ fn paint_architectural_tiles(c: &mut Canvas) {
 fn paint_outdoor_tiles(c: &mut Canvas) {
     let meadow_pal = |ch: u8| -> [u8; 4] {
         match ch {
-            b'd' => [78, 152, 62, 255],   // rich shaded grass tuft
-            b'm' => [98, 178, 74, 255],   // vibrant sunlit meadow grass
-            b'l' => [122, 198, 86, 255],  // bright lime grass highlight
-            b'h' => [150, 218, 108, 255], // sunny blade tip
-            b's' => [186, 190, 178, 255], // sunlit stepping stone
-            b'S' => [156, 162, 150, 255], // stepping stone edge
-            b'y' => [255, 232, 92, 255],  // sunny yellow wildflower
-            b'w' => [252, 252, 242, 255], // daisy white petal
-            b'b' => [130, 206, 255, 255], // tiny forget-me-not sky blossom
-            _ => [98, 178, 74, 255],
+            b'd' => [64, 96, 54, 255],    // rich earthy shaded grass tuft
+            b'm' => [84, 120, 66, 255],   // natural painterly meadow grass
+            b'l' => [102, 138, 76, 255],  // soft warm sunlit grass
+            b'h' => [120, 154, 88, 255],  // subtle sunlit blade tip
+            b's' => [156, 152, 140, 255], // warm limestone pebble
+            b'S' => [126, 124, 114, 255], // pebble shadow edge
+            b'y' => [232, 206, 112, 255], // gentle buttercup wildflower
+            b'w' => [236, 234, 224, 255], // soft daisy petal
+            b'b' => [136, 178, 214, 255], // muted wild bluebell
+            _ => [84, 120, 66, 255],
         }
     };
 
@@ -1698,14 +1698,14 @@ fn paint_outdoor_tiles(c: &mut Canvas) {
 
     let autumn_pal = |ch: u8| -> [u8; 4] {
         match ch {
-            b'd' => [166, 136, 58, 255],  // warm golden-olive shade
-            b'm' => [196, 166, 76, 255],  // sunlit golden-olive grass
-            b'l' => [216, 186, 94, 255],  // warm sunlit highlight
-            b'h' => [236, 208, 118, 255], // bright honey grass tip
-            b'o' => [238, 136, 46, 255],  // vivid amber fallen leaf
-            b'r' => [216, 68, 44, 255],   // vivid crimson maple leaf
-            b'g' => [248, 198, 66, 255],  // sunlit gold leaf
-            _ => [196, 166, 76, 255],
+            b'd' => [96, 82, 48, 255],    // earthy woodland olive-umber shade
+            b'm' => [122, 104, 62, 255],  // calm painterly autumn grass
+            b'l' => [142, 122, 74, 255],  // gentle sunlit ochre highlight
+            b'h' => [162, 140, 88, 255],  // soft honey grass tip
+            b'o' => [196, 102, 34, 255],  // rich burnt-amber fallen leaf
+            b'r' => [172, 48, 34, 255],   // deep crimson maple leaf
+            b'g' => [206, 158, 52, 255],  // warm antique-gold leaf
+            _ => [122, 104, 62, 255],
         }
     };
 
@@ -1753,13 +1753,13 @@ fn paint_outdoor_tiles(c: &mut Canvas) {
 
     let desert_pal = |ch: u8| -> [u8; 4] {
         match ch {
-            b'd' => [204, 162, 92, 255],  // warm desert ripple trough
-            b'm' => [228, 194, 120, 255], // bright sunlit golden sand
-            b'l' => [242, 214, 146, 255], // sun-bleached sand crest
-            b'h' => [252, 232, 176, 255], // bright sunlit grain glint
-            b's' => [216, 178, 114, 255], // warm desert sandstone slab
-            b'k' => [178, 138, 78, 255],  // soft sunlit sandstone seam
-            _ => [228, 194, 120, 255],
+            b'd' => [146, 116, 70, 255],  // warm desert ripple trough
+            b'm' => [172, 142, 92, 255],  // natural warm sandstone sand
+            b'l' => [190, 162, 110, 255], // sunlit sand crest
+            b'h' => [206, 180, 130, 255], // gentle sunlit grain glint
+            b's' => [162, 132, 88, 255],  // weathered desert sandstone slab
+            b'k' => [126, 98, 60, 255],   // carved sandstone mortar seam
+            _ => [172, 142, 92, 255],
         }
     };
 
@@ -1807,13 +1807,13 @@ fn paint_outdoor_tiles(c: &mut Canvas) {
 
     let tundra_pal = |ch: u8| -> [u8; 4] {
         match ch {
-            b'd' => [178, 206, 230, 255], // crisp glacial shadow blue
-            b'm' => [214, 232, 246, 255], // sunlit alpine snow
-            b'l' => [234, 244, 254, 255], // bright snowdrift crest
-            b'h' => [250, 254, 255, 255], // sparkling snow glint
-            b'i' => [154, 198, 228, 255], // pale frosted ice-slate
-            b'k' => [138, 174, 204, 255], // soft frost seam
-            _ => [214, 232, 246, 255],
+            b'd' => [146, 172, 196, 255], // crisp glacial shadow blue
+            b'm' => [178, 196, 212, 255], // calm alpine snow
+            b'l' => [198, 212, 226, 255], // soft snowdrift crest
+            b'h' => [218, 230, 240, 255], // subtle snow glint
+            b'i' => [126, 164, 194, 255], // frosted ice-slate
+            b'k' => [108, 140, 168, 255], // stone frost seam
+            _ => [178, 196, 212, 255],
         }
     };
 

@@ -192,17 +192,13 @@ let mouseAimWorld = { x: 1.0, y: 0.0 };
 let mouseLeftDown = false;
 let mousePointerId = null;
 
-// Touch state
+// Touch state (left stick moves & steers aim; right CAST button is tap/hold)
 let touchMoveId = null;
 let touchMoveOrigin = { x: 0, y: 0 };
 let touchMoveScreen = { x: 0, y: 0 };
 let castStickId = null;
-let castStickCenter = { x: 0, y: 0 };
-let castStickDragged = false;
-let castStickCanceled = false;
 let castStickDown = false;
 let castStickAimWorld = { x: 1.0, y: 0.0 };
-let lastTouchAimMs = 0;
 
 // Ordered discrete actions queue (preserves rapid multi-taps & push/clear/cast ordering)
 const pendingActions = [];
@@ -904,19 +900,12 @@ function bindTouchControls() {
     document.getElementById("move-stick-base").classList.add("hidden");
 
     castStickId = null;
-    castStickDragged = false;
-    castStickCanceled = false;
     if (castStickDown) {
       castStickDown = false;
       flushInput(true);
     }
-    const castStick = document.getElementById("cast-stick");
-    const castKnob = document.getElementById("cast-stick-knob");
-    const aimLine = document.getElementById("cast-stick-aim-line");
-    castStick.classList.remove("active", "cancel");
-    castKnob.style.transform = "translate(0px, 0px)";
-    castKnob.textContent = "CAST";
-    aimLine.classList.add("hidden");
+    const castBtn = document.getElementById("cast-stick");
+    if (castBtn) castBtn.classList.remove("active");
   };
   resetTouchSticksFn = resetAllTouchSticks;
 
@@ -964,9 +953,10 @@ function bindTouchControls() {
     const ny = dist > 4 ? dy / dist : 0;
     touchMoveScreen.x = nx * (clamped / MAX_R);
     touchMoveScreen.y = ny * (clamped / MAX_R);
-    // Naturally face walk direction on touch when not actively aiming or within 650ms of cast aim
-    if (castStickId === null && dist > 8 && performance.now() - lastTouchAimMs > 650) {
-      castStickAimWorld = { x: nx, y: ny };
+    // Walk-to-aim on touch: movement stick always steers aim & active beams smoothly!
+    if (dist > 5) {
+      const w = screenToWorldDir(nx, ny);
+      if (w) castStickAimWorld = w;
     }
     stickKnob.style.transform = `translate(${nx * clamped}px, ${ny * clamped}px)`;
     syncLocalMotion();
@@ -1061,107 +1051,47 @@ function bindTouchControls() {
     mobHealBtn.addEventListener("pointerleave", clearHealPress);
   }
 
-  // Right-bottom Brawl-Stars CAST aim-stick:
-  // - Quick tap (< deadzone): auto-aims along movement vector & fires instant spell
-  // - Drag past deadzone: aims live + streams channeled beams/flamethrower
-  // - Drag back into center: enters red cancel zone (release aborts without firing!)
-  // - pointercancel / lostpointercapture: always aborts cleanly without firing!
-  const castStick = document.getElementById("cast-stick");
-  const castKnob = document.getElementById("cast-stick-knob");
-  const aimLine = document.getElementById("cast-stick-aim-line");
-  const CAST_R = 36;
-  const DEADZONE = 12;
-  const CANCEL_R = 14;
+  // Right-bottom Tap/Hold CAST button (aims along walk direction — no separate aim stick!):
+  // - Press & hold: immediately channels beams / flamethrower while left stick steers aim live
+  // - Tap (release): fires instant forward spells (safe no-op if a channeled beam already emptied queue)
+  // - Always reclaimable on fresh pointerdown so a dropped iOS pointer can never wedge casting!
+  const castBtn = document.getElementById("cast-stick");
 
   const resetCastVisual = () => {
-    castStick.classList.remove("active", "cancel");
-    castKnob.style.transform = "translate(0px, 0px)";
-    castKnob.textContent = "CAST";
-    aimLine.classList.add("hidden");
+    castBtn.classList.remove("active");
   };
 
-  castStick.addEventListener("pointerdown", (e) => {
-    if (castStickId !== null || isAnyModalOpen()) return;
+  castBtn.addEventListener("pointerdown", (e) => {
+    if (isAnyModalOpen()) return;
     unlockAudio();
     lastInputMode = "touch";
     e.preventDefault();
     try {
-      castStick.setPointerCapture(e.pointerId);
+      castBtn.setPointerCapture(e.pointerId);
     } catch {}
     castStickId = e.pointerId;
-    const rect = castStick.getBoundingClientRect();
-    castStickCenter = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    castStickDragged = false;
-    castStickCanceled = false;
-    castStickDown = false; // Wait until dragged past deadzone before channeling!
-    castStick.classList.add("active");
-  });
-
-  castStick.addEventListener("pointermove", (e) => {
-    if (e.pointerId !== castStickId) return;
-    const dx = e.clientX - castStickCenter.x;
-    const dy = e.clientY - castStickCenter.y;
-    const dist = Math.hypot(dx, dy);
-
-    if (dist > DEADZONE) {
-      castStickDragged = true;
-      castStickCanceled = false;
-      const sx = dx / dist;
-      const sy = dy / dist;
-      const clamped = Math.min(dist, CAST_R);
-      castKnob.style.transform = `translate(${sx * clamped}px, ${sy * clamped}px)`;
-      castKnob.textContent = "AIM";
-      castStick.classList.remove("cancel");
-
-      const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
-      aimLine.style.transform = `rotate(${angleDeg}deg)`;
-      aimLine.classList.remove("hidden");
-
-      const w = screenToWorldDir(sx, sy);
-      if (w) {
-        castStickAimWorld = w;
-        lastTouchAimMs = performance.now();
-      }
-
-      const wasDown = castStickDown;
-      castStickDown = true;
-      syncLocalMotion();
-      if (!wasDown) flushInput(true);
-    } else if (castStickDragged && dist <= CANCEL_R) {
-      castStickCanceled = true;
-      castKnob.style.transform = "translate(0px, 0px)";
-      castKnob.textContent = "✕";
-      castStick.classList.add("cancel");
-      aimLine.classList.add("hidden");
-      if (castStickDown) {
-        castStickDown = false;
-        flushInput(true);
-      }
+    // Sync aim to current movement direction immediately if moving
+    const moveLen = Math.hypot(touchMoveScreen.x, touchMoveScreen.y);
+    if (moveLen > 0.12) {
+      const w = screenToWorldDir(touchMoveScreen.x, touchMoveScreen.y);
+      if (w) castStickAimWorld = w;
     }
+    castStickDown = true;
+    castBtn.classList.add("active");
+    syncLocalMotion();
+    flushInput(true);
   });
 
   const finishCastUp = (e) => {
     if (e.pointerId !== castStickId) return;
-    const wasDragged = castStickDragged;
-    const wasCanceled = castStickCanceled;
     castStickId = null;
     castStickDown = false;
-    castStickDragged = false;
-    castStickCanceled = false;
     resetCastVisual();
 
-    if (wasCanceled) {
-      flushInput(true);
-      return;
-    }
-
-    if (!wasDragged) {
-      // Quick tap: aim along current movement direction if moving
-      const moveLen = Math.hypot(touchMoveScreen.x, touchMoveScreen.y);
-      if (moveLen > 0.18) {
-        const w = screenToWorldDir(touchMoveScreen.x, touchMoveScreen.y);
-        if (w) castStickAimWorld = w;
-      }
+    const moveLen = Math.hypot(touchMoveScreen.x, touchMoveScreen.y);
+    if (moveLen > 0.12) {
+      const w = screenToWorldDir(touchMoveScreen.x, touchMoveScreen.y);
+      if (w) castStickAimWorld = w;
     }
 
     // Release aimed instant spell (safe no-op if a channeled beam already emptied the queue)
@@ -1173,15 +1103,13 @@ function bindTouchControls() {
     if (e.pointerId !== castStickId) return;
     castStickId = null;
     castStickDown = false;
-    castStickDragged = false;
-    castStickCanceled = false;
     resetCastVisual();
     flushInput(true);
   };
 
-  castStick.addEventListener("pointerup", finishCastUp);
-  castStick.addEventListener("pointercancel", abortCast);
-  castStick.addEventListener("lostpointercapture", abortCast);
+  castBtn.addEventListener("pointerup", finishCastUp);
+  castBtn.addEventListener("pointercancel", abortCast);
+  castBtn.addEventListener("lostpointercapture", abortCast);
   window.addEventListener("pointerup", finishCastUp);
   window.addEventListener("pointercancel", abortCast);
 }

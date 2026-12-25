@@ -939,34 +939,36 @@ impl FrameLists {
                 ));
             }
             TileOverlayKind::Fire => {
-                // Sculpted 3D twisting Flame Plumes (replaces flat 2D OverlayFire billboards!)
+                // Dark charred-scorch ground decal beneath fire so flames read sharply even on bright outdoor biomes!
+                self.bb_blend.push(make_shadow(cx, cz, 0.96, 0.96, 0.76));
+                // Sculpted 3D twisting Flame Plumes (moderate instance emissive so crimson/orange hue stays rich!)
                 let seed = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 255) as f32;
                 let flick = (t * 11.5 + seed * 0.37).sin();
                 let twist = t * 2.6 + seed * 0.13;
-                let sy = 0.88 + 0.24 * flick;
-                let sxz = 1.05 - 0.10 * flick;
+                let sy = 0.92 + 0.24 * flick;
+                let sxz = 1.06 - 0.09 * flick;
                 self.char_insts[CharModel::FlamePlume as usize].push(PropInstance {
-                    pos_scale: [cx, y, cz, 0.96],
-                    rot_emissive: [0.06 * flick, twist, -0.05 * flick, 0.96],
-                    tint: [1.0, 0.94, 0.84, 1.0],
+                    pos_scale: [cx, y, cz, 0.98],
+                    rot_emissive: [0.06 * flick, twist, -0.05 * flick, 0.56],
+                    tint: [1.0, 0.84, 0.62, 1.0],
                     scale_xyz: [sxz, sy, sxz, 0.0],
                 });
-                // Secondary smaller corner flame tongue for lush roaring tile fire
+                // Secondary smaller deep-crimson corner flame tongue for lush roaring tile fire
                 let ox = (seed * 0.71).cos() * 0.22;
                 let oz = (seed * 0.71).sin() * 0.22;
                 let flick2 = (t * 14.2 + seed * 0.83).cos();
                 self.char_insts[CharModel::FlamePlume as usize].push(PropInstance {
-                    pos_scale: [cx + ox, y, cz + oz, 0.64],
-                    rot_emissive: [-0.06 * flick2, -twist * 1.3, 0.05 * flick2, 0.94],
-                    tint: [1.0, 0.82, 0.56, 1.0],
-                    scale_xyz: [0.92, 0.84 + 0.22 * flick2, 0.92, 0.0],
+                    pos_scale: [cx + ox, y, cz + oz, 0.66],
+                    rot_emissive: [-0.06 * flick2, -twist * 1.3, 0.05 * flick2, 0.52],
+                    tint: [1.0, 0.54, 0.22, 1.0],
+                    scale_xyz: [0.94, 0.88 + 0.22 * flick2, 0.94, 0.0],
                 });
                 self.glow_insts.push(make_glow_pool(
                     cx,
                     y + 0.015,
                     cz,
-                    1.75,
-                    [1.0, 0.44, 0.12, 0.28 + 0.06 * flick],
+                    1.65,
+                    [1.0, 0.32, 0.06, 0.24 + 0.06 * flick],
                     0.0,
                 ));
             }

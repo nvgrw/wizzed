@@ -252,26 +252,14 @@ pub fn build_hub_map() -> DungeonMap {
     // Pressure plate practice pad near upper boulder lane
     map.set_tile(15, 4, TileKind::PressurePlate);
 
-    // Warm camp braziers & interactive practice props
-    let torch_coords = [
-        (4.5, 3.5),
-        (23.5, 3.5),
-        (4.5, 11.5),
-        (23.5, 16.5),
-        (11.5, 8.5),
-        (16.5, 8.5),
-        (11.5, 11.5),
-        (16.5, 11.5),
-    ];
-    for (tx, ty) in torch_coords {
-        map.initial_props.push(PropSpawn {
-            kind: PropKind::Torch,
-            x: tx,
-            y: ty,
-            relic_kind: None,
-            pedestal_tile: None,
-        });
-    }
+    // Single cozy campsite hearth in Meadow Camp (no cluttering a sunny meadow with 8 fire pits!)
+    map.initial_props.push(PropSpawn {
+        kind: PropKind::Torch,
+        x: 4.5,
+        y: 3.5,
+        relic_kind: None,
+        pedestal_tile: None,
+    });
 
     map.initial_props.push(PropSpawn {
         kind: PropKind::StoneBoulder,
@@ -404,6 +392,16 @@ impl Cardinal {
             Cardinal::West => Cardinal::East,
         }
     }
+}
+
+/// Only dark indoor dungeons and snowy FrostTundra need ambient perimeter fire pits/torches;
+/// bright daytime outdoor worlds stay clean unless a room rolls `HazardDressing::BrazierHall`!
+#[inline]
+fn biome_uses_ambient_fires(biome: BiomeKind) -> bool {
+    matches!(
+        biome,
+        BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel | BiomeKind::FrostTundra
+    )
 }
 
 /// Picks a run-shuffled 6-biome rotation where Floor 1 ALWAYS randomly selects from all
@@ -743,17 +741,19 @@ fn dress_combat_room(
         }
     }
 
-    // Perimeter torches/braziers tucked cleanly out of doorways
-    for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
-        let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
-        if !map.tile(tx as i32, ty as i32).is_solid() && map.tile(tx as i32, ty as i32) != TileKind::Pit {
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: tx as f32 + 0.5,
-                y: ty as f32 + 0.5,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+    // Perimeter torches/bonfires ONLY in dark dungeons & snowy tundra (not cluttered in bright daylight!)
+    if biome_uses_ambient_fires(biome) {
+        for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
+            let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
+            if !map.tile(tx as i32, ty as i32).is_solid() && map.tile(tx as i32, ty as i32) != TileKind::Pit {
+                map.initial_props.push(PropSpawn {
+                    kind: PropKind::Torch,
+                    x: tx as f32 + 0.5,
+                    y: ty as f32 + 0.5,
+                    relic_kind: None,
+                    pedestal_tile: None,
+                });
+            }
         }
     }
 
@@ -1104,16 +1104,18 @@ fn dress_puzzle_room(
 ) -> String {
     carve_organic_corners(map, rx, ry, rw, rh, biome.is_outdoor());
 
-    // Outer corner braziers well clear of doorway sockets & puzzle lanes
-    for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
-        let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
-        map.initial_props.push(PropSpawn {
-            kind: PropKind::Torch,
-            x: tx as f32 + 0.5,
-            y: ty as f32 + 0.5,
-            relic_kind: None,
-            pedestal_tile: None,
-        });
+    // Outer corner braziers well clear of doorway sockets & puzzle lanes (dark/winter biomes only)
+    if biome_uses_ambient_fires(biome) {
+        for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
+            let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::Torch,
+                x: tx as f32 + 0.5,
+                y: ty as f32 + 0.5,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+        }
     }
 
     match variant {
@@ -1438,14 +1440,16 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         (r0x as f32 + 9.5, r0y as f32 + 5.5),
         (r0x as f32 + 9.5, r0y as f32 + 7.5),
     ];
-    for &(dx, dy) in &[(3, 2), (14, 2), (3, 9), (14, 9)] {
-        map.initial_props.push(PropSpawn {
-            kind: PropKind::Torch,
-            x: (r0x + dx) as f32 + 0.5,
-            y: (r0y + dy) as f32 + 0.5,
-            relic_kind: None,
-            pedestal_tile: None,
-        });
+    if biome_uses_ambient_fires(biome) {
+        for &(dx, dy) in &[(3, 2), (14, 2), (3, 9), (14, 9)] {
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::Torch,
+                x: (r0x + dx) as f32 + 0.5,
+                y: (r0y + dy) as f32 + 0.5,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+        }
     }
     let r0 = RoomInfo {
         id: 0,
@@ -1634,14 +1638,16 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             pedestal_tile: None,
         });
     }
-    for &(dx, dy) in &[(3, 3), (15, 2), (3, 8), (15, 9)] {
-        map.initial_props.push(PropSpawn {
-            kind: PropKind::Torch,
-            x: (r5x + dx) as f32 + 0.5,
-            y: (r5y + dy) as f32 + 0.5,
-            relic_kind: None,
-            pedestal_tile: None,
-        });
+    if biome_uses_ambient_fires(biome) {
+        for &(dx, dy) in &[(3, 3), (15, 2), (3, 8), (15, 9)] {
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::Torch,
+                x: (r5x + dx) as f32 + 0.5,
+                y: (r5y + dy) as f32 + 0.5,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+        }
     }
 
     let boss_enter_from = Cardinal::between(spine[4], spine[5]).opposite();
@@ -1708,14 +1714,16 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
         });
-        for &(dx, dy) in &[(3, 3), (14, 8)] {
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: (sx + dx) as f32 + 0.5,
-                y: (sy + dy) as f32 + 0.5,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+        if biome_uses_ambient_fires(biome) {
+            for &(dx, dy) in &[(3, 3), (14, 8)] {
+                map.initial_props.push(PropSpawn {
+                    kind: PropKind::Torch,
+                    x: (sx + dx) as f32 + 0.5,
+                    y: (sy + dy) as f32 + 0.5,
+                    relic_kind: None,
+                    pedestal_tile: None,
+                });
+            }
         }
         rooms.push(RoomInfo {
             id: 6,
@@ -1761,14 +1769,16 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
         });
-        for &(dx, dy) in &[(3, 3), (14, 8)] {
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: (bx + dx) as f32 + 0.5,
-                y: (by + dy) as f32 + 0.5,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+        if biome_uses_ambient_fires(biome) {
+            for &(dx, dy) in &[(3, 3), (14, 8)] {
+                map.initial_props.push(PropSpawn {
+                    kind: PropKind::Torch,
+                    x: (bx + dx) as f32 + 0.5,
+                    y: (by + dy) as f32 + 0.5,
+                    relic_kind: None,
+                    pedestal_tile: None,
+                });
+            }
         }
         rooms.push(RoomInfo {
             id: 7,

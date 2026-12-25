@@ -5,7 +5,7 @@
 use crate::atlas::{font_glyph_uv, SpriteId};
 use crate::camera::CameraState;
 use crate::pipelines::HudInstance;
-use gaem_proto::{Element, EnemyKind, PlayerId, PropKind, RoomInfo, RoomKind, WorldSnapshot};
+use gaem_proto::{Element, EnemyKind, PlayerId, PropKind, RoomInfo, RoomKind, TileKind, WorldSnapshot};
 use glam::{Vec2, Vec3};
 
 /// Fog-of-War predicate: ONLY `discovered == true` rooms appear on the corner minimap
@@ -257,17 +257,28 @@ pub fn build_hud_overlay(
             if is_local {
                 let aim = Vec2::new(p.aim_x, p.aim_y).normalize_or_zero();
                 if aim.length_squared() > 0.1 {
-                    for (dist, alpha) in [(1.10_f32, 0.42_f32), (1.80_f32, 0.62_f32)] {
+                    let outline = [0.04, 0.03, 0.08, 0.94];
+                    for (dist, alpha) in [(1.10_f32, 0.72_f32), (1.80_f32, 0.88_f32)] {
                         let dot_w = Vec3::new(p.x + aim.x * dist, 0.12, p.y + aim.y * dist);
                         if let Some((dx, dy)) = camera.project_world_to_hud(dot_w, virt_w, virt_h) {
                             if dx >= 6.0 && dx <= virt_w - 6.0 && dy >= 6.0 && dy <= virt_h - 6.0 {
+                                let dpx = dx.round();
+                                let dpy = dy.round();
                                 out.push(make_hud(
-                                    dx.round(),
-                                    dy.round(),
+                                    dpx - 1.0,
+                                    dpy - 1.0,
+                                    3.5,
+                                    3.5,
+                                    SpriteId::WhitePixel,
+                                    [outline[0], outline[1], outline[2], alpha * 0.92],
+                                ));
+                                out.push(make_hud(
+                                    dpx,
+                                    dpy,
                                     1.5,
                                     1.5,
                                     SpriteId::WhitePixel,
-                                    [1.0, 0.92, 0.60, alpha],
+                                    [1.0, 0.98, 0.86, alpha],
                                 ));
                             }
                         }
@@ -277,11 +288,17 @@ pub fn build_hud_overlay(
                     if let Some((rx, ry)) = camera.project_world_to_hud(ret_world, virt_w, virt_h) {
                         let rx = rx.clamp(8.0, (virt_w - 8.0).max(8.0)).round();
                         let ry = ry.clamp(8.0, (virt_h - 8.0).max(8.0)).round();
-                        let ret_col = [1.0, 0.92, 0.56, 0.88];
-                        out.push(make_hud(rx - 3.0, ry, 2.0, 1.0, SpriteId::WhitePixel, ret_col));
-                        out.push(make_hud(rx + 2.0, ry, 2.0, 1.0, SpriteId::WhitePixel, ret_col));
-                        out.push(make_hud(rx, ry - 3.0, 1.0, 2.0, SpriteId::WhitePixel, ret_col));
-                        out.push(make_hud(rx, ry + 2.0, 1.0, 2.0, SpriteId::WhitePixel, ret_col));
+                        let ret_col = [1.0, 0.98, 0.82, 0.98];
+                        // Crisp dark charcoal halo behind all 4 crosshair ticks + center pip for daylight legibility!
+                        out.push(make_hud(rx - 5.0, ry - 1.0, 5.0, 3.0, SpriteId::WhitePixel, outline));
+                        out.push(make_hud(rx + 1.0, ry - 1.0, 5.0, 3.0, SpriteId::WhitePixel, outline));
+                        out.push(make_hud(rx - 1.0, ry - 5.0, 3.0, 5.0, SpriteId::WhitePixel, outline));
+                        out.push(make_hud(rx - 1.0, ry + 1.0, 3.0, 5.0, SpriteId::WhitePixel, outline));
+                        // Bright inner warm-white crosshair arms
+                        out.push(make_hud(rx - 4.0, ry, 3.0, 1.0, SpriteId::WhitePixel, ret_col));
+                        out.push(make_hud(rx + 2.0, ry, 3.0, 1.0, SpriteId::WhitePixel, ret_col));
+                        out.push(make_hud(rx, ry - 4.0, 1.0, 3.0, SpriteId::WhitePixel, ret_col));
+                        out.push(make_hud(rx, ry + 2.0, 1.0, 3.0, SpriteId::WhitePixel, ret_col));
                     }
                 }
             } else if !p.name.is_empty() {
@@ -397,8 +414,9 @@ pub fn build_hud_overlay(
     push_corner_minimap(out, snap, safe_insets, swap_w, swap_h, virt_w, virt_h, t);
 }
 
-/// Binding-of-Isaac style crisp top-right corner minimap with strict Fog-of-War
-/// (ONLY `discovered == true` rooms are drawn; respecting iOS standalone safe-area insets!).
+/// Crisp top-right dungeon corner minimap with real connecting passageways/corridors,
+/// outward unexplored-exit doorway stubs, water/portal landmarks, directional player arrow,
+/// and strict Fog-of-War (ONLY `discovered == true` rooms are drawn; respecting iOS safe-area insets!).
 #[allow(clippy::too_many_arguments)]
 pub fn push_corner_minimap(
     out: &mut Vec<HudInstance>,
@@ -421,18 +439,27 @@ pub fn push_corner_minimap(
 
     let (safe_top_hud, safe_right_hud) =
         safe_top_right_hud(safe_insets, swap_w, swap_h, virt_w, virt_h);
-    let panel_w = if virt_w < 260.0 { 52.0 } else { 64.0 };
-    let panel_h = if virt_w < 260.0 { 38.0 } else { 44.0 };
+    let panel_w = if virt_w < 260.0 { 58.0 } else { 74.0 };
+    let panel_h = if virt_w < 260.0 { 42.0 } else { 52.0 };
     let px = (virt_w - safe_right_hud - panel_w - 6.0).max(4.0).round();
     let py = (safe_top_hud + 6.0).round();
 
+    // Soft outer drop-shadow + gilded-obsidian double-bevel frame
+    out.push(make_hud(
+        px - 2.0,
+        py - 2.0,
+        panel_w + 4.0,
+        panel_h + 4.0,
+        SpriteId::WhitePixel,
+        [0.03, 0.03, 0.06, 0.72],
+    ));
     out.push(make_hud(
         px - 1.0,
         py - 1.0,
         panel_w + 2.0,
         panel_h + 2.0,
         SpriteId::WhitePixel,
-        [0.32, 0.26, 0.48, 0.92],
+        [0.44, 0.38, 0.62, 0.94],
     ));
     out.push(make_hud(
         px,
@@ -440,18 +467,217 @@ pub fn push_corner_minimap(
         panel_w,
         panel_h,
         SpriteId::WhitePixel,
-        [0.06, 0.05, 0.12, 0.84],
+        [0.05, 0.05, 0.10, 0.88],
     ));
+    // Subtle corner gold rivets
+    let rivet = [0.95, 0.80, 0.44, 0.95];
+    out.push(make_hud(px - 1.0, py - 1.0, 2.0, 2.0, SpriteId::WhitePixel, rivet));
+    out.push(make_hud(px + panel_w - 1.0, py - 1.0, 2.0, 2.0, SpriteId::WhitePixel, rivet));
+    out.push(make_hud(px - 1.0, py + panel_h - 1.0, 2.0, 2.0, SpriteId::WhitePixel, rivet));
+    out.push(make_hud(px + panel_w - 1.0, py + panel_h - 1.0, 2.0, 2.0, SpriteId::WhitePixel, rivet));
 
-    let pad = 4.0;
+    let pad = 5.0;
     let scale = ((panel_w - pad * 2.0) / span_x).min((panel_h - pad * 2.0) / span_y);
     let used_w = span_x * scale;
     let used_h = span_y * scale;
     let ox = px + (panel_w - used_w) * 0.5;
     let oy = py + (panel_h - used_h) * 0.5;
 
-    let active_pulse = 0.72 + 0.28 * (t * 6.0).sin();
+    let map_w = snap.map.width as i32;
+    let map_h = snap.map.height as i32;
+    let tile_at = |tx: i32, ty: i32| -> TileKind {
+        if tx < 0 || ty < 0 || tx >= map_w || ty >= map_h {
+            return TileKind::Void;
+        }
+        snap.map
+            .tiles
+            .get((ty as usize) * (map_w as usize) + (tx as usize))
+            .copied()
+            .unwrap_or(TileKind::Void)
+    };
+    let is_passage_tile = |tk: TileKind| -> bool {
+        matches!(
+            tk,
+            TileKind::Floor
+                | TileKind::DoorOpen
+                | TileKind::PortcullisOpen
+                | TileKind::PortcullisClosed
+                | TileKind::Water
+                | TileKind::PressurePlate
+        )
+    };
+    let room_containing = |tx: i32, ty: i32| -> Option<&RoomInfo> {
+        snap.map.rooms.iter().find(|r| {
+            tx >= r.x as i32
+                && tx < (r.x + r.w) as i32
+                && ty >= r.y as i32
+                && ty < (r.y + r.h) as i32
+        })
+    };
 
+    // Pass 1: Real connecting passageways/corridors & unexplored doorway exit stubs!
+    // Drawn BEFORE rooms so room borders sit cleanly on top of corridor joins.
+    if map_w > 0 && map_h > 0 && snap.map.tiles.len() == (map_w as usize) * (map_h as usize) {
+        let wall_outline = [0.08, 0.08, 0.14, 0.96];
+        let corr_open = [0.68, 0.66, 0.80, 0.95];
+        let corr_locked = [0.96, 0.52, 0.22, 0.98];
+        let stub_open = [0.76, 0.90, 1.0, 0.88];
+        let stub_locked = [0.96, 0.36, 0.28, 0.94];
+
+        let mut push_clamped_bar = |x0: f32, y0: f32, x1: f32, y1: f32, col: [f32; 4]| {
+            let lx = x0.min(x1).clamp(px + 1.0, px + panel_w - 2.0);
+            let rx = x0.max(x1).clamp(px + 1.0, px + panel_w - 1.0);
+            let ty = y0.min(y1).clamp(py + 1.0, py + panel_h - 2.0);
+            let by = y0.max(y1).clamp(py + 1.0, py + panel_h - 1.0);
+            let w = (rx - lx).max(1.5);
+            let h = (by - ty).max(1.5);
+            out.push(make_hud(lx - 0.5, ty - 0.5, w + 1.0, h + 1.0, SpriteId::WhitePixel, wall_outline));
+            out.push(make_hud(lx, ty, w, h, SpriteId::WhitePixel, col));
+        };
+
+        for r in &snap.map.rooms {
+            if !minimap_room_visible(r) {
+                continue;
+            }
+            // Scan all 4 cardinal walls of `r` for passageways (N, S, W, E)
+            let edges: [(i32, i32, i32, i32, i32, bool); 4] = [
+                // (dx, dy, fixed_coord, start_along, end_along, is_horizontal_edge)
+                (0, -1, r.y as i32 - 1, r.x as i32, (r.x + r.w) as i32, true),
+                (0, 1, (r.y + r.h) as i32, r.x as i32, (r.x + r.w) as i32, true),
+                (-1, 0, r.x as i32 - 1, r.y as i32, (r.y + r.h) as i32, false),
+                (1, 0, (r.x + r.w) as i32, r.y as i32, (r.y + r.h) as i32, false),
+            ];
+            for &(dx, dy, fixed, start_c, end_c, horiz) in &edges {
+                let mut c = start_c;
+                while c < end_c {
+                    let (sx, sy) = if horiz { (c, fixed) } else { (fixed, c) };
+                    if !is_passage_tile(tile_at(sx, sy)) {
+                        c += 1;
+                        continue;
+                    }
+                    let span_start = c;
+                    let mut locked = tile_at(sx, sy) == TileKind::PortcullisClosed;
+                    while c < end_c {
+                        let (tx, ty) = if horiz { (c, fixed) } else { (fixed, c) };
+                        let tk = tile_at(tx, ty);
+                        if !is_passage_tile(tk) {
+                            break;
+                        }
+                        if tk == TileKind::PortcullisClosed {
+                            locked = true;
+                        }
+                        c += 1;
+                    }
+                    let span_end = c;
+                    let mid = (span_start + span_end) / 2;
+                    // Trace outward along `(dx, dy)` up to 12 tiles to find the connected room
+                    let mut target_room: Option<&RoomInfo> = None;
+                    let mut steps = 1i32;
+                    while steps <= 12 {
+                        let tx = if horiz { mid } else { fixed + dx * (steps - 1) };
+                        let ty = if horiz { fixed + dy * (steps - 1) } else { mid };
+                        let tk = tile_at(tx, ty);
+                        if tk == TileKind::PortcullisClosed {
+                            locked = true;
+                        }
+                        if !is_passage_tile(tk) {
+                            break;
+                        }
+                        let nx = tx + dx;
+                        let ny = ty + dy;
+                        if let Some(other) = room_containing(nx, ny) {
+                            if other.id != r.id {
+                                target_room = Some(other);
+                                break;
+                            }
+                        }
+                        steps += 1;
+                    }
+
+                    let edge_w_x = if horiz {
+                        ox + ((span_start as f32 + span_end as f32) * 0.5 - view_min_x) * scale
+                    } else if dx < 0 {
+                        ox + (r.x as f32 - view_min_x) * scale
+                    } else {
+                        ox + ((r.x + r.w) as f32 - view_min_x) * scale
+                    };
+                    let edge_w_y = if !horiz {
+                        oy + ((span_start as f32 + span_end as f32) * 0.5 - view_min_y) * scale
+                    } else if dy < 0 {
+                        oy + (r.y as f32 - view_min_y) * scale
+                    } else {
+                        oy + ((r.y + r.h) as f32 - view_min_y) * scale
+                    };
+                    let half_thick = (((span_end - span_start) as f32 * scale) * 0.36).clamp(1.2, 2.6);
+
+                    if let Some(other) = target_room {
+                        if minimap_room_visible(other) {
+                            // Draw each discovered<->discovered corridor once
+                            if r.id < other.id {
+                                let end_x = if horiz {
+                                    edge_w_x
+                                } else if dx < 0 {
+                                    ox + ((other.x + other.w) as f32 - view_min_x) * scale
+                                } else {
+                                    ox + (other.x as f32 - view_min_x) * scale
+                                };
+                                let end_y = if !horiz {
+                                    edge_w_y
+                                } else if dy < 0 {
+                                    oy + ((other.y + other.h) as f32 - view_min_y) * scale
+                                } else {
+                                    oy + (other.y as f32 - view_min_y) * scale
+                                };
+                                let col = if locked { corr_locked } else { corr_open };
+                                if horiz {
+                                    push_clamped_bar(
+                                        (edge_w_x - half_thick).round(),
+                                        edge_w_y.round(),
+                                        (edge_w_x + half_thick).round(),
+                                        end_y.round(),
+                                        col,
+                                    );
+                                } else {
+                                    push_clamped_bar(
+                                        edge_w_x.round(),
+                                        (edge_w_y - half_thick).round(),
+                                        end_x.round(),
+                                        (edge_w_y + half_thick).round(),
+                                        col,
+                                    );
+                                }
+                            }
+                        } else {
+                            // Unexplored exit: short doorway stub on this discovered room's edge (no next-room leak!)
+                            let stub_len = (2.6 * scale).clamp(2.5, 4.0);
+                            let col = if locked { stub_locked } else { stub_open };
+                            if horiz {
+                                push_clamped_bar(
+                                    (edge_w_x - half_thick * 0.85).round(),
+                                    edge_w_y.round(),
+                                    (edge_w_x + half_thick * 0.85).round(),
+                                    (edge_w_y + dy as f32 * stub_len).round(),
+                                    col,
+                                );
+                            } else {
+                                push_clamped_bar(
+                                    edge_w_x.round(),
+                                    (edge_w_y - half_thick * 0.85).round(),
+                                    (edge_w_x + dx as f32 * stub_len).round(),
+                                    (edge_w_y + half_thick * 0.85).round(),
+                                    col,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let active_pulse = 0.78 + 0.22 * (t * 6.0).sin();
+
+    // Pass 2: Discovered Rooms with crisp wall borders, top highlight bevel & in-room landmarks
     for r in &snap.map.rooms {
         if !minimap_room_visible(r) {
             continue;
@@ -460,35 +686,92 @@ pub fn push_corner_minimap(
 
         let rx = (ox + (r.x as f32 - view_min_x) * scale).round();
         let ry = (oy + (r.y as f32 - view_min_y) * scale).round();
-        let rw = (r.w as f32 * scale - 1.0).max(4.0).round();
-        let rh = (r.h as f32 * scale - 1.0).max(4.0).round();
+        let rw = (r.w as f32 * scale - 0.5).max(5.0).round();
+        let rh = (r.h as f32 * scale - 0.5).max(5.0).round();
 
         let fill = match r.kind {
-            RoomKind::Hub => [0.46, 0.42, 0.62, 0.92],
+            RoomKind::Hub => [0.42, 0.44, 0.62, 0.94],
             RoomKind::Combat => {
                 if r.cleared {
-                    [0.30, 0.34, 0.52, 0.90]
+                    [0.30, 0.40, 0.56, 0.94]
                 } else {
-                    [0.52, 0.30, 0.44, 0.92]
+                    [0.62, 0.26, 0.36, 0.95]
                 }
             }
-            RoomKind::Puzzle => [0.24, 0.56, 0.68, 0.92],
-            RoomKind::RelicSide => [0.84, 0.64, 0.24, 0.94],
-            RoomKind::SecretRoom => [0.76, 0.44, 0.96, 0.94],
-            RoomKind::BossSanctum => [0.74, 0.20, 0.34, 0.96],
+            RoomKind::Puzzle => [0.22, 0.58, 0.68, 0.95],
+            RoomKind::RelicSide => [0.84, 0.62, 0.22, 0.96],
+            RoomKind::SecretRoom => [0.72, 0.40, 0.94, 0.96],
+            RoomKind::BossSanctum => [0.76, 0.18, 0.30, 0.98],
         };
 
-        if is_active {
+        // Crisp dark wall outline or glowing golden active-room frame
+        let border_col = if is_active {
+            [1.0, 0.92, 0.54, active_pulse]
+        } else {
+            [0.10, 0.10, 0.18, 0.98]
+        };
+        out.push(make_hud(
+            rx - 1.0,
+            ry - 1.0,
+            rw + 2.0,
+            rh + 2.0,
+            SpriteId::WhitePixel,
+            border_col,
+        ));
+        out.push(make_hud(rx, ry, rw, rh, SpriteId::WhitePixel, fill));
+        // Subtle 1px sunlit top inner bevel so rooms read as clean crisp tiles
+        if rh >= 4.0 {
             out.push(make_hud(
-                rx - 1.0,
-                ry - 1.0,
-                rw + 2.0,
-                rh + 2.0,
+                rx,
+                ry,
+                rw,
+                1.0,
                 SpriteId::WhitePixel,
-                [1.0, 0.92, 0.58, active_pulse],
+                [1.0, 1.0, 1.0, if is_active { 0.26 } else { 0.14 }],
             ));
         }
-        out.push(make_hud(rx, ry, rw, rh, SpriteId::WhitePixel, fill));
+
+        // Subtle landmarks strictly inside this discovered room (water pools, portals/summon circles)
+        if map_w > 0 && map_h > 0 && snap.map.tiles.len() == (map_w as usize) * (map_h as usize) {
+            let mut portal_sum_x = 0.0_f32;
+            let mut portal_sum_y = 0.0_f32;
+            let mut portal_n = 0u32;
+            let step = if scale < 0.75 { 2 } else { 1 };
+            let mut ty = r.y as i32;
+            while ty < (r.y + r.h) as i32 {
+                let mut tx = r.x as i32;
+                while tx < (r.x + r.w) as i32 {
+                    match tile_at(tx, ty) {
+                        TileKind::Water => {
+                            let wx = (ox + (tx as f32 - view_min_x) * scale).round();
+                            let wy = (oy + (ty as f32 - view_min_y) * scale).round();
+                            let ws = (step as f32 * scale).max(1.0);
+                            out.push(make_hud(
+                                wx,
+                                wy,
+                                ws,
+                                ws,
+                                SpriteId::WhitePixel,
+                                [0.24, 0.76, 0.96, 0.68],
+                            ));
+                        }
+                        TileKind::SummonCircle | TileKind::RelicPedestal | TileKind::CursedAltar => {
+                            portal_sum_x += tx as f32 + 0.5;
+                            portal_sum_y += ty as f32 + 0.5;
+                            portal_n += 1;
+                        }
+                        _ => {}
+                    }
+                    tx += step;
+                }
+                ty += step;
+            }
+            if portal_n > 0 {
+                let bx = (ox + (portal_sum_x / portal_n as f32 - view_min_x) * scale).round();
+                let by = (oy + (portal_sum_y / portal_n as f32 - view_min_y) * scale).round();
+                out.push(make_hud(bx - 1.5, by - 1.5, 3.0, 3.0, SpriteId::WhitePixel, [0.96, 0.46, 1.0, 0.96]));
+            }
+        }
 
         if r.kind == RoomKind::BossSanctum && rw >= 6.0 && rh >= 6.0 {
             out.push(make_hud(
@@ -541,6 +824,7 @@ pub fn push_corner_minimap(
         out.push(make_hud(mx, my, 1.5, 1.5, SpriteId::WhitePixel, col));
     }
 
+    // Crisp high-contrast outlined player markers + golden aim-facing indicator!
     for p in &snap.players {
         if !p.alive {
             continue;
@@ -548,10 +832,12 @@ pub fn push_corner_minimap(
         let (pri, _) = p.robe.palette();
         let mx = (ox + (p.x - view_min_x) * scale)
             .round()
-            .clamp(px + 1.0, px + panel_w - 3.0);
+            .clamp(px + 2.0, px + panel_w - 4.0);
         let my = (oy + (p.y - view_min_y) * scale)
             .round()
-            .clamp(py + 1.0, py + panel_h - 3.0);
+            .clamp(py + 2.0, py + panel_h - 4.0);
+        // Dark border + bright robe-tinted dot with white glint
+        out.push(make_hud(mx - 1.0, my - 1.0, 4.0, 4.0, SpriteId::WhitePixel, [0.04, 0.04, 0.08, 0.98]));
         out.push(make_hud(
             mx,
             my,
@@ -559,14 +845,21 @@ pub fn push_corner_minimap(
             2.0,
             SpriteId::WhitePixel,
             [
-                (pri[0] as f32 / 255.0).max(0.35),
-                (pri[1] as f32 / 255.0).max(0.35),
-                (pri[2] as f32 / 255.0).max(0.35),
+                (pri[0] as f32 / 255.0).max(0.55),
+                (pri[1] as f32 / 255.0).max(0.55),
+                (pri[2] as f32 / 255.0).max(0.55),
                 1.0,
             ],
         ));
+        let aim = Vec2::new(p.aim_x, p.aim_y).normalize_or_zero();
+        if aim.length_squared() > 0.1 {
+            let ax = (mx + 0.5 + aim.x * 2.4).round().clamp(px + 1.0, px + panel_w - 2.0);
+            let ay = (my + 0.5 + aim.y * 2.4).round().clamp(py + 1.0, py + panel_h - 2.0);
+            out.push(make_hud(ax, ay, 1.5, 1.5, SpriteId::WhitePixel, [1.0, 0.96, 0.62, 0.98]));
+        }
     }
 
+    // Room label below minimap with crisp dark drop-shadow so it reads cleanly over sunlit biomes!
     if let Some(active) = snap
         .map
         .rooms
@@ -581,13 +874,22 @@ pub fn push_corner_minimap(
             let text_w = char_count as f32 * advance - (advance - glyph_w);
             let max_cx = (virt_w - safe_right_hud - 4.0 - text_w * 0.5).max(text_w * 0.5 + 4.0);
             let label_cx = (px + panel_w * 0.5).min(max_cx).round();
+            let label_y = py + panel_h + 3.5;
+            push_pixel_text_centered(
+                out,
+                &active.label,
+                label_cx + 1.0,
+                label_y + 1.0,
+                scale,
+                [0.04, 0.03, 0.08, 0.92],
+            );
             push_pixel_text_centered(
                 out,
                 &active.label,
                 label_cx,
-                py + panel_h + 3.0,
+                label_y,
                 scale,
-                [0.86, 0.84, 0.96, 0.92],
+                [0.96, 0.94, 1.0, 0.98],
             );
         }
     }

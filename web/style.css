@@ -712,7 +712,7 @@ kbd {
   touch-action: none;
 }
 
-.touch-el, .touch-aux, .cast-stick {
+.touch-el, .touch-aux, .cast-btn {
   pointer-events: auto;
   position: absolute;
   font-family: inherit;
@@ -814,64 +814,33 @@ kbd {
   background: rgba(24, 19, 44, 0.88);
   color: var(--muted);
 }
-#t-use   { right: 0px; bottom: 126px; width: 42px; color: var(--accent); border-color: var(--accent); }
-#t-clear { right: 46px; bottom: 126px; width: 40px; font-size: 9px; color: var(--muted); }
+#t-use   { right: 4px; bottom: 108px; width: 42px; color: var(--accent); border-color: var(--accent); }
+#t-clear { right: 50px; bottom: 108px; width: 40px; font-size: 9px; color: var(--muted); }
 
-.cast-stick {
-  right: 8px;
-  bottom: 6px;
-  width: 108px;
-  height: 108px;
+.cast-btn {
+  right: 12px;
+  bottom: 12px;
+  width: 82px;
+  height: 82px;
   border-radius: 50%;
-  border: 3px solid var(--accent);
-  background: rgba(34, 24, 62, 0.72);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.cast-stick.active {
-  border-color: var(--ice);
-  box-shadow: 0 0 14px rgba(88, 224, 255, 0.35);
-}
-
-.cast-stick.cancel {
-  border-color: var(--hp);
-  background: rgba(74, 18, 36, 0.78);
-  box-shadow: 0 0 14px rgba(228, 66, 92, 0.45);
-}
-
-.cast-stick-aim-line {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 52px;
-  height: 4px;
-  margin-top: -2px;
-  background: linear-gradient(90deg, rgba(243, 196, 107, 0.2), rgba(88, 224, 255, 0.95));
-  transform-origin: 0 50%;
-  pointer-events: none;
-  border-radius: 2px;
-}
-
-.cast-stick-knob {
-  width: 52px;
-  height: 52px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: #161024;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
+  border: 3px solid #fff0b8;
+  background: radial-gradient(circle at 35% 30%, #ffdf82 0%, #f3b84b 62%, #d48a28 100%);
+  color: #1a1126;
+  font-size: 13px;
   font-weight: 900;
-  pointer-events: none;
-  z-index: 2;
+  letter-spacing: 0.6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55), 0 0 12px rgba(243, 196, 107, 0.35);
+  transition: transform 0.06s ease, box-shadow 0.08s ease, border-color 0.08s ease;
 }
 
-.cast-stick.cancel .cast-stick-knob {
-  background: var(--hp);
-  color: #fff;
+.cast-btn.active {
+  transform: scale(0.92);
+  border-color: var(--ice);
+  background: radial-gradient(circle at 35% 30%, #bff4ff 0%, #58e0ff 65%, #2ba8d4 100%);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55), 0 0 18px rgba(88, 224, 255, 0.55);
 }
 
 /* Modals */
@@ -1250,20 +1219,15 @@ input[type="text"] {
   #t-self  { left: 0px;  bottom: 36px; width: 46px; }
   #t-nova  { left: 0px;  bottom: 2px; width: 46px; }
   #btn-heal { left: 50px; bottom: 34px; width: 46px; height: 40px; }
-  #t-use   { right: 0px; bottom: 116px; width: 38px; }
-  #t-clear { right: 42px; bottom: 116px; width: 36px; }
+  #t-use   { right: 4px; bottom: 98px; width: 38px; }
+  #t-clear { right: 46px; bottom: 98px; width: 36px; }
 
-  .cast-stick {
-    width: 98px;
-    height: 98px;
-    right: 6px;
-    bottom: 4px;
-  }
-
-  .cast-stick-knob {
-    width: 48px;
-    height: 48px;
-    font-size: 10px;
+  .cast-btn {
+    width: 74px;
+    height: 74px;
+    right: 10px;
+    bottom: 10px;
+    font-size: 12px;
   }
 }
 
