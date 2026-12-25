@@ -61,7 +61,7 @@ impl World {
                             prop.pos.x.floor() as i32,
                             prop.pos.y.floor() as i32,
                         ) == TileOverlayKind::Ice;
-                        if on_ice { 2.2 } else { 0.35 }
+                        if on_ice { 0.55 } else { 0.35 }
                     }
                     PropKind::OilCask => 1.6,
                     // Keep pedestal-bound puzzle prisms anchored against walking bumps!

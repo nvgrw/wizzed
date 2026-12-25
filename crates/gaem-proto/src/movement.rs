@@ -14,6 +14,7 @@ pub const PLAYER_ACCEL_ICE: f32 = 4.2;
 pub const CHANNEL_SPEED_MULT: f32 = 0.55;
 pub const FROZEN_SPEED_MULT: f32 = 0.45;
 pub const OIL_SPEED_MULT: f32 = 0.82;
+pub const WATER_SPEED_MULT: f32 = 0.78;
 pub const WEB_SPEED_MULT: f32 = 0.60;
 pub const ICE_SKATES_SPEED_MULT: f32 = 1.35;
 pub const SPEED_BOOST_MULT: f32 = 1.45;
@@ -373,8 +374,12 @@ pub fn step_player_motion<Q: TileQuery>(
     let (mx, my) = clamp_move_dir(params.move_x, params.move_y);
 
     for _ in 0..steps {
-        let overlay = query.overlay_at(state.x.floor() as i32, state.y.floor() as i32);
+        let tx = state.x.floor() as i32;
+        let ty = state.y.floor() as i32;
+        let tile = query.tile_at(tx, ty);
+        let overlay = query.overlay_at(tx, ty);
         let on_ice = overlay == TileOverlayKind::Ice;
+        let wading_water = tile == TileKind::Water && !on_ice;
 
         if params.self_frozen {
             let damping = if on_ice {
@@ -414,7 +419,10 @@ pub fn step_player_motion<Q: TileQuery>(
             state.vx = nvx * half_decay;
             state.vy = nvy * half_decay;
         } else {
-            let max_speed = effective_walk_speed(params, overlay);
+            let mut max_speed = effective_walk_speed(params, overlay);
+            if wading_water {
+                max_speed *= WATER_SPEED_MULT;
+            }
             let accel = if on_ice {
                 PLAYER_ACCEL_ICE
             } else {

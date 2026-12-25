@@ -191,6 +191,11 @@ let lastInputMode = "mouse"; // "mouse" | "touch"
 let mouseAimWorld = { x: 1.0, y: 0.0 };
 let mouseLeftDown = false;
 let mousePointerId = null;
+let pointerLocked = false;
+let lockedAimX = 65.0;
+let lockedAimY = 0.0;
+let shownPointerLockHint = false;
+const LOCKED_AIM_RADIUS = 110.0;
 
 // Touch state (left stick moves & steers aim; right CAST button is tap/hold)
 let touchMoveId = null;
@@ -565,8 +570,29 @@ function isAnyModalOpen() {
   return !!document.querySelector(".modal:not(.hidden)");
 }
 
+function releasePointerLock() {
+  if (document.pointerLockElement && typeof document.exitPointerLock === "function") {
+    try {
+      document.exitPointerLock();
+    } catch {}
+  }
+}
+
+function requestCanvasPointerLock() {
+  if (isCoarsePointer() || isAnyModalOpen() || isTypingInInput()) return;
+  if (!canvas || typeof canvas.requestPointerLock !== "function") return;
+  if (document.pointerLockElement === canvas) return;
+  try {
+    const res = canvas.requestPointerLock();
+    if (res && typeof res.catch === "function") {
+      res.catch(() => {});
+    }
+  } catch {}
+}
+
 function clearHeldDesktopInputs() {
   keysDown.clear();
+  releasePointerLock();
   if (mouseLeftDown) {
     mouseLeftDown = false;
     mousePointerId = null;
@@ -826,11 +852,51 @@ function bindDesktopControls() {
     }
   };
 
+  document.addEventListener("pointerlockchange", () => {
+    pointerLocked = document.pointerLockElement === canvas;
+    document.body.classList.toggle("pointer-locked", pointerLocked);
+    if (pointerLocked) {
+      // Seed virtual aim vector from current aim so locking never causes an aim jump
+      const len = Math.hypot(mouseAimWorld.x, mouseAimWorld.y) || 1.0;
+      lockedAimX = (mouseAimWorld.x / len) * 65.0;
+      lockedAimY = (mouseAimWorld.y / len) * 65.0;
+      if (!shownPointerLockHint) {
+        shownPointerLockHint = true;
+        showToast("Cursor captured — press ESC to release", 2400);
+      }
+    } else if (mouseLeftDown) {
+      mouseLeftDown = false;
+      mousePointerId = null;
+      flushInput(true);
+    }
+  });
+
   // Use window pointermove filtered to mouse so holding LMB over HUD never freezes beam aim
   window.addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse") return;
     lastInputMode = "mouse";
-    updateMouseAim(e.clientX, e.clientY);
+    if (document.pointerLockElement === canvas) {
+      const mx = e.movementX || 0;
+      const my = e.movementY || 0;
+      if (mx === 0 && my === 0) return;
+      lockedAimX += mx;
+      lockedAimY += my;
+      const dist = Math.hypot(lockedAimX, lockedAimY);
+      if (dist > LOCKED_AIM_RADIUS) {
+        const s = LOCKED_AIM_RADIUS / dist;
+        lockedAimX *= s;
+        lockedAimY *= s;
+      }
+      if (dist > 4) {
+        const w = screenToWorldDir(lockedAimX, lockedAimY);
+        if (w) {
+          mouseAimWorld = w;
+          syncLocalMotion();
+        }
+      }
+    } else {
+      updateMouseAim(e.clientX, e.clientY);
+    }
   });
 
   // Filter canvas pointerdown strictly to mouse so iOS Safari taps never synthesize casts
@@ -839,14 +905,19 @@ function bindDesktopControls() {
     if (isAnyModalOpen()) return;
     unlockAudio();
     lastInputMode = "mouse";
-    updateMouseAim(e.clientX, e.clientY);
+    if (document.pointerLockElement !== canvas) {
+      updateMouseAim(e.clientX, e.clientY);
+      requestCanvasPointerLock();
+    }
 
     if (e.button === 0) {
       mouseLeftDown = true;
       mousePointerId = e.pointerId;
-      try {
-        canvas.setPointerCapture(e.pointerId);
-      } catch {}
+      if (document.pointerLockElement !== canvas) {
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch {}
+      }
       pushAction({ Cast: "Forward" });
     } else if (e.button === 1) {
       e.preventDefault();

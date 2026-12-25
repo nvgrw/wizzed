@@ -223,16 +223,19 @@ impl World {
                     || self.map.overlay(lead_pos.x.floor() as i32, lead_pos.y.floor() as i32)
                         == TileOverlayKind::Ice;
 
-                // Frictionless Ice vs heavy stone friction with Strang-split damping (20Hz == 60Hz)!
+                // Controlled-glide Ice vs heavy stone friction with Strang-split damping (20Hz == 60Hz)!
                 let damping = if kind == PropKind::StoneBoulder && tile == TileKind::PressurePlate {
                     // Subtle plate detent so sliding boulders seat cleanly on pressure plates
                     7.5
                 } else if on_ice {
-                    0.18
+                    match kind {
+                        PropKind::StoneBoulder => 0.62,
+                        _ => 0.68,
+                    }
                 } else {
                     match kind {
-                        PropKind::StoneBoulder => 5.2,
-                        _ => 4.6,
+                        PropKind::StoneBoulder => 3.4,
+                        _ => 4.2,
                     }
                 };
                 let half_decay = (-0.5 * damping * dt).exp();

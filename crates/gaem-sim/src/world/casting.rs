@@ -580,8 +580,8 @@ impl World {
                 // Launches boulders/casks/prisms/Self-Frozen teammates/enemies straight where aimed,
                 // and raises a ShieldMonolith on open floor ONLY when no movable prop was pushed!
                 let heavy_shove = self.players[pidx].has_relic(RelicKind::HeavyShove);
-                let mult = if heavy_shove { 1.6 } else { 1.0 };
-                let shove_speed = (11.5 + power as f32 * 2.2) * mult;
+                let mult = if heavy_shove { 1.5 } else { 1.0 };
+                let shove_speed = (7.2 + power as f32 * 1.8) * mult;
                 let range = 3.8_f32;
                 let in_push_cone = |target_pos: Vec2, target_rad: f32| -> bool {
                     let diff = target_pos - p_pos;
@@ -882,9 +882,9 @@ impl World {
 
             SpellAction::KineticShove { power, bonus } => {
                 let heavy_shove = self.players[pidx].has_relic(RelicKind::HeavyShove);
-                let mult = if heavy_shove { 1.6 } else { 1.0 };
-                let radius = 3.2 + power as f32 * 0.45;
-                let shove_speed = (10.5 + power as f32 * 2.2) * mult;
+                let mult = if heavy_shove { 1.45 } else { 1.0 };
+                let radius = 2.4 + power as f32 * 0.35;
+                let shove_speed = (4.0 + power as f32 * 2.4) * mult;
 
                 // Shove movable props (wall-LOS gated) + spray embers from lit Braziers/Campfires!
                 let mut prism_thermal = Vec::new();
@@ -920,7 +920,8 @@ impl World {
                                 }
                                 continue;
                             }
-                            prop.vel += dir * shove_speed;
+                            let falloff = 1.0 - 0.18 * (dist / radius).clamp(0.0, 1.0);
+                            prop.vel += dir * (shove_speed * falloff);
                             prop.last_shover = Some(pid);
                             if prop.kind == PropKind::GlassPrism && bonus == Some(Element::Ice) && prop.heat >= 0.45 {
                                 prism_thermal.push(i);

@@ -6,7 +6,7 @@
 
 use crate::atlas::SpriteId;
 use crate::lighting::{biome_at_pos, fow_visible, torch_flicker, wizard_magic_glow};
-use crate::mesh::{ground_height, WATER_Y};
+use crate::mesh::{ground_height, WATER_FLOOR_Y, WATER_Y};
 use crate::particles::{ParticleShape, ParticleSystem};
 use crate::pipelines::{
     BillboardInstance, CharModel, GlowInstance, PropInstance, Water3DInstance, CHAR_MODEL_COUNT,
@@ -268,7 +268,14 @@ impl FrameLists {
                     }
 
                     let gh = if tile == TileKind::Floor {
-                        ground_height(snap, cx, cz)
+                        // Use max of all 4 tile corners + center so flat Ice/Oil/Electrified quads
+                        // NEVER clip through sloped outdoor ground undulations!
+                        let h00 = ground_height(snap, fx, fz);
+                        let h10 = ground_height(snap, fx + 1.0, fz);
+                        let h01 = ground_height(snap, fx, fz + 1.0);
+                        let h11 = ground_height(snap, fx + 1.0, fz + 1.0);
+                        let hc = ground_height(snap, cx, cz);
+                        h00.max(h10).max(h01).max(h11).max(hc)
                     } else {
                         0.0
                     };
@@ -277,21 +284,21 @@ impl FrameLists {
                     match overlay {
                         TileOverlayKind::Ice => {
                             self.water_tiles.push(Water3DInstance {
-                                pos_y_size: [fx, 0.012 + gh, fz, 1.0],
+                                pos_y_size: [fx, 0.016 + gh, fz, 1.0],
                                 uv_rect: SpriteId::OverlayIce.uv_rect(),
                                 state: [2.0, 0.0, 0.0, 0.62],
                             });
                         }
                         TileOverlayKind::Oil => {
                             self.water_tiles.push(Water3DInstance {
-                                pos_y_size: [fx, 0.012 + gh, fz, 1.0],
+                                pos_y_size: [fx, 0.016 + gh, fz, 1.0],
                                 uv_rect: SpriteId::OverlayOil.uv_rect(),
                                 state: [1.0, 0.0, 1.0, 0.56],
                             });
                         }
                         TileOverlayKind::Electrified => {
                             self.water_tiles.push(Water3DInstance {
-                                pos_y_size: [fx, 0.012 + gh, fz, 1.0],
+                                pos_y_size: [fx, 0.016 + gh, fz, 1.0],
                                 uv_rect: SpriteId::Floor0.uv_rect(),
                                 state: [1.0, 1.0, 0.0, 0.48],
                             });
@@ -328,8 +335,8 @@ impl FrameLists {
             self.player_yaw.retain(|id, _| snap.players.iter().any(|p| p.id == *id));
         }
         for player in &snap.players {
-            let gy = ground_height(snap, player.x, player.y);
-            self.push_player_3d(player, gy, focus_xz, t, dt);
+            let (gy, wading) = entity_surface_y(snap, player.x, player.y);
+            self.push_player_3d(player, gy, wading, focus_xz, t, dt);
         }
 
         // 4. True 3D Mobs + Articulated Legs + Colossal 3D Reliquary Lich Boss
@@ -337,7 +344,31 @@ impl FrameLists {
             self.enemy_yaw.retain(|id, _| snap.enemies.iter().any(|e| e.id == *id));
         }
         for enemy in &snap.enemies {
-            let gy = ground_height(snap, enemy.x, enemy.y);
+            let is_floater = matches!(
+                enemy.kind,
+                EnemyKind::FrostWraith | EnemyKind::FriendlySkull | EnemyKind::ReliquaryLich
+            );
+            let (gy, wading) = if is_floater {
+                (ground_height(snap, enemy.x, enemy.y), false)
+            } else {
+                entity_surface_y(snap, enemy.x, enemy.y)
+            };
+            if wading && enemy.hp > 0.0 {
+                let speed = (enemy.vx * enemy.vx + enemy.vy * enemy.vy).sqrt();
+                let r_phase = (t * (1.2 + speed * 0.35) + enemy.id as f32 * 0.43).fract();
+                let ring_d = 0.52 + r_phase * (0.48 + speed.min(3.0) * 0.10);
+                self.bb_blend.push(make_flat_xz(
+                    enemy.x,
+                    WATER_Y + 0.018,
+                    enemy.y,
+                    ring_d,
+                    ring_d,
+                    0.0,
+                    SpriteId::RingCircle,
+                    [0.74, 0.92, 1.0, (1.0 - r_phase) * 0.45],
+                    false,
+                ));
+            }
             self.push_enemy_3d(enemy, snap, gy, focus_xz, t, dt);
         }
 
@@ -1948,7 +1979,15 @@ impl FrameLists {
         }
     }
 
-    fn push_player_3d(&mut self, p: &PlayerSnapshot, gy: f32, focus_xz: Vec2, t: f32, dt: f32) {
+    fn push_player_3d(
+        &mut self,
+        p: &PlayerSnapshot,
+        gy: f32,
+        wading: bool,
+        focus_xz: Vec2,
+        t: f32,
+        dt: f32,
+    ) {
         if (p.x - focus_xz.x).abs() > 19.0 || (p.y - focus_xz.y).abs() > 19.0 {
             return;
         }
@@ -2077,8 +2116,29 @@ impl FrameLists {
             p.y,
             if p.alive { 0.80 } else { 1.05 },
             if p.alive { 0.62 } else { 0.85 },
-            0.88,
+            if wading { 0.42 } else { 0.88 },
         ));
+
+        // Subtle expanding water ripples around wading wizard boots on unfrozen shallow water
+        if wading && p.self_frozen <= 0.05 {
+            let ripple_rate = 1.15 + speed.min(5.0) * 0.35;
+            for k in 0..2 {
+                let phase = (t * ripple_rate + p.id as f32 * 0.37 + k as f32 * 0.5).fract();
+                let ring_d = 0.58 + phase * (0.62 + speed.min(4.0) * 0.10);
+                let alpha = (1.0 - phase) * (0.42 + speed.min(4.0) * 0.07);
+                self.bb_blend.push(make_flat_xz(
+                    p.x,
+                    WATER_Y + 0.018 + k as f32 * 0.002,
+                    p.y,
+                    ring_d,
+                    ring_d,
+                    0.0,
+                    SpriteId::RingCircle,
+                    [0.78, 0.94, 1.0, alpha],
+                    false,
+                ));
+            }
+        }
 
         // Crisp post-hit invulnerability protective shimmer ring
         if invuln_blink > 0.01 {
@@ -2841,6 +2901,31 @@ pub fn make_upright(
         tint,
         fx_params: [0.0, cutoff, 0.0, 0.0],
     }
+}
+
+/// Returns `(surface_y, is_wading_in_water)` for grounded entities:
+/// - Unfrozen `TileKind::Water`: drops boots onto the recessed basin floor (`WATER_FLOOR_Y = -0.24`)
+///   so wizards/mobs wade ankle-deep in water with ripples instead of floating on top.
+/// - Frozen `TileKind::Water` (`TileOverlayKind::Ice`): stands cleanly atop the ice sheet (`WATER_Y + 0.015`).
+/// - All other tiles: tracks outdoor ground height smoothly.
+#[inline]
+fn entity_surface_y(snap: &WorldSnapshot, x: f32, z: f32) -> (f32, bool) {
+    let w = snap.map.width as i32;
+    let h = snap.map.height as i32;
+    let tx = x.floor() as i32;
+    let ty = z.floor() as i32;
+    if tx >= 0 && ty >= 0 && tx < w && ty < h {
+        let idx = (ty * w + tx) as usize;
+        if snap.map.tiles.get(idx).copied() == Some(TileKind::Water) {
+            let frozen = snap.map.overlays.get(idx).copied() == Some(TileOverlayKind::Ice);
+            return if frozen {
+                (WATER_Y + 0.015, false)
+            } else {
+                (WATER_FLOOR_Y, true)
+            };
+        }
+    }
+    (ground_height(snap, x, z), false)
 }
 
 #[inline]

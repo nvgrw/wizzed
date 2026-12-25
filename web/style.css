@@ -45,8 +45,13 @@ html, body {
   height: 100dvh;
   display: block;
   image-rendering: auto;
-  cursor: crosshair;
+  cursor: default;
   touch-action: none;
+}
+
+body.pointer-locked,
+body.pointer-locked #gaem-canvas {
+  cursor: none;
 }
 
 .hidden { display: none !important; }
