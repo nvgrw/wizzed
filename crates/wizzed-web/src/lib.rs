@@ -6,10 +6,13 @@ use wizzed_proto::movement::{
     step_player_motion, PendingMoveInput, PlayerMotionParams, PlayerMotionState, PLAYER_RADIUS,
 };
 use wizzed_proto::{
-    BiomeKind, ChannelKind, Element, EnemyKind, EntityId, GamePhase, PlayerId, PropKind, RelicKind,
-    RobeColor, RoomKind, ServerMsg, TileKind, TileMapSnapshot, WorldSnapshot, PROTOCOL_VERSION,
+    BiomeKind, ChannelKind, Element, EnemyKind, EntityId, GamePhase, LeaderboardEntry, PlayerId,
+    PropKind, RelicKind, RobeColor, RoomKind, ServerMsg, TileKind, TileMapSnapshot, WorldSnapshot,
+    PROTOCOL_VERSION,
 };
-use wizzed_render::{ActiveBackend, Renderer};
+use wizzed_render::{
+    ActiveBackend, HostPrefs, KeymapPreset, Renderer, UiCommand, UiState, UiViewModel,
+};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -255,6 +258,20 @@ pub struct WizzedWebClient {
     interp_frames: VecDeque<EntityPoseFrame>,
     last_hud_digest: Option<HudDigest>,
     last_hud_json: String,
+
+    // Pure-Rust egui UI & live 3D Wizard Preview host state
+    ui: UiState,
+    prefs: HostPrefs,
+    leaderboard: Vec<LeaderboardEntry>,
+    leaderboard_loaded: bool,
+    connection_toast: Option<(String, bool)>,
+    backend_fps_label: String,
+    room_label: String,
+    screen_w_pts: f32,
+    screen_h_pts: f32,
+    pixels_per_point: f32,
+    safe_insets_pts: [f32; 4],
+    pending_ui_cmds: Vec<UiCommand>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -271,6 +288,11 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> WizzedWebClient {
     let sr = sample_rate.max(8000.0);
     let mut audio = AudioEngine::new(sr);
     audio.set_bgm_enabled(false);
+    let backend_fps_label = match renderer.backend() {
+        ActiveBackend::WebGpu => "WebGPU".to_string(),
+        ActiveBackend::WebGl2 => "WebGL2".to_string(),
+        ActiveBackend::Native => "Native".to_string(),
+    };
     WizzedWebClient {
         renderer,
         audio,
@@ -331,6 +353,18 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> WizzedWebClient {
         interp_frames: VecDeque::with_capacity(MAX_INTERP_FRAMES),
         last_hud_digest: None,
         last_hud_json: String::new(),
+        ui: UiState::new(),
+        prefs: HostPrefs::default(),
+        leaderboard: Vec::new(),
+        leaderboard_loaded: false,
+        connection_toast: None,
+        backend_fps_label,
+        room_label: "Camp".to_string(),
+        screen_w_pts: 800.0,
+        screen_h_pts: 600.0,
+        pixels_per_point: 1.0,
+        safe_insets_pts: [0.0; 4],
+        pending_ui_cmds: Vec::with_capacity(8),
     }
 }
 
@@ -415,6 +449,216 @@ impl WizzedWebClient {
 
     pub fn set_safe_insets(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
         self.renderer.set_safe_insets(top, right, bottom, left);
+    }
+
+    pub fn set_viewport_metrics(
+        &mut self,
+        css_w: f32,
+        css_h: f32,
+        safe_top_css: f32,
+        safe_right_css: f32,
+        safe_bottom_css: f32,
+        safe_left_css: f32,
+    ) {
+        let cw = css_w.max(1.0);
+        let ch = css_h.max(1.0);
+        let (sw, sh) = self.renderer.swap_size();
+        self.screen_w_pts = cw;
+        self.screen_h_pts = ch;
+        self.pixels_per_point = (sw as f32 / cw).clamp(0.5, 4.0);
+        self.safe_insets_pts = [
+            safe_top_css.max(0.0),
+            safe_right_css.max(0.0),
+            safe_bottom_css.max(0.0),
+            safe_left_css.max(0.0),
+        ];
+        let sx = sw as f32 / cw;
+        let sy = sh as f32 / ch;
+        self.renderer.set_safe_insets(
+            safe_top_css * sy,
+            safe_right_css * sx,
+            safe_bottom_css * sy,
+            safe_left_css * sx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_host_prefs(
+        &mut self,
+        bgm_enabled: bool,
+        sfx_enabled: bool,
+        dof_enabled: bool,
+        hi_dpr: bool,
+        fps_cap60: bool,
+        is_fullscreen: bool,
+        touch_enabled: bool,
+        is_coarse_pointer: bool,
+        is_colemak: bool,
+    ) {
+        self.prefs = HostPrefs {
+            bgm_enabled,
+            sfx_enabled,
+            dof_enabled,
+            hi_dpr,
+            fps_cap60,
+            is_fullscreen,
+            touch_enabled,
+            is_coarse_pointer,
+            keymap: if is_colemak {
+                KeymapPreset::Colemak
+            } else {
+                KeymapPreset::Qwerty
+            },
+        };
+    }
+
+    pub fn set_fps_badge(&mut self, label: &str) {
+        self.backend_fps_label.clear();
+        self.backend_fps_label.push_str(label);
+    }
+
+    pub fn set_connection_toast(&mut self, text: &str, clickable: bool) {
+        if text.is_empty() {
+            self.connection_toast = None;
+        } else {
+            self.connection_toast = Some((text.to_string(), clickable));
+        }
+    }
+
+    pub fn show_ui_toast(&mut self, text: &str, secs: f32) {
+        if !text.is_empty() {
+            self.ui.show_toast(text.to_string(), secs, false);
+        }
+    }
+
+    pub fn set_leaderboard_json(&mut self, json: &str) {
+        if let Ok(rows) = serde_json::from_str::<Vec<LeaderboardEntry>>(json) {
+            self.leaderboard = rows;
+            self.leaderboard_loaded = true;
+        }
+    }
+
+    pub fn ui_pointer_move(&mut self, x: f32, y: f32) {
+        self.ui.push_pointer_moved(x, y);
+    }
+
+    pub fn ui_pointer_gone(&mut self) {
+        self.ui.push_pointer_gone();
+    }
+
+    pub fn ui_pointer_button(&mut self, x: f32, y: f32, button: u8, pressed: bool) {
+        self.ui.push_pointer_button(x, y, button, pressed);
+    }
+
+    pub fn ui_wheel(&mut self, dx: f32, dy: f32) {
+        self.ui.push_wheel(dx, dy);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui_key(
+        &mut self,
+        code: &str,
+        key: &str,
+        pressed: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+        shift: bool,
+    ) {
+        self.ui.push_key(code, key, pressed, ctrl, alt, meta, shift);
+    }
+
+    pub fn ui_set_ime_text(&mut self, text: &str) {
+        self.ui.set_draft_name_from_ime(text.to_string());
+    }
+
+    pub fn ui_toggle_guide(&mut self) {
+        self.ui.toggle_guide();
+    }
+
+    pub fn ui_close_modals(&mut self) -> bool {
+        self.ui.close_all_modals()
+    }
+
+    pub fn ui_wants_pointer(&self) -> bool {
+        self.ui.wants_pointer
+    }
+
+    pub fn ui_wants_keyboard(&self) -> bool {
+        self.ui.wants_keyboard
+    }
+
+    pub fn ui_is_modal_open(&self) -> bool {
+        self.ui
+            .is_modal_open(self.latest_snap.as_ref(), self.local_player_id)
+    }
+
+    pub fn touch_pointer_down(&mut self, pointer_id: i32, x: f32, y: f32) -> String {
+        if !self.prefs.touch_enabled || self.ui_is_modal_open() {
+            return String::new();
+        }
+        let (consumed, action, is_heal) = self.ui.touch.on_pointer_down(
+            pointer_id as i64,
+            wizzed_render::ui::touch::TouchOverlay::pos(x, y),
+            self.screen_w_pts,
+            self.screen_h_pts,
+            self.safe_insets_pts,
+        );
+        if !consumed {
+            return String::new();
+        }
+        serde_json::json!({
+            "consumed": true,
+            "action": action,
+            "is_heal": is_heal,
+        })
+        .to_string()
+    }
+
+    pub fn touch_pointer_move(&mut self, pointer_id: i32, x: f32, y: f32) -> bool {
+        if !self.prefs.touch_enabled {
+            return false;
+        }
+        self.ui.touch.on_pointer_move(
+            pointer_id as i64,
+            wizzed_render::ui::touch::TouchOverlay::pos(x, y),
+        )
+    }
+
+    pub fn touch_pointer_up(&mut self, pointer_id: i32, cancelled: bool) -> String {
+        let (consumed, action) = self.ui.touch.on_pointer_up(pointer_id as i64, cancelled);
+        if !consumed {
+            return String::new();
+        }
+        serde_json::json!({
+            "consumed": true,
+            "action": action,
+        })
+        .to_string()
+    }
+
+    pub fn touch_reset(&mut self) {
+        self.ui.touch.reset();
+    }
+
+    pub fn touch_state(&self) -> js_sys::Float32Array {
+        let s = self.ui.touch.current_input();
+        let arr = js_sys::Float32Array::new_with_length(6);
+        arr.set_index(0, s.move_x);
+        arr.set_index(1, s.move_y);
+        arr.set_index(2, s.aim_x);
+        arr.set_index(3, s.aim_y);
+        arr.set_index(4, if s.cast_down { 1.0 } else { 0.0 });
+        arr.set_index(5, if s.active { 1.0 } else { 0.0 });
+        arr
+    }
+
+    pub fn drain_ui_commands_json(&mut self) -> String {
+        if self.pending_ui_cmds.is_empty() {
+            return String::new();
+        }
+        let cmds = std::mem::take(&mut self.pending_ui_cmds);
+        serde_json::to_string(&cmds).unwrap_or_default()
     }
 
     pub fn set_dof_enabled(&mut self, enabled: bool) {
@@ -630,6 +874,11 @@ impl WizzedWebClient {
                 self.last_bgm_cmd = None;
                 self.last_beam_cmd = None;
                 self.last_biome_cmd = None;
+                self.ui.sync_profile(
+                    account.display_name.clone(),
+                    account.robe,
+                    account.hat,
+                );
                 let out = serde_json::json!({
                     "kind": "welcome",
                     "protocol_version": protocol_version,
@@ -1507,8 +1756,56 @@ impl WizzedWebClient {
             self.local_beam_aim = (target_ax, target_ay);
         }
 
-        self.renderer
-            .update_and_render(snap, self.local_player_id, clamped_dt);
+        let room_label = match &snap.phase {
+            GamePhase::Hub => "Camp".to_string(),
+            GamePhase::ActiveRun { floor, .. }
+            | GamePhase::RelicDraft { floor, .. }
+            | GamePhase::Victory { floor, .. }
+            | GamePhase::GameOver { floor, .. } => {
+                if let Some(r) = snap.map.rooms.iter().find(|r| r.id == snap.map.active_room_id) {
+                    format!("F{} {}", floor, r.label)
+                } else {
+                    format!("F{} {}", floor, snap.map.biome.display_name())
+                }
+            }
+        };
+        self.room_label = room_label;
+
+        let conn_toast = self
+            .connection_toast
+            .as_ref()
+            .map(|(s, c)| (s.as_str(), *c));
+        let vm = UiViewModel {
+            snapshot: Some(snap),
+            local_player_id: self.local_player_id,
+            room_label: &self.room_label,
+            backend_fps_label: &self.backend_fps_label,
+            screen_w_pts: self.screen_w_pts,
+            screen_h_pts: self.screen_h_pts,
+            pixels_per_point: self.pixels_per_point,
+            safe_insets_pts: self.safe_insets_pts,
+            time_secs: self.local_time as f64,
+            prefs: &self.prefs,
+            leaderboard: &self.leaderboard,
+            leaderboard_loaded: self.leaderboard_loaded,
+            connection_toast: conn_toast,
+        };
+        let preview_tex = self.renderer.preview_texture_id();
+        let (ui_output, ui_cmds) = self.ui.run(&vm, Some(preview_tex), clamped_dt);
+        if !ui_cmds.is_empty() {
+            self.pending_ui_cmds.extend(ui_cmds);
+        }
+        let (preview_req, preview_animate) = self.ui.preview_request();
+        self.renderer.update_and_render_with_ui(
+            snap,
+            self.local_player_id,
+            clamped_dt,
+            ui_output,
+            &self.ui.ctx,
+            self.pixels_per_point,
+            preview_req,
+            preview_animate,
+        );
     }
 
     /// Fallback mono PCM render path when `AudioWorklet` is unavailable.

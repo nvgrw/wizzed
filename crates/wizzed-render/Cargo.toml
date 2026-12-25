@@ -7,15 +7,18 @@ license.workspace = true
 [dependencies]
 wizzed-proto = { path = "../wizzed-proto" }
 bytemuck = { workspace = true, features = ["min_const_generics"] }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
+serde = { workspace = true }
 wgpu = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { version = "24.0", features = ["wgsl"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { version = "24.0", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
+wgpu = { version = "24.0", default-features = false, features = ["webgpu", "webgl", "wgsl", "fragile-send-sync-non-atomic-wasm"] }
 wasm-bindgen = { workspace = true }
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 

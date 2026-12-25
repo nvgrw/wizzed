@@ -320,6 +320,7 @@ pub struct Pipelines {
     pub kawase_up: wgpu::RenderPipeline,
     pub composite: wgpu::RenderPipeline,
     pub hud: wgpu::RenderPipeline,
+    pub prop_preview: wgpu::RenderPipeline,
 }
 
 impl Pipelines {
@@ -955,7 +956,7 @@ impl Pipelines {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: depth_write,
+            depth_stencil: depth_write.clone(),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -1027,6 +1028,37 @@ impl Pipelines {
             cache: None,
         });
 
+        let prop_preview = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wizzed-prop-preview-pipeline"),
+            layout: Some(&dual_tex_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_prop"),
+                buffers: &[world_vb_layout.clone(), prop_inst_layout.clone()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_preview"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: depth_write.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         Self {
             uniform_bgl,
             single_tex_bgl,
@@ -1051,6 +1083,7 @@ impl Pipelines {
             kawase_up,
             composite,
             hud,
+            prop_preview,
         }
     }
 }

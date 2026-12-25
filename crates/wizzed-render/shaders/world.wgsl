@@ -212,6 +212,16 @@ fn fs_opaque(in: WorldOut) -> @location(0) vec4<f32> {
     return vec4<f32>(lit, out_a);
 }
 
+/// Clean opaque studio preview fragment shader for the offscreen 3D Wizard Loadout thumbnail
+/// (`Rgba8UnormSrgb` target, always writes alpha `1.0`, never clipped by reflection or FoW).
+@fragment
+fn fs_preview(in: WorldOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_atlas, s_atlas, in.uv);
+    let _fow = textureSample(t_fow, s_fow, vec2<f32>(0.5, 0.5)).r;
+    let lit = shade_world_linear(in, tex, 1.0);
+    return vec4<f32>(lit, 1.0);
+}
+
 /// Fast shadow-free 4-light shading for translucent 3D volumes (`SteamPuff`, `ShieldDome`, `IceCube`, `Prism`)
 /// — cuts mobile GPU fill cost dramatically while keeping crisp Fresnel glass/vapor sheen!
 fn shade_alpha_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {

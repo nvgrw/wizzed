@@ -21,12 +21,16 @@ pub mod mesh;
 pub mod models;
 pub mod particles;
 pub mod pipelines;
+pub mod preview;
 pub mod scene;
 pub mod shaders;
 pub mod targets;
+pub mod ui;
 
 pub use camera::screen_vec_to_world_dir;
+pub use preview::WizardPreviewRequest;
 pub use targets::{compute_hdr_size, compute_virtual_size};
+pub use ui::{HostPrefs, KeymapPreset, TouchInputOut, UiCommand, UiState, UiViewModel};
 
 use atlas::ATLAS_SIZE;
 use camera::CameraState;
@@ -43,6 +47,7 @@ use pipelines::{
     Pipelines, PropInstance, Scene3DUniform, Water3DInstance, CHAR_MODEL_COUNT, QUAD_INDICES,
     QUAD_VERTICES,
 };
+use preview::WizardPreviewTarget;
 use scene::FrameLists;
 use shaders::{MAX_LIGHTS, MAX_OCCLUDERS};
 use targets::{create_fow_target, create_render_targets, FowTarget, RenderTargets};
@@ -147,6 +152,10 @@ pub struct Renderer {
     frame_lists: FrameLists,
     hud_insts: Vec<HudInstance>,
     particles: ParticleSystem,
+    /// Dedicated 256×256 3D Wizard Preview offscreen target + registered `egui` texture ID.
+    preview: WizardPreviewTarget,
+    egui_renderer: egui_wgpu::Renderer,
+    preview_tex_id: egui::TextureId,
     /// Safe-area insets `[top, right, bottom, left]` in physical swapchain pixels (iOS standalone).
     safe_insets: [f32; 4],
     local_time: f32,
@@ -573,6 +582,14 @@ impl Renderer {
         let glow_buf = DynamicBuffer::new(&device, "wizzed-glow-ibuf", wgpu::BufferUsages::VERTEX, 256);
         let hud_buf = DynamicBuffer::new(&device, "wizzed-hud-ibuf", wgpu::BufferUsages::VERTEX, 512);
 
+        let preview = WizardPreviewTarget::new(&device, &pipelines.uniform_bgl);
+        let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let preview_tex_id = egui_renderer.register_native_texture(
+            &device,
+            &preview.color_view,
+            wgpu::FilterMode::Linear,
+        );
+
         Ok(Self {
             backend,
             surface,
@@ -649,6 +666,9 @@ impl Renderer {
             frame_lists: FrameLists::new(),
             hud_insts: Vec::with_capacity(512),
             particles: ParticleSystem::new(),
+            preview,
+            egui_renderer,
+            preview_tex_id,
             safe_insets: [0.0; 4],
             local_time: 0.0,
         })
@@ -715,6 +735,45 @@ impl Renderer {
         }
     }
 
+    pub fn preview_texture_id(&self) -> egui::TextureId {
+        self.preview_tex_id
+    }
+
+    pub fn swap_size(&self) -> (u32, u32) {
+        (self.config.width.max(1), self.config.height.max(1))
+    }
+
+    /// Update particles/camera juice and render the complete 3D HD-2D frame plus pure-Rust UI & 3D Wizard Preview.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_and_render_with_ui(
+        &mut self,
+        snap: &WorldSnapshot,
+        local_player_id: Option<PlayerId>,
+        dt: f32,
+        ui_output: egui::FullOutput,
+        ui_ctx: &egui::Context,
+        pixels_per_point: f32,
+        preview_req: WizardPreviewRequest,
+        preview_animate: bool,
+    ) {
+        if let Err(err) = self.render_inner(
+            snap,
+            local_player_id,
+            dt,
+            Some((ui_output, ui_ctx, pixels_per_point, preview_req, preview_animate)),
+        ) {
+            match err {
+                wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                    self.surface.configure(&self.device, &self.config);
+                }
+                wgpu::SurfaceError::Timeout => {}
+                other => {
+                    log::error!("wizzed-render: swapchain error: {other}");
+                }
+            }
+        }
+    }
+
     /// Update particles/camera juice and render the complete 5-pass True 3D HD-2D frame.
     pub fn update_and_render(
         &mut self,
@@ -741,6 +800,22 @@ impl Renderer {
         snap: &WorldSnapshot,
         local_player_id: Option<PlayerId>,
         dt: f32,
+    ) -> Result<(), wgpu::SurfaceError> {
+        self.render_inner(snap, local_player_id, dt, None)
+    }
+
+    fn render_inner(
+        &mut self,
+        snap: &WorldSnapshot,
+        local_player_id: Option<PlayerId>,
+        dt: f32,
+        mut ui_pass: Option<(
+            egui::FullOutput,
+            &egui::Context,
+            f32,
+            WizardPreviewRequest,
+            bool,
+        )>,
     ) -> Result<(), wgpu::SurfaceError> {
         if self.minimized {
             return Ok(());
@@ -1227,7 +1302,66 @@ impl Renderer {
             hpass.draw_indexed(0..6, 0, 0..n_hud);
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        // PASS 0b & PASS 6: Live 3D Wizard Preview offscreen pass + Pure-Rust `egui-wgpu` UI overlay!
+        let mut extra_cmd_bufs: Vec<wgpu::CommandBuffer> = Vec::new();
+        if let Some((ui_output, ui_ctx, pixels_per_point, preview_req, preview_animate)) = ui_pass.take() {
+            self.preview.render_if_needed(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.pipelines.prop_preview,
+                &self.fow.world_tex_bg,
+                &self.char_batches,
+                preview_req,
+                preview_animate,
+            );
+
+            for (id, delta) in &ui_output.textures_delta.set {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+            let screen_desc = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [self.config.width.max(1), self.config.height.max(1)],
+                pixels_per_point: pixels_per_point.max(0.5),
+            };
+            let paint_jobs = ui_ctx.tessellate(ui_output.shapes, ui_output.pixels_per_point);
+            let ui_cbs = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &paint_jobs,
+                &screen_desc,
+            );
+            extra_cmd_bufs.extend(ui_cbs);
+
+            {
+                let mut ui_rpass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("wizzed-pass-egui-ui"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &swap_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    })
+                    .forget_lifetime();
+                self.egui_renderer
+                    .render(&mut ui_rpass, &paint_jobs, &screen_desc);
+            }
+
+            for id in &ui_output.textures_delta.free {
+                self.egui_renderer.free_texture(id);
+            }
+        }
+
+        extra_cmd_bufs.push(encoder.finish());
+        self.queue.submit(extra_cmd_bufs);
         frame.present();
         Ok(())
     }
@@ -3105,5 +3239,197 @@ mod tests {
             u_mid.sun_dir_strength[3]
         );
         assert!(u_mid.sun_color_mist[3] < 0.9 && u_mid.sun_color_mist[3] > 0.1);
+    }
+
+    #[test]
+    fn pure_rust_ui_renders_all_screens_and_preview_requests_headlessly() {
+        use wizzed_proto::{
+            BiomeKind, Element, GamePhase, PlayerSnapshot, RelicKind, RobeColor, TileKind,
+            TileMapSnapshot, WizardHat, WorldSnapshot,
+        };
+
+        let mut snap = WorldSnapshot {
+            tick: 10,
+            time: 1.5,
+            friendly_fire: true,
+            phase: GamePhase::Hub,
+            map: TileMapSnapshot {
+                width: 8,
+                height: 8,
+                tiles_rev: 1,
+                biome: BiomeKind::HighlandRuins,
+                biome_seed: 7,
+                tiles: vec![TileKind::Floor; 64],
+                overlays: vec![wizzed_proto::TileOverlayKind::None; 64],
+                rooms: vec![],
+                active_room_id: 0,
+            },
+            players: vec![PlayerSnapshot {
+                id: 1,
+                public_id: "p1".into(),
+                name: "N".into(),
+                last_acked_seq: 1,
+                x: 4.0,
+                y: 4.0,
+                vx: 0.0,
+                vy: 0.0,
+                aim_x: 1.0,
+                aim_y: 0.0,
+                hp: 82.0,
+                max_hp: 100.0,
+                alive: true,
+                second_wind_ready: true,
+                robe: RobeColor::Amethyst,
+                hat: WizardHat::SparkCrown,
+                relics: vec![RelicKind::SteamDetonator, RelicKind::FrostSkates],
+                queue: vec![Element::Fire],
+                status_wet: 0.0,
+                status_burn: 0.0,
+                status_frozen: 0.0,
+                self_frozen: 0.0,
+                ward_element: Some(Element::Shield),
+                ward_hp: 40.0,
+                channeling: None,
+                anim_frame: 0,
+                facing_left: false,
+                hit_flash: 0.0,
+                heal_cd: 0.0,
+                heal_max_cd: 4.5,
+                speed_boost: false,
+                invuln_timer: 0.0,
+            }],
+            enemies: vec![],
+            spawn_telegraphs: vec![],
+            props: vec![],
+            projectiles: vec![],
+            beams: vec![],
+            singularities: vec![],
+            floating_texts: vec![],
+            events: vec![],
+            summon_progress: 0.4,
+            players_on_summon: 1,
+            hitstop_secs: 0.0,
+            shake_intensity: 0.0,
+        };
+
+        let mut ui = UiState::new();
+        let mut prefs = HostPrefs::default();
+
+        // 1. Hub HUD + Desktop bar
+        let vm = UiViewModel {
+            snapshot: Some(&snap),
+            local_player_id: Some(1),
+            room_label: "Camp",
+            backend_fps_label: "WebGPU 60fps",
+            screen_w_pts: 1280.0,
+            screen_h_pts: 720.0,
+            pixels_per_point: 2.0,
+            safe_insets_pts: [0.0; 4],
+            time_secs: 1.0,
+            prefs: &prefs,
+            leaderboard: &[],
+            leaderboard_loaded: true,
+            connection_toast: None,
+        };
+        let (out1, _) = ui.run(&vm, None, 0.016);
+        assert!(!out1.shapes.is_empty(), "Hub HUD must emit egui shapes");
+        assert_eq!(ui.draft_robe, RobeColor::Amethyst);
+        assert_eq!(ui.draft_hat, WizardHat::SparkCrown);
+
+        // 2. Open Loadout modal -> 3D preview animates rotation!
+        ui.show_loadout = true;
+        let (req_a, anim_a) = ui.preview_request();
+        assert!(anim_a);
+        let (out2, _) = ui.run(&vm, None, 0.1);
+        assert!(!out2.shapes.is_empty());
+        let (req_b, _) = ui.preview_request();
+        assert!(req_b.yaw != req_a.yaw, "Loadout 3D wizard preview must rotate smoothly");
+
+        // 3. Spell Guide modal
+        ui.show_loadout = false;
+        ui.toggle_guide();
+        assert!(ui.is_modal_open(Some(&snap), Some(1)));
+        let (out3, _) = ui.run(&vm, None, 0.016);
+        assert!(!out3.shapes.is_empty());
+        ui.close_all_modals();
+
+        // 4. Relic Draft, Victory, GameOver + TouchOverlay on compact iPhone viewport
+        prefs.touch_enabled = true;
+        prefs.is_coarse_pointer = true;
+        for phase in [
+            GamePhase::RelicDraft {
+                floor: 1,
+                choices: [
+                    RelicKind::SteamDetonator,
+                    RelicKind::FrostSkates,
+                    RelicKind::HeavyShove,
+                ],
+                time_left: 9.0,
+                picked_by: vec![],
+            },
+            GamePhase::Victory {
+                floor: 1,
+                clear_secs: 18.4,
+                seed: 42,
+            },
+            GamePhase::GameOver {
+                floor: 2,
+                rooms_cleared: 3,
+                seed: 99,
+            },
+        ] {
+            snap.phase = phase;
+            let vm_mob = UiViewModel {
+                snapshot: Some(&snap),
+                local_player_id: Some(1),
+                room_label: "F1 Meadow",
+                backend_fps_label: "WebGPU 60fps",
+                screen_w_pts: 844.0,
+                screen_h_pts: 390.0,
+                pixels_per_point: 3.0,
+                safe_insets_pts: [0.0, 47.0, 21.0, 47.0],
+                time_secs: 2.0,
+                prefs: &prefs,
+                leaderboard: &[],
+                leaderboard_loaded: true,
+                connection_toast: None,
+            };
+            let (out, _) = ui.run(&vm_mob, None, 0.016);
+            assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn touch_overlay_handles_simultaneous_stick_and_buttons_cleanly() {
+        use crate::ui::TouchOverlay;
+        use wizzed_proto::{CastMode, InputAction};
+
+        let mut touch = TouchOverlay::new();
+        let (w, h) = (844.0_f32, 390.0_f32);
+        let safe = [0.0, 20.0, 16.0, 20.0];
+
+        // Left thumb touches down on left half -> starts floating stick
+        let (c_move, act_move, _) = touch.on_pointer_down(1, TouchOverlay::pos(140.0, 260.0), w, h, safe);
+        assert!(c_move && act_move.is_none());
+        assert!(touch.on_pointer_move(1, TouchOverlay::pos(184.0, 260.0)));
+        let st = touch.current_input();
+        assert!(st.move_x > 0.9 && st.aim_x > 0.9);
+
+        // Simultaneously right thumb taps CAST orb -> cast_down true, release fires Forward cast!
+        let cast_x = w - safe[1] - 18.0 - 40.0;
+        let cast_y = h - safe[2] - 16.0 - 40.0;
+        let (c_cast, _, _) = touch.on_pointer_down(2, TouchOverlay::pos(cast_x, cast_y), w, h, safe);
+        assert!(c_cast);
+        assert!(touch.current_input().cast_down);
+        let (c_up, cast_act) = touch.on_pointer_up(2, false);
+        assert!(c_up);
+        assert_eq!(cast_act, Some(InputAction::Cast(CastMode::Forward)));
+        assert!(!touch.current_input().cast_down);
+        // Left stick must still be active!
+        assert!(touch.current_input().move_x > 0.9);
+
+        touch.reset();
+        assert_eq!(touch.current_input().move_x, 0.0);
+        assert!(!touch.current_input().active);
     }
 }
