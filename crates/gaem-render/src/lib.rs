@@ -28,8 +28,8 @@ use atlas::{font_glyph_uv, SpriteId, ATLAS_SIZE};
 use bytemuck::{Pod, Zeroable};
 use gaem_proto::{
     BeamSegment, ChannelKind, Element, EnemyKind, EnemySnapshot, PlayerId, PlayerSnapshot,
-    ProjectileKind, PropKind, PropSnapshot, RoomKind, TileKind, TileOverlayKind, WizardHat,
-    WorldSnapshot,
+    ProjectileKind, PropKind, PropSnapshot, RoomInfo, RoomKind, TileKind, TileOverlayKind,
+    WizardHat, WorldSnapshot,
 };
 use glam::{Mat4, Vec2, Vec3};
 use mesh::{CpuMesh, WorldVertex, WATER_Y};
@@ -4221,11 +4221,20 @@ impl Renderer {
         }
     }
 
-    /// Binding-of-Isaac style crisp top-right corner minimap (respecting iOS standalone safe-area insets!).
+    /// Binding-of-Isaac style crisp top-right corner minimap with strict Fog-of-War
+    /// (ONLY `discovered == true` rooms are drawn; respecting iOS standalone safe-area insets!).
     fn push_corner_minimap(&mut self, snap: &WorldSnapshot, virt_w: f32, virt_h: f32, t: f32) {
         if snap.map.rooms.is_empty() {
             return;
         }
+
+        // Strict Fog-of-War: compute bounds and draw ONLY rooms with `discovered == true`
+        // (never leaking undiscovered wings or `RoomKind::SecretRoom` before discovery!).
+        let Some((view_min_x, view_min_y, span_x, span_y)) =
+            minimap_discovered_bounds(&snap.map.rooms)
+        else {
+            return;
+        };
 
         let (safe_top_hud, safe_right_hud) =
             safe_top_right_hud(self.safe_insets, self.config.width, self.config.height, virt_w, virt_h);
@@ -4251,18 +4260,6 @@ impl Renderer {
             [0.06, 0.05, 0.12, 0.84],
         ));
 
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-        for r in &snap.map.rooms {
-            min_x = min_x.min(r.x as f32);
-            min_y = min_y.min(r.y as f32);
-            max_x = max_x.max((r.x + r.w) as f32);
-            max_y = max_y.max((r.y + r.h) as f32);
-        }
-        let span_x = (max_x - min_x).max(1.0);
-        let span_y = (max_y - min_y).max(1.0);
         let pad = 4.0;
         let scale = ((panel_w - pad * 2.0) / span_x).min((panel_h - pad * 2.0) / span_y);
         let used_w = span_x * scale;
@@ -4273,28 +4270,13 @@ impl Renderer {
         let active_pulse = 0.72 + 0.28 * (t * 6.0).sin();
 
         for r in &snap.map.rooms {
-            let is_active = r.id == snap.map.active_room_id;
-            if !r.discovered && !is_active {
-                if r.kind == RoomKind::SecretRoom {
-                    continue;
-                }
-                let rx = (ox + (r.x as f32 - min_x) * scale).round();
-                let ry = (oy + (r.y as f32 - min_y) * scale).round();
-                let rw = (r.w as f32 * scale - 1.0).max(3.0).round();
-                let rh = (r.h as f32 * scale - 1.0).max(3.0).round();
-                self.hud_insts.push(make_hud(
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                    SpriteId::WhitePixel,
-                    [0.16, 0.14, 0.25, 0.55],
-                ));
+            if !minimap_room_visible(r) {
                 continue;
             }
+            let is_active = r.id == snap.map.active_room_id;
 
-            let rx = (ox + (r.x as f32 - min_x) * scale).round();
-            let ry = (oy + (r.y as f32 - min_y) * scale).round();
+            let rx = (ox + (r.x as f32 - view_min_x) * scale).round();
+            let ry = (oy + (r.y as f32 - view_min_y) * scale).round();
             let rw = (r.w as f32 * scale - 1.0).max(4.0).round();
             let rh = (r.h as f32 * scale - 1.0).max(4.0).round();
 
@@ -4343,10 +4325,10 @@ impl Renderer {
                 continue;
             }
             let (pri, _) = p.robe.palette();
-            let mx = (ox + (p.x - min_x) * scale)
+            let mx = (ox + (p.x - view_min_x) * scale)
                 .round()
                 .clamp(px + 1.0, px + panel_w - 3.0);
-            let my = (oy + (p.y - min_y) * scale)
+            let my = (oy + (p.y - view_min_y) * scale)
                 .round()
                 .clamp(py + 1.0, py + panel_h - 3.0);
             self.hud_insts.push(make_hud(
@@ -4368,7 +4350,7 @@ impl Renderer {
             .map
             .rooms
             .iter()
-            .find(|r| r.id == snap.map.active_room_id)
+            .find(|r| r.id == snap.map.active_room_id && minimap_room_visible(r))
         {
             if !active.label.is_empty() {
                 let scale = 0.70_f32;
@@ -4817,6 +4799,122 @@ fn rotate_xz_yaw(lx: f32, lz: f32, yaw: f32) -> (f32, f32) {
     (lx * cy + lz * sy, -lx * sy + lz * cy)
 }
 
+/// Fog-of-War predicate: ONLY `discovered == true` rooms appear on the corner minimap
+/// (guarantees undiscovered procedural wings & `RoomKind::SecretRoom` are never leaked).
+#[inline]
+fn minimap_room_visible(r: &RoomInfo) -> bool {
+    r.discovered
+}
+
+/// Computes the minimap framing `(view_min_x, view_min_y, span_x, span_y)` strictly from
+/// discovered rooms (never leaking undiscovered room coordinates). Multi-room floors enforce a
+/// crisp minimum span so a single starting chamber stays well-proportioned and expands smoothly
+/// as players discover adjacent rooms.
+fn minimap_discovered_bounds(rooms: &[RoomInfo]) -> Option<(f32, f32, f32, f32)> {
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    let mut visible_count = 0usize;
+    for r in rooms {
+        if !minimap_room_visible(r) {
+            continue;
+        }
+        visible_count += 1;
+        min_x = min_x.min(r.x as f32);
+        min_y = min_y.min(r.y as f32);
+        max_x = max_x.max((r.x + r.w) as f32);
+        max_y = max_y.max((r.y + r.h) as f32);
+    }
+    if visible_count == 0 {
+        return None;
+    }
+    let (min_span_x, min_span_y) = if rooms.len() > 1 {
+        (34.0_f32, 26.0_f32)
+    } else {
+        (1.0_f32, 1.0_f32)
+    };
+    let span_x = (max_x - min_x).max(min_span_x);
+    let span_y = (max_y - min_y).max(min_span_y);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    Some((cx - span_x * 0.5, cy - span_y * 0.5, span_x, span_y))
+}
+
+/// Per-chamber atmospheric Midnight Crypt ambient color mood for procedural rooms & puzzles.
+fn room_mood_for(kind: RoomKind, label: &str, id: u8) -> Vec3 {
+    let lower = label.to_ascii_lowercase();
+    match kind {
+        RoomKind::BossSanctum => Vec3::new(0.24, 0.12, 0.22), // Crimson-obsidian cathedral
+        RoomKind::SecretRoom => Vec3::new(0.16, 0.25, 0.21),  // Eerie emerald-gold secret vault
+        RoomKind::RelicSide => Vec3::new(0.25, 0.20, 0.31),   // Warm mystical gold-purple reliquary
+        RoomKind::Puzzle => {
+            if lower.contains("volt")
+                || lower.contains("sluice")
+                || lower.contains("conduit")
+                || lower.contains("shock")
+                || lower.contains("tesla")
+            {
+                Vec3::new(0.12, 0.26, 0.35) // Volt Sluice: crisp arcane electric-teal
+            } else if lower.contains("frost")
+                || lower.contains("ice")
+                || lower.contains("glacial")
+                || lower.contains("boulder")
+            {
+                Vec3::new(0.15, 0.24, 0.38) // Frostweight Gate: glacial blue
+            } else {
+                Vec3::new(0.19, 0.17, 0.39) // Prism Cloister: sapphire-violet
+            }
+        }
+        RoomKind::Combat => {
+            if lower.contains("boss") || lower.contains("sanctum") {
+                Vec3::new(0.24, 0.12, 0.22)
+            } else if lower.contains("secret") {
+                Vec3::new(0.16, 0.25, 0.21)
+            } else if lower.contains("relic") || lower.contains("altar") {
+                Vec3::new(0.25, 0.20, 0.31)
+            } else if lower.contains("volt") || lower.contains("sluice") {
+                Vec3::new(0.12, 0.26, 0.35)
+            } else if lower.contains("frost") || lower.contains("ice") || lower.contains("rink") {
+                Vec3::new(0.15, 0.24, 0.37) // Frost Rink / glacial combat chamber
+            } else if lower.contains("cistern")
+                || lower.contains("flood")
+                || lower.contains("basin")
+                || lower.contains("bridge")
+                || lower.contains("aqueduct")
+            {
+                Vec3::new(0.14, 0.22, 0.33) // Flooded Cistern: cool deep teal-slate
+            } else if lower.contains("oil")
+                || lower.contains("brazier")
+                || lower.contains("pyre")
+                || lower.contains("ember")
+                || lower.contains("forge")
+            {
+                Vec3::new(0.24, 0.16, 0.24) // Brazier / Oil hall: warm ember-plum
+            } else if lower.contains("chasm") || lower.contains("pit") || lower.contains("abyss") {
+                Vec3::new(0.15, 0.16, 0.31) // Chasm pit-ring: deep abyssal indigo
+            } else {
+                match id % 3 {
+                    1 => Vec3::new(0.14, 0.22, 0.33), // Cool teal-slate catacomb
+                    2 => Vec3::new(0.18, 0.16, 0.31), // Deep indigo nave
+                    _ => Vec3::new(0.16, 0.19, 0.28), // Moody violet-emerald charnel nave
+                }
+            }
+        }
+        RoomKind::Hub => {
+            if lower.contains("boss") {
+                Vec3::new(0.24, 0.12, 0.22)
+            } else if lower.contains("relic") || lower.contains("altar") {
+                Vec3::new(0.25, 0.20, 0.31)
+            } else if lower.contains("secret") {
+                Vec3::new(0.16, 0.25, 0.21)
+            } else {
+                Vec3::new(0.20, 0.17, 0.33) // Hub / Start Vestibule: warm torchlit crypt violet
+            }
+        }
+    }
+}
+
 /// Per-chamber atmospheric Midnight Crypt ambient color mood.
 #[inline]
 fn room_ambient_mood(snap: &WorldSnapshot) -> Vec3 {
@@ -4826,25 +4924,7 @@ fn room_ambient_mood(snap: &WorldSnapshot) -> Vec3 {
         .iter()
         .find(|r| r.id == snap.map.active_room_id);
     match active {
-        Some(r) => match r.kind {
-            RoomKind::Hub => Vec3::new(0.20, 0.17, 0.33),
-            RoomKind::Combat => {
-                if r.label.contains("Cistern") || r.label.contains("Flooded") || (r.id % 2 == 1) {
-                    Vec3::new(0.14, 0.22, 0.33) // Flooded Cistern: cool deep teal-slate
-                } else {
-                    Vec3::new(0.16, 0.19, 0.28) // Charnel Nave: moody violet-emerald catacomb
-                }
-            }
-            RoomKind::Puzzle => {
-                if r.label.contains("Frost") {
-                    Vec3::new(0.16, 0.24, 0.37) // Frostweight Gate: glacial steel-blue
-                } else {
-                    Vec3::new(0.19, 0.17, 0.38) // Prism Gallery: arcane sapphire-amethyst
-                }
-            }
-            RoomKind::RelicSide | RoomKind::SecretRoom => Vec3::new(0.22, 0.17, 0.35),
-            RoomKind::BossSanctum => Vec3::new(0.23, 0.12, 0.24), // Ossuary Sanctum: obsidian-crimson cathedral
-        },
+        Some(r) => room_mood_for(r.kind, &r.label, r.id),
         None => Vec3::new(0.18, 0.16, 0.32),
     }
 }
@@ -5543,5 +5623,107 @@ mod tests {
         for (name, m) in char_meshes {
             models::assert_mesh_valid(name, &m);
         }
+    }
+
+    #[test]
+    fn minimap_fog_of_war_only_reveals_discovered_rooms() {
+        let rooms = vec![
+            RoomInfo {
+                id: 0,
+                kind: RoomKind::Hub,
+                x: 2,
+                y: 2,
+                w: 12,
+                h: 9,
+                discovered: true,
+                cleared: true,
+                label: "Start Vestibule".into(),
+            },
+            RoomInfo {
+                id: 1,
+                kind: RoomKind::Combat,
+                x: 18,
+                y: 2,
+                w: 12,
+                h: 9,
+                discovered: false,
+                cleared: false,
+                label: "Charnel Nave".into(),
+            },
+            RoomInfo {
+                id: 2,
+                kind: RoomKind::SecretRoom,
+                x: 64,
+                y: 48,
+                w: 12,
+                h: 9,
+                discovered: false,
+                cleared: false,
+                label: "Hidden Vault".into(),
+            },
+            RoomInfo {
+                id: 3,
+                kind: RoomKind::BossSanctum,
+                x: 64,
+                y: 2,
+                w: 12,
+                h: 9,
+                discovered: false,
+                cleared: false,
+                label: "Boss Sanctum".into(),
+            },
+        ];
+
+        // Strictly ONLY `discovered == true` rooms are visible
+        let visible_ids: Vec<u8> = rooms
+            .iter()
+            .filter(|r| minimap_room_visible(r))
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(visible_ids, vec![0]);
+
+        // Bounding box must reflect ONLY the discovered Start Vestibule (never leaking x=64..76!)
+        let (vx, vy, sx, sy) = minimap_discovered_bounds(&rooms).expect("1 discovered room");
+        assert!((sx - 34.0).abs() < 1e-4, "expected min multi-room span_x=34, got {sx}");
+        assert!((sy - 26.0).abs() < 1e-4, "expected min multi-room span_y=26, got {sy}");
+        let center_x = vx + sx * 0.5;
+        let center_y = vy + sy * 0.5;
+        assert!((center_x - 8.0).abs() < 1e-4, "center_x should match room 0 midpoint (8.0), got {center_x}");
+        assert!((center_y - 6.5).abs() < 1e-4, "center_y should match room 0 midpoint (6.5), got {center_y}");
+
+        // Once the secret room IS discovered, it becomes visible and expands the bounds
+        let mut rooms_revealed = rooms;
+        rooms_revealed[2].discovered = true;
+        let visible_after: Vec<u8> = rooms_revealed
+            .iter()
+            .filter(|r| minimap_room_visible(r))
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(visible_after, vec![0, 2]);
+        let (_, _, sx2, sy2) = minimap_discovered_bounds(&rooms_revealed).expect("2 discovered rooms");
+        assert!(sx2 >= 74.0 && sy2 >= 55.0);
+    }
+
+    #[test]
+    fn procedural_chamber_moods_match_all_room_types_and_puzzles() {
+        let volt = room_mood_for(RoomKind::Puzzle, "Volt Sluice", 2);
+        let frost = room_mood_for(RoomKind::Puzzle, "Frostweight Gate", 2);
+        let prism = room_mood_for(RoomKind::Puzzle, "Prism Cloister", 4);
+        let relic = room_mood_for(RoomKind::RelicSide, "Cursed Altar", 6);
+        let secret = room_mood_for(RoomKind::SecretRoom, "Secret Vault", 7);
+        let boss = room_mood_for(RoomKind::BossSanctum, "Reliquary Sanctum", 5);
+
+        // Distinct electric-teal vs glacial-blue vs sapphire-violet puzzle moods
+        assert!(volt.y > volt.x * 1.8 && volt.z > volt.y, "Volt Sluice should be crisp electric-teal: {volt:?}");
+        assert!(frost.z > frost.y && frost.y > frost.x, "Frostweight Gate should be glacial blue: {frost:?}");
+        assert!(prism.z > prism.x && prism.x > prism.y, "Prism Cloister should be sapphire-violet: {prism:?}");
+        assert_ne!(volt, frost);
+        assert_ne!(volt, prism);
+        assert_ne!(frost, prism);
+
+        // Distinct warm gold-purple Relic/Altar, eerie emerald Secret, and crimson-obsidian Boss
+        assert!(relic.x > relic.y && relic.z > relic.x, "Relic/Altar should be warm mystical gold-purple: {relic:?}");
+        assert!(secret.y > secret.x && secret.y > secret.z, "Secret room should be eerie emerald-gold: {secret:?}");
+        assert!(boss.x > boss.z && boss.x > boss.y * 1.8, "Boss sanctum should be crimson-obsidian: {boss:?}");
     }
 }

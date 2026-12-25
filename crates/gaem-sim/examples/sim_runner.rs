@@ -1,5 +1,8 @@
-use gaem_proto::{CastMode, Element, EnemyKind, GamePhase, PlayerInput, PropKind, RobeColor, SimEvent, WizardHat};
-use gaem_sim::{verify_floor_solvable, World};
+use gaem_proto::{
+    CastMode, Element, EnemyKind, GamePhase, PlayerInput, PropKind, RobeColor, RoomKind, SimEvent,
+    WizardHat,
+};
+use gaem_sim::{verify_floor_solvable, PuzzleTriggerKind, World};
 
 fn queue_and_cast(
     world: &mut World,
@@ -35,6 +38,124 @@ fn queue_and_cast(
     world.apply_input(pid, input);
 }
 
+fn step_and_collect(w: &mut World, ticks: usize, out: &mut Vec<SimEvent>) {
+    for _ in 0..ticks {
+        w.step(1.0 / 60.0);
+        let snap = w.snapshot();
+        out.extend(snap.events);
+    }
+}
+
+fn solve_puzzle(
+    world: &mut World,
+    p1: u32,
+    p2: u32,
+    kind: PuzzleTriggerKind,
+    trigger_tile: (u16, u16),
+    all_events: &mut Vec<SimEvent>,
+) {
+    let rid = world
+        .map()
+        .room_at(trigger_tile.0 as f32 + 0.5, trigger_tile.1 as f32 + 0.5)
+        .expect("puzzle trigger must lie inside a room");
+    let room = world
+        .map()
+        .rooms
+        .iter()
+        .find(|r| r.id == rid)
+        .expect("puzzle room missing")
+        .clone();
+    let (rx, ry) = (room.x as f32, room.y as f32);
+
+    match kind {
+        PuzzleTriggerKind::PressurePlate => {
+            let snap = world.snapshot_readonly();
+            if let Some(boulder) = snap.props.iter().find(|p| {
+                p.kind == PropKind::StoneBoulder
+                    && p.x >= rx
+                    && p.x < rx + room.w as f32
+                    && p.y >= ry
+                    && p.y < ry + room.h as f32
+            }) {
+                let (bx, by) = (boulder.x, boulder.y);
+                world.debug_teleport_player(p2, bx + 0.8, by);
+                queue_and_cast(world, p2, &[Element::Ice, Element::Ice], (1.0, 0.0), CastMode::Forward);
+                step_and_collect(world, 55, all_events);
+
+                world.debug_teleport_player(p1, bx - 1.1, by);
+                queue_and_cast(world, p1, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::AoE);
+                step_and_collect(world, 120, all_events);
+            }
+        }
+        PuzzleTriggerKind::BeamSensor => {
+            let snap = world.snapshot_readonly();
+            if let Some(prism) = snap.props.iter().find(|p| {
+                p.kind == PropKind::GlassPrism
+                    && p.x >= rx
+                    && p.x < rx + room.w as f32
+                    && p.y >= ry
+                    && p.y < ry + room.h as f32
+            }) {
+                let (px, py) = (prism.x, prism.y);
+                world.debug_teleport_player(p2, px, py - 3.5);
+                queue_and_cast(world, p2, &[Element::Shock], (0.0, 1.0), CastMode::Forward);
+                for _ in 0..15 {
+                    world.apply_input(
+                        p2,
+                        PlayerInput {
+                            aim_x: 0.0,
+                            aim_y: 1.0,
+                            cast_forward_down: true,
+                            ..Default::default()
+                        },
+                    );
+                    step_and_collect(world, 1, all_events);
+                }
+                world.apply_input(
+                    p2,
+                    PlayerInput {
+                        aim_x: 0.0,
+                        aim_y: 1.0,
+                        cast_forward_down: false,
+                        ..Default::default()
+                    },
+                );
+                step_and_collect(world, 5, all_events);
+            }
+        }
+        PuzzleTriggerKind::ConductiveChannel => {
+            world.debug_teleport_player(p1, rx + 5.5, ry + 5.5);
+            queue_and_cast(world, p1, &[Element::Fire, Element::Ice], (1.0, 0.0), CastMode::AoE);
+            step_and_collect(world, 3, all_events);
+
+            world.debug_teleport_player(p2, rx + 2.0, ry + 5.5);
+            queue_and_cast(world, p2, &[Element::Shock], (1.0, 0.0), CastMode::Forward);
+            for _ in 0..15 {
+                world.apply_input(
+                    p2,
+                    PlayerInput {
+                        aim_x: 1.0,
+                        aim_y: 0.0,
+                        cast_forward_down: true,
+                        ..Default::default()
+                    },
+                );
+                step_and_collect(world, 1, all_events);
+            }
+            world.apply_input(
+                p2,
+                PlayerInput {
+                    aim_x: 1.0,
+                    aim_y: 0.0,
+                    cast_forward_down: false,
+                    ..Default::default()
+                },
+            );
+            step_and_collect(world, 5, all_events);
+        }
+    }
+}
+
 fn main() {
     let seed = 20261224u64;
     let map_check = gaem_sim::generate_procedural_floor(seed, 1);
@@ -54,89 +175,88 @@ fn main() {
         WizardHat::SparkCrown,
     );
 
-    fn step_and_collect(w: &mut World, ticks: usize, out: &mut Vec<SimEvent>) {
-        for _ in 0..ticks {
-            w.step(1.0 / 60.0);
-            let snap = w.snapshot();
-            out.extend(snap.events);
-        }
-    }
-
     let mut all_events: Vec<SimEvent> = Vec::new();
-
-    // 1. Solve Puzzle Gate I (Ice-Boulder Pressure Plate)
     let snap0 = world.snapshot();
     all_events.extend(snap0.events);
-    if let Some(boulder) = snap0
-        .props
-        .iter()
-        .find(|p| p.kind == PropKind::StoneBoulder && p.x > 38.0 && p.y < 20.0)
-    {
-        world.debug_teleport_player(p2, boulder.x + 0.8, boulder.y);
-        queue_and_cast(&mut world, p2, &[Element::Ice, Element::Ice], (1.0, 0.0), CastMode::Forward);
-        step_and_collect(&mut world, 55, &mut all_events);
 
-        world.debug_teleport_player(p1, boulder.x - 1.1, boulder.y);
-        queue_and_cast(&mut world, p1, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::AoE);
-        step_and_collect(&mut world, 120, &mut all_events);
+    // 1. Dynamically solve whichever procedural Puzzle Gate I was generated
+    let puzzle_links = world.map().puzzle_links.clone();
+    if let Some(link0) = puzzle_links.first() {
+        solve_puzzle(&mut world, p1, p2, link0.trigger_kind, link0.trigger_tile, &mut all_events);
     }
 
-    // 2. Co-op Molten Bell combo inside Combat Chamber II
-    world.debug_teleport_player(p1, 45.0, 29.0);
-    world.debug_teleport_player(p2, 44.0, 29.0);
-    queue_and_cast(&mut world, p1, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::Forward);
-    step_and_collect(&mut world, 2, &mut all_events);
-    queue_and_cast(&mut world, p2, &[Element::Fire, Element::Shock], (1.0, 0.0), CastMode::Forward);
-    for _ in 0..60 {
+    // 2. Co-op Molten Bell combo inside a procedural Combat Chamber
+    if let Some(combat_room) = world
+        .map()
+        .rooms
+        .iter()
+        .filter(|r| r.kind == RoomKind::Combat)
+        .last()
+        .cloned()
+    {
+        let cx = combat_room.x as f32 + combat_room.w as f32 * 0.5;
+        let cy = combat_room.y as f32 + combat_room.h as f32 * 0.5;
+        world.debug_teleport_player(p1, cx - 1.5, cy);
+        world.debug_teleport_player(p2, cx - 2.5, cy);
+        queue_and_cast(&mut world, p1, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::Forward);
+        step_and_collect(&mut world, 2, &mut all_events);
+        queue_and_cast(&mut world, p2, &[Element::Fire, Element::Shock], (1.0, 0.0), CastMode::Forward);
+        for _ in 0..60 {
+            world.apply_input(
+                p2,
+                PlayerInput {
+                    aim_x: 1.0,
+                    aim_y: 0.0,
+                    cast_forward_down: true,
+                    ..Default::default()
+                },
+            );
+            step_and_collect(&mut world, 1, &mut all_events);
+        }
         world.apply_input(
             p2,
             PlayerInput {
                 aim_x: 1.0,
                 aim_y: 0.0,
-                cast_forward_down: true,
+                cast_forward_down: false,
                 ..Default::default()
             },
         );
-        step_and_collect(&mut world, 1, &mut all_events);
-    }
-    world.apply_input(p2, PlayerInput { aim_x: 1.0, aim_y: 0.0, cast_forward_down: false, ..Default::default() });
-    // Step back slightly before Molten Bell pops (or revive if FF downs Pyro!)
-    world.debug_teleport_player(p2, 41.0, 29.0);
-    step_and_collect(&mut world, 150, &mut all_events);
-    // If friendly fire downed Pyro, Cryo casts CLUMPZORPTINDLE! (Shield+Shock+Fire Revive)
-    queue_and_cast(
-        &mut world,
-        p2,
-        &[Element::Shield, Element::Shock, Element::Fire],
-        (1.0, 0.0),
-        CastMode::Forward,
-    );
-    step_and_collect(&mut world, 10, &mut all_events);
-
-    // 3. Solve Puzzle Gate II (Glass Prism Refraction)
-    world.debug_teleport_player(p2, 49.5, 45.0);
-    queue_and_cast(&mut world, p2, &[Element::Shock], (0.0, 1.0), CastMode::Forward);
-    for _ in 0..15 {
-        world.apply_input(
+        world.debug_teleport_player(p2, combat_room.x as f32 + 1.5, cy);
+        step_and_collect(&mut world, 150, &mut all_events);
+        // If friendly fire downed Pyro, Cryo casts CLUMPZORPTINDLE! (Shield+Shock+Fire Revive)
+        queue_and_cast(
+            &mut world,
             p2,
-            PlayerInput {
-                aim_x: 0.0,
-                aim_y: 1.0,
-                cast_forward_down: true,
-                ..Default::default()
-            },
+            &[Element::Shield, Element::Shock, Element::Fire],
+            (1.0, 0.0),
+            CastMode::Forward,
         );
-        step_and_collect(&mut world, 1, &mut all_events);
+        step_and_collect(&mut world, 10, &mut all_events);
     }
-    world.apply_input(p2, PlayerInput { aim_x: 0.0, aim_y: 1.0, cast_forward_down: false, ..Default::default() });
+
+    // 3. Dynamically solve whichever procedural Puzzle Gate II was generated
+    if let Some(link1) = puzzle_links.get(1) {
+        solve_puzzle(&mut world, p1, p2, link1.trigger_kind, link1.trigger_tile, &mut all_events);
+    }
+
+    // 4. Enter Boss Sanctum dynamically and defeat the Reliquary Lich!
+    let boss_room = world
+        .map()
+        .rooms
+        .iter()
+        .find(|r| Some(r.id) == world.map().boss_room_id)
+        .expect("Boss Sanctum missing")
+        .clone();
+    let (bx0, by0) = (boss_room.x as f32, boss_room.y as f32);
+    world.debug_teleport_player(p1, bx0 + 12.2, by0 + 4.5);
+    world.debug_teleport_player(p2, bx0 + 12.2, by0 + 5.5);
+    // Raise personal Fire/Arcane wards before engaging the Reliquary Lich!
+    queue_and_cast(&mut world, p1, &[Element::Shield, Element::Fire], (-1.0, 0.0), CastMode::SelfCast);
+    queue_and_cast(&mut world, p2, &[Element::Shield, Element::Fire], (-1.0, 0.0), CastMode::SelfCast);
     step_and_collect(&mut world, 5, &mut all_events);
 
-    // 4. Enter Boss Sanctum and defeat the Reliquary Lich!
-    world.debug_teleport_player(p1, 20.5, 44.5);
-    world.debug_teleport_player(p2, 20.5, 46.5);
-    step_and_collect(&mut world, 5, &mut all_events);
-
-    for _ in 0..16 {
+    for cycle in 0..24 {
         let s = world.snapshot();
         all_events.extend(s.events);
         if matches!(s.phase, GamePhase::Victory { .. }) {
@@ -146,42 +266,72 @@ fn main() {
             break;
         };
         let was_warded = lich.ward_active;
-        let p1_pos = (lich.x + 5.0, lich.y.clamp(37.5, 50.5));
-        let p2_pos = (lich.x + 5.5, (lich.y - 3.5).max(37.5));
+        // Strafe between safe corners of the Boss Sanctum so Lich orbs & fire trails miss!
+        let p1_y = if cycle % 2 == 0 { by0 + 3.5 } else { by0 + 6.2 };
+        let p2_y = if cycle % 2 == 0 { by0 + 6.2 } else { by0 + 3.5 };
+        let p1_pos = if (bx0 + 12.4 - lich.x).abs() >= (lich.x - (bx0 + 1.6)).abs() {
+            (bx0 + 12.4, p1_y)
+        } else {
+            (bx0 + 1.6, p1_y)
+        };
+        let p2_pos = (p1_pos.0, p2_y);
         world.debug_teleport_player(p1, p1_pos.0, p1_pos.1);
         world.debug_teleport_player(p2, p2_pos.0, p2_pos.1);
-        let aim2_x = lich.x - p2_pos.0;
-        let aim2_y = lich.y - p2_pos.1;
+
+        // Co-op revive if either wizard gets downed!
+        let p1_alive = s.players.iter().any(|p| p.id == p1 && p.alive);
+        let p2_alive = s.players.iter().any(|p| p.id == p2 && p.alive);
+        if !p1_alive && p2_alive {
+            queue_and_cast(
+                &mut world,
+                p2,
+                &[Element::Shield, Element::Shock, Element::Fire],
+                (0.0, p1_pos.1 - p2_pos.1),
+                CastMode::Forward,
+            );
+            step_and_collect(&mut world, 4, &mut all_events);
+        } else if !p2_alive && p1_alive {
+            queue_and_cast(
+                &mut world,
+                p1,
+                &[Element::Shield, Element::Shock, Element::Fire],
+                (0.0, p2_pos.1 - p1_pos.1),
+                CastMode::Forward,
+            );
+            step_and_collect(&mut world, 4, &mut all_events);
+        }
+
+        let aim1 = (lich.x - p1_pos.0, lich.y - p1_pos.1);
+        let aim2 = (lich.x - p2_pos.0, lich.y - p2_pos.1);
         if was_warded {
             queue_and_cast(
                 &mut world,
                 p1,
                 &[Element::Fire, Element::Fire, Element::Shock],
-                (-1.0, 0.0),
+                aim1,
                 CastMode::Forward,
             );
-            // Co-op teammate drops a Tesla Storm Turret to zap the Lich!
             queue_and_cast(
                 &mut world,
                 p2,
                 &[Element::Shield, Element::Shock],
-                (aim2_x, aim2_y),
+                aim2,
                 CastMode::Forward,
             );
-            step_and_collect(&mut world, 60, &mut all_events);
+            step_and_collect(&mut world, 68, &mut all_events);
         } else {
             queue_and_cast(
                 &mut world,
                 p1,
                 &[Element::Fire, Element::Fire, Element::Fire],
-                (-1.0, 0.0),
+                aim1,
                 CastMode::Forward,
             );
             queue_and_cast(
                 &mut world,
                 p2,
-                &[Element::Fire, Element::Fire],
-                (aim2_x, aim2_y),
+                &[Element::Ice, Element::Ice, Element::Ice],
+                aim2,
                 CastMode::Forward,
             );
             step_and_collect(&mut world, 35, &mut all_events);

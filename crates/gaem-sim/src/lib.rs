@@ -2,7 +2,10 @@ pub mod dungeon;
 pub mod spells;
 pub mod world;
 
-pub use dungeon::{build_hub_map, generate_procedural_floor, verify_floor_solvable, DungeonMap};
+pub use dungeon::{
+    build_hub_map, generate_procedural_floor, verify_floor_solvable, DungeonMap, PuzzleLink,
+    PuzzleTriggerKind,
+};
 pub use spells::{
     channel_kind_for_forward, classify_spell, count_elements, generate_chant, NovaElement,
     SpellAction,
@@ -128,8 +131,48 @@ mod tests {
         assert_eq!(seen.len(), 102);
     }
 
+    fn find_seed_with_puzzle(kind: PuzzleTriggerKind) -> u64 {
+        for s in 1u64..=200 {
+            let seed = s.wrapping_mul(1337).wrapping_add(42);
+            let m = generate_procedural_floor(seed, 1);
+            if m.puzzle_links.iter().any(|l| l.trigger_kind == kind) {
+                return seed;
+            }
+        }
+        panic!("No seed in 1..=200 contained puzzle {:?}", kind);
+    }
+
+    fn find_room_for_tile(map: &DungeonMap, tile: (u16, u16)) -> gaem_proto::RoomInfo {
+        let rid = map
+            .room_at(tile.0 as f32 + 0.5, tile.1 as f32 + 0.5)
+            .expect("tile must lie inside a room");
+        map.rooms
+            .iter()
+            .find(|r| r.id == rid)
+            .expect("room info missing")
+            .clone()
+    }
+
+    fn find_approach_dir(map: &DungeonMap, tile: (u16, u16)) -> (i32, i32) {
+        for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+            let b1 = map.tile(tile.0 as i32 - dx, tile.1 as i32 - dy);
+            let b2 = map.tile(tile.0 as i32 - 2 * dx, tile.1 as i32 - 2 * dy);
+            let b3 = map.tile(tile.0 as i32 - 3 * dx, tile.1 as i32 - 3 * dy);
+            if !b1.is_solid()
+                && b1 != TileKind::Pit
+                && !b2.is_solid()
+                && b2 != TileKind::Pit
+                && !b3.is_solid()
+                && b3 != TileKind::Pit
+            {
+                return (dx, dy);
+            }
+        }
+        panic!("Could not find clear approach direction for tile {:?}", tile);
+    }
+
     #[test]
-    fn test_procedural_floors_solvable_across_20_seeds() {
+    fn test_procedural_floors_solvable_across_100_seeds() {
         // Verify Hub map spawns, props, and enemies are all clear of pillars/walls
         let hub = build_hub_map();
         for &(sx, sy) in &hub.spawn_points {
@@ -142,31 +185,87 @@ mod tests {
             assert!(!hub.tile(p.x.floor() as i32, p.y.floor() as i32).is_solid());
         }
 
-        for seed in 1u64..=20 {
-            let floor = ((seed - 1) % 3) as u8 + 1;
-            let map = generate_procedural_floor(seed * 7919, floor);
+        let mut distinct_layouts: HashSet<Vec<(u16, u16)>> = HashSet::new();
+        let mut distinct_boss_coords: HashSet<(u16, u16)> = HashSet::new();
+        let mut seen_puzzles: HashSet<PuzzleTriggerKind> = HashSet::new();
+
+        for seed in 0u64..100 {
+            let floor = (seed % 3) as u8 + 1;
+            let map = generate_procedural_floor(seed.wrapping_mul(7919).wrapping_add(1), floor);
             verify_floor_solvable(&map).unwrap_or_else(|e| {
                 panic!("Seed {} floor {} failed verification: {}", seed, floor, e)
             });
+
+            // Every floor must have 2 distinct puzzles
+            assert_eq!(map.puzzle_links.len(), 2);
+            assert_ne!(
+                map.puzzle_links[0].trigger_kind, map.puzzle_links[1].trigger_kind,
+                "Seed {} generated duplicate puzzle variants on the same floor",
+                seed
+            );
+            for link in &map.puzzle_links {
+                seen_puzzles.insert(link.trigger_kind);
+            }
+
+            let coords: Vec<(u16, u16)> = map.rooms.iter().map(|r| (r.x, r.y)).collect();
+            distinct_layouts.insert(coords);
+            if let Some(boss) = map.rooms.iter().find(|r| Some(r.id) == map.boss_room_id) {
+                distinct_boss_coords.insert((boss.x, boss.y));
+            }
         }
+
+        assert!(
+            distinct_layouts.len() >= 25,
+            "Expected genuinely distinct procedural room layouts across 100 seeds, got {}",
+            distinct_layouts.len()
+        );
+        assert!(
+            distinct_boss_coords.len() >= 8,
+            "Expected varied Boss Sanctum cell placements across 100 seeds, got {}",
+            distinct_boss_coords.len()
+        );
+        assert!(
+            seen_puzzles.contains(&PuzzleTriggerKind::PressurePlate)
+                && seen_puzzles.contains(&PuzzleTriggerKind::BeamSensor)
+                && seen_puzzles.contains(&PuzzleTriggerKind::ConductiveChannel),
+            "All 3 puzzle variants must appear across 100 seeds (saw {:?})",
+            seen_puzzles
+        );
     }
 
     #[test]
     fn test_ice_boulder_pressure_plate_opens_portcullis() {
-        let mut world = World::new_run(42, 1);
+        let seed = find_seed_with_puzzle(PuzzleTriggerKind::PressurePlate);
+        let mut world = World::new_run(seed, 1);
         let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Crimson, WizardHat::PointedHood);
 
-        // Locate Puzzle I boulder & pressure plate
+        // Dynamically locate IceBoulder puzzle link, gate tile, and StoneBoulder
+        let link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::PressurePlate)
+            .expect("IceBoulder puzzle link missing")
+            .clone();
+        let room = find_room_for_tile(world.map(), link.trigger_tile);
+        let (gx, gy) = link.gate_tiles[0];
+
         let snap0 = world.snapshot();
         let boulder = snap0
             .props
             .iter()
-            .find(|p| p.kind == PropKind::StoneBoulder && p.x > 38.0 && p.y < 20.0)
-            .expect("Puzzle I boulder missing");
+            .find(|p| {
+                p.kind == PropKind::StoneBoulder
+                    && p.x >= room.x as f32
+                    && p.x < (room.x + room.w) as f32
+                    && p.y >= room.y as f32
+                    && p.y < (room.y + room.h) as f32
+            })
+            .expect("IceBoulder room boulder missing");
         let bx = boulder.x;
         let by = boulder.y;
         assert_eq!(
-            snap0.map.tiles[18 * snap0.map.width as usize + 48],
+            snap0.map.tiles[gy as usize * snap0.map.width as usize + gx as usize],
             TileKind::PortcullisClosed
         );
 
@@ -194,25 +293,47 @@ mod tests {
         assert!(door_opened, "Sliding boulder onto PressurePlate must open PortcullisClosed");
         let snap1 = world.snapshot();
         assert_eq!(
-            snap1.map.tiles[18 * snap1.map.width as usize + 48],
+            snap1.map.tiles[gy as usize * snap1.map.width as usize + gx as usize],
             TileKind::PortcullisOpen
         );
     }
 
     #[test]
     fn test_glass_prism_refraction_opens_gate_and_thermal_shatter_respawns() {
-        let mut world = World::new_run(99, 1);
+        let seed = find_seed_with_puzzle(PuzzleTriggerKind::BeamSensor);
+        let mut world = World::new_run(seed, 1);
         let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Teal, WizardHat::SparkCrown);
 
-        // Verify Boss Gate PortcullisClosed at (37, 46)
+        let link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::BeamSensor)
+            .expect("GlassPrism puzzle link missing")
+            .clone();
+        let room = find_room_for_tile(world.map(), link.trigger_tile);
+        let (gx, gy) = link.gate_tiles[0];
+
         let s0 = world.snapshot();
         assert_eq!(
-            s0.map.tiles[46 * s0.map.width as usize + 37],
+            s0.map.tiles[gy as usize * s0.map.width as usize + gx as usize],
             TileKind::PortcullisClosed
         );
+        let prism = s0
+            .props
+            .iter()
+            .find(|p| {
+                p.kind == PropKind::GlassPrism
+                    && p.x >= room.x as f32
+                    && p.x < (room.x + room.w) as f32
+                    && p.y >= room.y as f32
+                    && p.y < (room.y + room.h) as f32
+            })
+            .expect("Prism Cloister GlassPrism missing");
+        let (px, py) = (prism.x, prism.y);
 
-        // Stand north of Puzzle II GlassPrism at (49.5, 50.5) and fire ShockBeam south (0, +1)
-        world.debug_teleport_player(p1, 49.5, 45.0);
+        // Stand north of GlassPrism and fire ShockBeam south (0, +1)
+        world.debug_teleport_player(p1, px, py - 3.5);
         push_and_cast(&mut world, p1, &[Element::Shock], (0.0, 1.0), CastMode::Forward);
 
         let mut gate_opened = false;
@@ -236,7 +357,7 @@ mod tests {
         assert!(gate_opened, "ShockBeam refracted through GlassPrism must unlock BeamSensor gate");
         let s1 = world.snapshot();
         assert_eq!(
-            s1.map.tiles[46 * s1.map.width as usize + 37],
+            s1.map.tiles[gy as usize * s1.map.width as usize + gx as usize],
             TileKind::PortcullisOpen
         );
 
@@ -268,8 +389,100 @@ mod tests {
         let prism_back = s_respawn
             .props
             .iter()
-            .any(|p| p.kind == PropKind::GlassPrism && (p.x - 49.5).abs() < 0.6 && (p.y - 50.5).abs() < 0.6);
+            .any(|p| p.kind == PropKind::GlassPrism && (p.x - px).abs() < 0.6 && (p.y - py).abs() < 0.6);
         assert!(prism_back, "PrismPedestal must respawn GlassPrism after 2.5s");
+    }
+
+    #[test]
+    fn test_volt_sluice_steam_and_shock_unlocks_gate() {
+        let seed = find_seed_with_puzzle(PuzzleTriggerKind::ConductiveChannel);
+        let mut world = World::new_run(seed, 1);
+        let p1 = world.add_player("v1".into(), "Volt".into(), RobeColor::Cobalt, WizardHat::SparkCrown);
+
+        let link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::ConductiveChannel)
+            .expect("VoltSluice puzzle link missing")
+            .clone();
+        let room = find_room_for_tile(world.map(), link.trigger_tile);
+        let (gx, gy) = link.gate_tiles[0];
+        let (rx, ry) = (room.x as f32, room.y as f32);
+
+        let s0 = world.snapshot();
+        assert_eq!(
+            s0.map.tiles[gy as usize * s0.map.width as usize + gx as usize],
+            TileKind::PortcullisClosed
+        );
+
+        // 1. Zapping the player-side pool BEFORE bridging the dry gap with Steam must NOT unlock the gate
+        world.debug_teleport_player(p1, rx + 2.0, ry + 5.5);
+        push_and_cast(&mut world, p1, &[Element::Shock], (1.0, 0.0), CastMode::Forward);
+        for _ in 0..6 {
+            world.apply_input(
+                p1,
+                PlayerInput {
+                    aim_x: 1.0,
+                    aim_y: 0.0,
+                    cast_forward_down: true,
+                    ..Default::default()
+                },
+            );
+            world.step(0.05);
+        }
+        world.apply_input(
+            p1,
+            PlayerInput {
+                aim_x: 1.0,
+                aim_y: 0.0,
+                cast_forward_down: false,
+                ..Default::default()
+            },
+        );
+        world.step(0.05);
+        let s_dry = world.snapshot();
+        assert_eq!(
+            s_dry.map.tiles[gy as usize * s_dry.map.width as usize + gx as usize],
+            TileKind::PortcullisClosed,
+            "Shocking the left pool without bridging the dry sluice gap with Steam must NOT unlock VoltSluice"
+        );
+
+        // 2. Step beside the dry conduit mouth at (rx+5.5, ry+5.5), cast Steam AoE (Fire+Ice AoE) to flood
+        // the L-bend conduit with Steam, then step west to (rx+2.0, ry+5.5) and fire ShockBeam east into the pool!
+        world.debug_teleport_player(p1, rx + 5.5, ry + 5.5);
+        push_and_cast(&mut world, p1, &[Element::Fire, Element::Ice], (1.0, 0.0), CastMode::AoE);
+        world.step(0.05);
+
+        world.debug_teleport_player(p1, rx + 2.0, ry + 5.5);
+        push_and_cast(&mut world, p1, &[Element::Shock], (1.0, 0.0), CastMode::Forward);
+        let mut gate_opened = false;
+        for _ in 0..12 {
+            world.apply_input(
+                p1,
+                PlayerInput {
+                    aim_x: 1.0,
+                    aim_y: 0.0,
+                    cast_forward_down: true,
+                    ..Default::default()
+                },
+            );
+            world.step(0.05);
+            let s = world.snapshot();
+            if s.events.iter().any(|e| matches!(e, SimEvent::DoorOpened { .. })) {
+                gate_opened = true;
+                break;
+            }
+        }
+        assert!(
+            gate_opened,
+            "Bridging VoltSluice dry gap with Steam and shocking the pool must unlock PortcullisClosed"
+        );
+        let s_end = world.snapshot();
+        assert_eq!(
+            s_end.map.tiles[gy as usize * s_end.map.width as usize + gx as usize],
+            TileKind::PortcullisOpen
+        );
     }
 
     #[test]
@@ -479,8 +692,17 @@ mod tests {
         let mut world = World::new_run(777, 1);
         let p1 = world.add_player("hero".into(), "Archmage".into(), RobeColor::Amethyst, WizardHat::SparkCrown);
 
-        // Teleport into Boss Sanctum near Reliquary Lich (15.5, 44.5)
-        world.debug_teleport_player(p1, 19.5, 44.5);
+        let boss_room = world
+            .map()
+            .rooms
+            .iter()
+            .find(|r| Some(r.id) == world.map().boss_room_id)
+            .expect("Boss Sanctum missing")
+            .clone();
+        let (bx0, by0) = (boss_room.x as f32, boss_room.y as f32);
+
+        // Teleport into Boss Sanctum near Reliquary Lich
+        world.debug_teleport_player(p1, bx0 + 11.5, by0 + 4.5);
         world.step(1.0 / 60.0);
 
         let s0 = world.snapshot();
@@ -508,7 +730,15 @@ mod tests {
             let lx = lich.x;
             let ly = lich.y;
             let was_warded = lich.ward_active;
-            world.debug_teleport_player(p1, lx + 5.0, ly);
+            // Pick clear firing perch in central open lane away from pillars
+            let py = ly.clamp(by0 + 3.5, by0 + 6.0);
+            let px = if (bx0 + 12.2 - lx).abs() >= (lx - (bx0 + 1.8)).abs() {
+                bx0 + 12.2
+            } else {
+                bx0 + 1.8
+            };
+            let aim = (lx - px, ly - py);
+            world.debug_teleport_player(p1, px, py);
 
             if was_warded {
                 // Cast Meteor (Fire+Fire+Shock) aimed at Lich to shatter ward!
@@ -516,7 +746,7 @@ mod tests {
                     &mut world,
                     p1,
                     &[Element::Fire, Element::Fire, Element::Shock],
-                    (-1.0, 0.0),
+                    aim,
                     CastMode::Forward,
                 );
             } else {
@@ -525,7 +755,7 @@ mod tests {
                     &mut world,
                     p1,
                     &[Element::Fire, Element::Fire, Element::Fire],
-                    (-1.0, 0.0),
+                    aim,
                     CastMode::Forward,
                 );
             }
@@ -565,17 +795,36 @@ mod tests {
         let shover = world.add_player("a2".into(), "Shover".into(), RobeColor::Ochre, WizardHat::JesterCowl);
         world.debug_grant_relic(shover, RelicKind::HeavyShove);
 
-        // Room 2 -> Room 3 PortcullisClosed is a 1-tile wall at y = 18, x = 47..50!
-        // Place Self-Frozen bowler just north of the closed portcullis (y = 17.5) and max-shove south (SSS + HeavyShove = 36.9 t/s!).
-        world.debug_teleport_player(bowler, 48.5, 17.4);
-        world.debug_teleport_player(shover, 48.5, 16.2);
-        push_and_cast(&mut world, bowler, &[Element::Ice, Element::Ice], (0.0, 1.0), CastMode::SelfCast);
+        // Dynamically locate the center tile of the first procedural PortcullisClosed gate and its open approach side
+        let gate_tiles = world.map().puzzle_links[0].gate_tiles.clone();
+        let (gx, gy) = gate_tiles[gate_tiles.len() / 2];
+        let (dx, dy) = find_approach_dir(world.map(), (gx, gy));
+        let (fx, fy) = (dx as f32, dy as f32);
+        let gate_cx = gx as f32 + 0.5;
+        let gate_cy = gy as f32 + 0.5;
+
+        let crossed_gate = |x: f32, y: f32| -> bool {
+            if dx > 0 {
+                x >= gx as f32
+            } else if dx < 0 {
+                x <= (gx + 1) as f32
+            } else if dy > 0 {
+                y >= gy as f32
+            } else {
+                y <= (gy + 1) as f32
+            }
+        };
+
+        // Place Self-Frozen bowler just before the closed portcullis and max-shove (SSS + HeavyShove = 36.9 t/s!)
+        world.debug_teleport_player(bowler, gate_cx - fx * 1.1, gate_cy - fy * 1.1);
+        world.debug_teleport_player(shover, gate_cx - fx * 2.3, gate_cy - fy * 2.3);
+        push_and_cast(&mut world, bowler, &[Element::Ice, Element::Ice], (fx, fy), CastMode::SelfCast);
         world.step(0.05);
         push_and_cast(
             &mut world,
             shover,
             &[Element::Shield, Element::Shield, Element::Shield],
-            (0.0, 1.0),
+            (fx, fy),
             CastMode::AoE,
         );
 
@@ -584,20 +833,23 @@ mod tests {
             let s = world.snapshot();
             let b = s.players.iter().find(|p| p.id == bowler).unwrap();
             assert!(
-                b.y < 18.0,
-                "Self-Frozen wizard at max 20Hz shove must NEVER tunnel through 1-tile PortcullisClosed (y={})",
+                !crossed_gate(b.x, b.y),
+                "Self-Frozen wizard at max 20Hz shove must NEVER tunnel through PortcullisClosed ({},{}) (pos=({},{}))",
+                gx,
+                gy,
+                b.x,
                 b.y
             );
         }
 
-        // Also test StoneBoulder shoved at max speed into 1-tile PortcullisClosed at 20Hz
-        let bid = world.debug_spawn_prop(PropKind::StoneBoulder, 48.5, 17.3);
-        world.debug_teleport_player(shover, 48.5, 16.0);
+        // Also test StoneBoulder shoved at max speed into PortcullisClosed at 20Hz
+        let bid = world.debug_spawn_prop(PropKind::StoneBoulder, gate_cx - fx * 1.2, gate_cy - fy * 1.2);
+        world.debug_teleport_player(shover, gate_cx - fx * 2.5, gate_cy - fy * 2.5);
         push_and_cast(
             &mut world,
             shover,
             &[Element::Shield, Element::Shield, Element::Shield],
-            (0.0, 1.0),
+            (fx, fy),
             CastMode::AoE,
         );
         for _ in 0..30 {
@@ -605,8 +857,11 @@ mod tests {
             let s = world.snapshot();
             let b = s.props.iter().find(|p| p.id == bid).unwrap();
             assert!(
-                b.y < 18.0,
-                "StoneBoulder at max 20Hz shove must NEVER tunnel through 1-tile PortcullisClosed (y={})",
+                !crossed_gate(b.x, b.y),
+                "StoneBoulder at max 20Hz shove must NEVER tunnel through PortcullisClosed ({},{}) (pos=({},{}))",
+                gx,
+                gy,
+                b.x,
                 b.y
             );
         }
@@ -618,22 +873,29 @@ mod tests {
             let mut world = World::new_run(42, 1);
             let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Crimson, WizardHat::PointedHood);
 
-            // Secret Room CrackedWall is at x = 57, y = 29..32
+            // Dynamically locate Secret Room CrackedWall middle tile and open approach side
+            let secret_tiles = world.map().secret_wall_tiles.clone();
+            let (wx, wy) = secret_tiles[secret_tiles.len() / 2];
+            let (dx, dy) = find_approach_dir(world.map(), (wx, wy));
+            let (fx, fy) = (dx as f32, dy as f32);
+
             let s0 = world.snapshot();
             assert_eq!(
-                s0.map.tiles[30 * s0.map.width as usize + 57],
+                s0.map.tiles[wy as usize * s0.map.width as usize + wx as usize],
                 TileKind::CrackedWall
             );
             let rev0 = s0.map.tiles_rev;
 
-            // Spawn boulder just west of CrackedWall and shove east with Shield AoE
-            let _bid = world.debug_spawn_prop(PropKind::StoneBoulder, 55.6, 30.5);
-            world.debug_teleport_player(p1, 54.4, 30.5);
+            // Spawn boulder just before CrackedWall and shove into it with Shield AoE
+            let wcx = wx as f32 + 0.5;
+            let wcy = wy as f32 + 0.5;
+            let _bid = world.debug_spawn_prop(PropKind::StoneBoulder, wcx - fx * 1.4, wcy - fy * 1.4);
+            world.debug_teleport_player(p1, wcx - fx * 2.6, wcy - fy * 2.6);
             push_and_cast(
                 &mut world,
                 p1,
                 &[Element::Shield, Element::Shield],
-                (1.0, 0.0),
+                (fx, fy),
                 CastMode::AoE,
             );
 
@@ -652,7 +914,7 @@ mod tests {
                 "Fast StoneBoulder must break CrackedWall at dt={}",
                 dt
             );
-            assert_eq!(s1.map.tiles[30 * s1.map.width as usize + 57], TileKind::Floor);
+            assert_eq!(s1.map.tiles[wy as usize * s1.map.width as usize + wx as usize], TileKind::Floor);
             assert!(
                 s1.map.tiles_rev > rev0,
                 "Breaking CrackedWall must increment tiles_rev"
@@ -662,16 +924,32 @@ mod tests {
 
     #[test]
     fn test_puzzles_i_and_ii_solvable_at_20hz_and_boulder_corner_resets() {
-        let mut world = World::new_run(42, 1);
+        // 1. IceBoulder puzzle at 20Hz (dt = 0.05): freeze lane + shove boulder onto PressurePlate
+        let seed_ice = find_seed_with_puzzle(PuzzleTriggerKind::PressurePlate);
+        let mut world = World::new_run(seed_ice, 1);
         let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Crimson, WizardHat::PointedHood);
 
-        // 1. Puzzle I at 20Hz (dt = 0.05): freeze lane + shove boulder onto PressurePlate
+        let ice_link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::PressurePlate)
+            .unwrap()
+            .clone();
+        let ice_room = find_room_for_tile(world.map(), ice_link.trigger_tile);
+
         let snap0 = world.snapshot();
         let boulder = snap0
             .props
             .iter()
-            .find(|p| p.kind == PropKind::StoneBoulder && p.x > 38.0 && p.y < 20.0)
-            .expect("Puzzle I boulder missing");
+            .find(|p| {
+                p.kind == PropKind::StoneBoulder
+                    && p.x >= ice_room.x as f32
+                    && p.x < (ice_room.x + ice_room.w) as f32
+                    && p.y >= ice_room.y as f32
+                    && p.y < (ice_room.y + ice_room.h) as f32
+            })
+            .expect("IceBoulder room boulder missing");
         let (bx, by) = (boulder.x, boulder.y);
 
         world.debug_teleport_player(p1, bx + 0.8, by);
@@ -695,17 +973,41 @@ mod tests {
                 break;
             }
         }
-        assert!(gate1_open, "Puzzle I must open PortcullisClosed cleanly at 20Hz");
+        assert!(gate1_open, "IceBoulder puzzle must open PortcullisClosed cleanly at 20Hz");
 
-        // 2. Puzzle II at 20Hz with slight 4-degree aim offset (tests +-4.5 deg refraction snap!)
-        world.debug_teleport_player(p1, 49.5, 45.0);
+        // 2. GlassPrism puzzle at 20Hz with slight 4-degree aim offset (tests +-4.5 deg refraction snap!)
+        let seed_prism = find_seed_with_puzzle(PuzzleTriggerKind::BeamSensor);
+        let mut w_prism = World::new_run(seed_prism, 1);
+        let p_prism = w_prism.add_player("a2".into(), "B".into(), RobeColor::Teal, WizardHat::SparkCrown);
+        let prism_link = w_prism
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::BeamSensor)
+            .unwrap()
+            .clone();
+        let prism_room = find_room_for_tile(w_prism.map(), prism_link.trigger_tile);
+        let prism = w_prism
+            .snapshot()
+            .props
+            .into_iter()
+            .find(|p| {
+                p.kind == PropKind::GlassPrism
+                    && p.x >= prism_room.x as f32
+                    && p.x < (prism_room.x + prism_room.w) as f32
+                    && p.y >= prism_room.y as f32
+                    && p.y < (prism_room.y + prism_room.h) as f32
+            })
+            .expect("Prism Cloister GlassPrism missing");
+
+        w_prism.debug_teleport_player(p_prism, prism.x, prism.y - 3.5);
         let off_ang = 4.0_f32.to_radians();
         let aim = (off_ang.sin(), off_ang.cos());
-        push_and_cast(&mut world, p1, &[Element::Shock], aim, CastMode::Forward);
+        push_and_cast(&mut w_prism, p_prism, &[Element::Shock], aim, CastMode::Forward);
         let mut gate2_open = false;
         for _ in 0..10 {
-            world.apply_input(
-                p1,
+            w_prism.apply_input(
+                p_prism,
                 PlayerInput {
                     aim_x: aim.0,
                     aim_y: aim.1,
@@ -713,8 +1015,8 @@ mod tests {
                     ..Default::default()
                 },
             );
-            world.step(0.05);
-            if world
+            w_prism.step(0.05);
+            if w_prism
                 .snapshot()
                 .events
                 .iter()
@@ -726,20 +1028,26 @@ mod tests {
         }
         assert!(
             gate2_open,
-            "Puzzle II must unlock BeamSensor at 20Hz even with slight 5 deg aim offset"
+            "Prism Cloister must unlock BeamSensor at 20Hz even with slight 4 deg aim offset"
         );
 
-        // 3. Puzzle I boulder corner anti-soft-lock: shove boulder into Room 2 NW corner -> auto-resets!
-        let mut w_corner = World::new_run(42, 1);
+        // 3. IceBoulder corner anti-soft-lock: shove boulder into NW room corner -> auto-resets!
+        let mut w_corner = World::new_run(seed_ice, 1);
         let p_c = w_corner.add_player("c1".into(), "C".into(), RobeColor::Cobalt, WizardHat::TinBucket);
         let s_c0 = w_corner.snapshot();
         let b0 = s_c0
             .props
             .iter()
-            .find(|p| p.kind == PropKind::StoneBoulder && p.x > 38.0 && p.y < 20.0)
+            .find(|p| {
+                p.kind == PropKind::StoneBoulder
+                    && p.x >= ice_room.x as f32
+                    && p.x < (ice_room.x + ice_room.w) as f32
+                    && p.y >= ice_room.y as f32
+                    && p.y < (ice_room.y + ice_room.h) as f32
+            })
             .unwrap();
         let home = (b0.x, b0.y);
-        // Repeatedly shove boulder NW into Room 2's top-left corner (38, 3)
+        // Repeatedly shove boulder NW into the solid NW corner of the IceBoulder room
         for _ in 0..8 {
             let s = w_corner.snapshot();
             let b = s.props.iter().find(|p| p.id == b0.id).unwrap();
@@ -755,7 +1063,7 @@ mod tests {
                 w_corner.step(0.05);
             }
         }
-        // Wait 2.2s for corner auto-reset
+        // Wait 2.5s for corner auto-reset
         for _ in 0..50 {
             w_corner.step(0.05);
         }
@@ -763,7 +1071,7 @@ mod tests {
         let b_after = s_after.props.iter().find(|p| p.id == b0.id).unwrap();
         assert!(
             ((b_after.x - home.0).powi(2) + (b_after.y - home.1).powi(2)).sqrt() < 0.25,
-            "Corner-wedged Puzzle I boulder must auto-reset back to home ({}, {}), got ({}, {})",
+            "Corner-wedged IceBoulder must auto-reset back to home ({}, {}), got ({}, {})",
             home.0,
             home.1,
             b_after.x,
@@ -1062,15 +1370,31 @@ mod tests {
 
     #[test]
     fn test_shield_forward_directional_force_push_solves_puzzle_i_without_blocking_monolith() {
-        let mut world = World::new_run(42, 1);
+        let seed = find_seed_with_puzzle(PuzzleTriggerKind::PressurePlate);
+        let mut world = World::new_run(seed, 1);
         let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Crimson, WizardHat::PointedHood);
+
+        let link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::PressurePlate)
+            .unwrap()
+            .clone();
+        let room = find_room_for_tile(world.map(), link.trigger_tile);
 
         let snap0 = world.snapshot();
         let boulder = snap0
             .props
             .iter()
-            .find(|p| p.kind == PropKind::StoneBoulder && p.x > 38.0 && p.y < 20.0)
-            .expect("Puzzle I boulder missing");
+            .find(|p| {
+                p.kind == PropKind::StoneBoulder
+                    && p.x >= room.x as f32
+                    && p.x < (room.x + room.w) as f32
+                    && p.y >= room.y as f32
+                    && p.y < (room.y + room.h) as f32
+            })
+            .expect("IceBoulder room boulder missing");
         let (bx, by) = (boulder.x, boulder.y);
 
         // Freeze the water lane east of the boulder
@@ -1120,7 +1444,7 @@ mod tests {
         );
 
         // On open floor with no movable prop in front, Shield Forward still raises a ShieldMonolith!
-        world.debug_teleport_player(p1, 41.0, 14.0);
+        world.debug_teleport_player(p1, room.x as f32 + 2.5, room.y as f32 + 8.5);
         push_and_cast(&mut world, p1, &[Element::Shield], (1.0, 0.0), CastMode::Forward);
         world.step(0.05);
         let open_snap = world.snapshot();
@@ -1135,12 +1459,33 @@ mod tests {
 
     #[test]
     fn test_puzzle_ii_glass_prism_anchored_against_bumps_snaps_back_and_use_resets() {
-        let mut world = World::new_run(99, 1);
+        let seed = find_seed_with_puzzle(PuzzleTriggerKind::BeamSensor);
+        let mut world = World::new_run(seed, 1);
         let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Teal, WizardHat::SparkCrown);
-        let ped = (49.5_f32, 50.5_f32);
+        let link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::BeamSensor)
+            .unwrap()
+            .clone();
+        let room = find_room_for_tile(world.map(), link.trigger_tile);
+        let prism0 = world
+            .snapshot()
+            .props
+            .into_iter()
+            .find(|p| {
+                p.kind == PropKind::GlassPrism
+                    && p.x >= room.x as f32
+                    && p.x < (room.x + room.w) as f32
+                    && p.y >= room.y as f32
+                    && p.y < (room.y + room.h) as f32
+            })
+            .expect("Prism Cloister GlassPrism missing");
+        let ped = (prism0.x, prism0.y);
 
         // 1. Walking directly into the pedestal-bound GlassPrism must NOT nudge it off-axis!
-        world.debug_teleport_player(p1, 49.5, 48.8);
+        world.debug_teleport_player(p1, ped.0, ped.1 - 1.7);
         for _ in 0..25 {
             world.apply_input(
                 p1,
@@ -1159,7 +1504,7 @@ mod tests {
             .props
             .iter()
             .find(|p| p.kind == PropKind::GlassPrism && (p.x - ped.0).abs() < 2.0 && (p.y - ped.1).abs() < 2.0)
-            .expect("Puzzle II prism missing");
+            .expect("Prism Cloister prism missing");
         let bump_drift = ((prism.x - ped.0).powi(2) + (prism.y - ped.1).powi(2)).sqrt();
         assert!(
             bump_drift < 0.05,
@@ -1168,12 +1513,11 @@ mod tests {
         );
 
         // 2. Explicitly shoving it west with Shield AoE moves it, then once velocity settles it
-        // smoothly springs/snaps back onto (49.5, 50.5)!
-        world.debug_teleport_player(p1, 49.5, 49.3);
+        // smoothly springs/snaps back onto pedestal center!
+        world.debug_teleport_player(p1, ped.0, ped.1 - 1.2);
         push_and_cast(&mut world, p1, &[Element::Shield], (-1.0, 0.0), CastMode::AoE);
         world.step(0.05);
-        // Step back north so player doesn't sit on pedestal, and let prism settle + spring back
-        world.debug_teleport_player(p1, 49.5, 45.0);
+        world.debug_teleport_player(p1, ped.0, ped.1 - 3.5);
         for _ in 0..45 {
             world.step(0.05);
         }
@@ -1182,7 +1526,7 @@ mod tests {
             .props
             .iter()
             .find(|p| p.kind == PropKind::GlassPrism && (p.x - ped.0).abs() < 2.0 && (p.y - ped.1).abs() < 2.0)
-            .expect("Puzzle II prism missing after spring-back");
+            .expect("Prism Cloister prism missing after spring-back");
         let snap_drift = ((prism2.x - ped.0).powi(2) + (prism2.y - ped.1).powi(2)).sqrt();
         assert!(
             snap_drift < 0.08,
@@ -1199,8 +1543,7 @@ mod tests {
         for _ in 0..16 {
             world.step(0.05);
         }
-        // Walk within 2.5t of pedestal and press Interact
-        world.debug_teleport_player(p1, 49.5, 48.5);
+        world.debug_teleport_player(p1, ped.0, ped.1 - 2.0);
         world.apply_input(
             p1,
             PlayerInput {
@@ -1222,7 +1565,8 @@ mod tests {
 
     #[test]
     fn test_shoving_enemy_into_pit_kills_it_immediately() {
-        let mut world = World::new_run(99, 1);
+        let seed = find_seed_with_puzzle(PuzzleTriggerKind::BeamSensor);
+        let mut world = World::new_run(seed, 1);
         let p1 = world.add_player(
             "shover-acc".into(),
             "Shover".into(),
@@ -1230,12 +1574,30 @@ mod tests {
             WizardHat::TinBucket,
         );
 
-        // Room 4 (Prism Cloister) has a Pit moat at x = 50..55, y = 50 (with open floor at x = 48..49, y = 50)
-        // Spawn a DreadKnight right west of the Pit at (49.3, 50.5) and shove it east with Shield+Cast!
-        // First clear the GlassPrism out of the way by shattering it or spawn right next to (50, 50)
-        // Actually spawn at (49.4, 50.5) is on the prism; let's use the open corridor south of the wall:
-        // Wait: (50, 50) is Pit, (49, 50) has Prism; shatter Prism first so path to Pit (50, 50) is clear!
-        world.debug_teleport_player(p1, 49.5, 45.0);
+        let link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::BeamSensor)
+            .unwrap()
+            .clone();
+        let room = find_room_for_tile(world.map(), link.trigger_tile);
+        let prism = world
+            .snapshot()
+            .props
+            .into_iter()
+            .find(|p| {
+                p.kind == PropKind::GlassPrism
+                    && p.x >= room.x as f32
+                    && p.x < (room.x + room.w) as f32
+                    && p.y >= room.y as f32
+                    && p.y < (room.y + room.h) as f32
+            })
+            .expect("Prism Cloister prism missing");
+        let (px, py) = (prism.x, prism.y);
+
+        // Shatter Prism so path east to Pit moat at (px+1, py) is clear!
+        world.debug_teleport_player(p1, px, py - 3.5);
         push_and_cast(&mut world, p1, &[Element::Fire], (0.0, 1.0), CastMode::Forward);
         for _ in 0..16 {
             world.step(0.05);
@@ -1245,10 +1607,9 @@ mod tests {
             world.step(0.05);
         }
 
-        // Spawn a Skeleton (radius 0.42, fits through 1-tile pit slit at (50, 50)) right west of Pit,
-        // and stand at (47.2, 50.5) so Shield+Cast shoves it straight east into (50, 50) Pit!
-        let skel_id = world.debug_spawn_enemy(EnemyKind::Skeleton, 49.3, 50.5);
-        world.debug_teleport_player(p1, 47.2, 50.5);
+        // Spawn Skeleton right west of Pit moat, stand west of it, and Shield+Cast east into Pit!
+        let skel_id = world.debug_spawn_enemy(EnemyKind::Skeleton, px - 0.2, py);
+        world.debug_teleport_player(p1, px - 2.3, py);
         push_and_cast(&mut world, p1, &[Element::Shield], (1.0, 0.0), CastMode::Forward);
 
         let mut died = false;
@@ -1268,10 +1629,11 @@ mod tests {
         assert!(saw_abyss_text, "Falling into a Pit must emit ABYSS! floating text");
         let s_end = world.snapshot();
         assert!(
-            !s_end
-                .props
-                .iter()
-                .any(|p| p.kind == PropKind::BonePile && p.x >= 50.0 && p.y >= 49.0),
+            !s_end.props.iter().any(|p| {
+                p.kind == PropKind::BonePile
+                    && (p.x - (px + 1.0)).abs() < 2.0
+                    && (p.y - py).abs() < 1.0
+            }),
             "Skeleton falling into a Pit must NOT drop a BonePile"
         );
         let deltas = world.drain_stat_deltas();
@@ -1283,11 +1645,35 @@ mod tests {
 
     #[test]
     fn test_prism_cloister_rejects_direct_unrefracted_beam_and_accepts_refracted() {
-        let mut world = World::new_run(99, 1);
+        let seed = find_seed_with_puzzle(PuzzleTriggerKind::BeamSensor);
+        let mut world = World::new_run(seed, 1);
         let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Teal, WizardHat::SparkCrown);
 
-        // Shatter the GlassPrism at (49.5, 50.5) so a straight east shot through (50, 50) hits BeamSensor (56, 50)!
-        world.debug_teleport_player(p1, 49.5, 45.0);
+        let link = world
+            .map()
+            .puzzle_links
+            .iter()
+            .find(|l| l.trigger_kind == PuzzleTriggerKind::BeamSensor)
+            .unwrap()
+            .clone();
+        let room = find_room_for_tile(world.map(), link.trigger_tile);
+        let (gx, gy) = link.gate_tiles[0];
+        let prism = world
+            .snapshot()
+            .props
+            .into_iter()
+            .find(|p| {
+                p.kind == PropKind::GlassPrism
+                    && p.x >= room.x as f32
+                    && p.x < (room.x + room.w) as f32
+                    && p.y >= room.y as f32
+                    && p.y < (room.y + room.h) as f32
+            })
+            .expect("Prism Cloister prism missing");
+        let (px, py) = (prism.x, prism.y);
+
+        // Shatter the GlassPrism so a straight east shot hits BeamSensor directly!
+        world.debug_teleport_player(p1, px, py - 3.5);
         push_and_cast(&mut world, p1, &[Element::Fire], (0.0, 1.0), CastMode::Forward);
         for _ in 0..16 {
             world.step(0.05);
@@ -1297,8 +1683,8 @@ mod tests {
             world.step(0.05);
         }
 
-        // Fire a DIRECT unrefracted ShockBeam straight east from (47.5, 50.5) into BeamSensor (56, 50)
-        world.debug_teleport_player(p1, 47.5, 50.5);
+        // Fire a DIRECT unrefracted ShockBeam straight east into BeamSensor
+        world.debug_teleport_player(p1, px - 2.0, py);
         push_and_cast(&mut world, p1, &[Element::Shock], (1.0, 0.0), CastMode::Forward);
         for _ in 0..8 {
             world.apply_input(
@@ -1314,7 +1700,7 @@ mod tests {
         }
         let s_direct = world.snapshot();
         assert_eq!(
-            s_direct.map.tiles[46 * s_direct.map.width as usize + 37],
+            s_direct.map.tiles[gy as usize * s_direct.map.width as usize + gx as usize],
             TileKind::PortcullisClosed,
             "Direct unrefracted beam MUST NOT unlock Prism Cloister BeamSensor"
         );
@@ -1331,7 +1717,7 @@ mod tests {
             },
         );
         world.step(0.05);
-        world.debug_teleport_player(p1, 49.5, 45.0);
+        world.debug_teleport_player(p1, px, py - 3.5);
         push_and_cast(&mut world, p1, &[Element::Shock], (0.0, 1.0), CastMode::Forward);
         for _ in 0..6 {
             world.apply_input(
@@ -1347,7 +1733,7 @@ mod tests {
         }
         let s_refracted = world.snapshot();
         assert_eq!(
-            s_refracted.map.tiles[46 * s_refracted.map.width as usize + 37],
+            s_refracted.map.tiles[gy as usize * s_refracted.map.width as usize + gx as usize],
             TileKind::PortcullisOpen,
             "Refracted beam through GlassPrism MUST unlock Prism Cloister BeamSensor"
         );
@@ -1355,12 +1741,17 @@ mod tests {
 
     #[test]
     fn test_line_of_sight_blocks_goblin_throw_necro_raise_and_meteor_through_wall() {
-        let mut world = World::new_run(42, 1);
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
         let p1 = world.add_player("los".into(), "LOS".into(), RobeColor::Crimson, WizardHat::PointedHood);
 
-        // Room 4 has a solid wall at y = 47, x = 50..58.
-        // 1. Meteor aimed south from (53.5, 45.0) MUST stop in front of wall y = 47, never landing past y = 47.0!
-        world.debug_teleport_player(p1, 53.5, 45.0);
+        // Place a solid horizontal wall at y = 10, x = 8..=16
+        for x in 8..=16 {
+            world.debug_set_tile(x, 10, TileKind::Wall);
+        }
+
+        // 1. Meteor aimed south from (12.5, 8.0) MUST stop in front of wall y = 10, never landing past y = 10.0!
+        world.debug_teleport_player(p1, 12.5, 8.0);
         push_and_cast(
             &mut world,
             p1,
@@ -1376,22 +1767,23 @@ mod tests {
             .find(|pr| pr.kind == ProjectileKind::MeteorShadow)
             .expect("MeteorShadow should exist");
         assert!(
-            meteor.y < 47.0,
-            "Meteor must stop before solid wall y=47 (got y={})",
+            meteor.y < 10.0,
+            "Meteor must stop before solid wall y=10 (got y={})",
             meteor.y
         );
 
-        // 2. OilGoblin on north side of Room 4 wall stub (x=45, y=49..53) vs player on west side:
-        // Place OilGoblin at (46.5, 51.0) and player across solid wall x=45 at (43.5, 51.0) -> no LOS!
-        let mut w_mob = World::new_run(42, 1);
+        // 2. OilGoblin & Necromancer on south side of wall y=10 vs player & BonePile on north side -> no LOS!
+        let mut w_mob = World::new_hub();
+        w_mob.debug_clear_enemies();
+        for x in 1..25 {
+            w_mob.debug_set_tile(x, 10, TileKind::Wall);
+        }
         let p2 = w_mob.add_player("los2".into(), "LOS2".into(), RobeColor::Teal, WizardHat::PointedHood);
-        w_mob.debug_teleport_player(p2, 43.5, 51.0);
-        let _gob = w_mob.debug_spawn_enemy(EnemyKind::OilGoblin, 46.5, 51.0);
-        let necro_id = w_mob.debug_spawn_enemy(EnemyKind::Necromancer, 46.5, 51.5);
-        let _bone = w_mob.debug_spawn_prop(PropKind::BonePile, 43.5, 51.5);
+        w_mob.debug_teleport_player(p2, 12.5, 8.0);
+        let _gob = w_mob.debug_spawn_enemy(EnemyKind::OilGoblin, 12.5, 12.0);
+        let necro_id = w_mob.debug_spawn_enemy(EnemyKind::Necromancer, 13.5, 12.0);
+        let _bone = w_mob.debug_spawn_prop(PropKind::BonePile, 13.5, 8.0);
 
-        // Step for 1.5s: OilGoblin must NOT throw an OilPot through wall x=45,
-        // and Necromancer must NOT channel a raise on BonePile across wall x=45!
         for _ in 0..30 {
             w_mob.step(0.05);
             let s = w_mob.snapshot();
@@ -1485,8 +1877,16 @@ mod tests {
         // 2. Reliquary Lich channels raise on a nearby BonePile and suffers Ritual Sabotage when cremated!
         let mut w_lich = World::new_run(777, 1);
         let p1 = w_lich.add_player("sab".into(), "Sab".into(), RobeColor::Crimson, WizardHat::SparkCrown);
-        w_lich.debug_teleport_player(p1, 21.5, 44.5);
-        let _bone = w_lich.debug_spawn_prop(PropKind::BonePile, 18.0, 44.5);
+        let boss_room = w_lich
+            .map()
+            .rooms
+            .iter()
+            .find(|r| Some(r.id) == w_lich.map().boss_room_id)
+            .unwrap()
+            .clone();
+        let (bx0, by0) = (boss_room.x as f32, boss_room.y as f32);
+        w_lich.debug_teleport_player(p1, bx0 + 11.8, by0 + 4.5);
+        let _bone = w_lich.debug_spawn_prop(PropKind::BonePile, bx0 + 9.0, by0 + 4.5);
 
         let mut target_bone_id = None;
         for _ in 0..80 {
@@ -1514,8 +1914,14 @@ mod tests {
             .find(|p| p.id == target_bone_id)
             .expect("Targeted BonePile must exist");
         // Position right beside the targeted BonePile and cremate it mid-chant with a Fireball!
-        w_lich.debug_teleport_player(p1, bone_prop.x + 1.4, bone_prop.y);
-        push_and_cast(&mut w_lich, p1, &[Element::Fire], (-1.0, 0.0), CastMode::Forward);
+        let fire_x = if bone_prop.x + 1.4 < bx0 + 13.0 {
+            bone_prop.x + 1.4
+        } else {
+            bone_prop.x - 1.4
+        };
+        let aim_x = if bone_prop.x > fire_x { 1.0 } else { -1.0 };
+        w_lich.debug_teleport_player(p1, fire_x, bone_prop.y);
+        push_and_cast(&mut w_lich, p1, &[Element::Fire], (aim_x, 0.0), CastMode::Forward);
         let mut sabotaged = false;
         for _ in 0..20 {
             w_lich.step(0.05);
@@ -1538,6 +1944,138 @@ mod tests {
             "Ritual Sabotage must blast Reliquary Lich for bonus damage (before={}, after={})",
             hp_before,
             hp_after
+        );
+    }
+
+    #[test]
+    fn test_enemy_separation_fans_out_five_stacked_skeletons() {
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        let pid = world.add_player("sep".into(), "Sep".into(), RobeColor::Teal, WizardHat::PointedHood);
+        // Place player on open floor far enough not to get killed while skeletons fan out
+        world.debug_teleport_player(pid, 7.5, 9.5);
+
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            ids.push(world.debug_spawn_enemy(EnemyKind::Skeleton, 15.5, 9.5));
+        }
+
+        // Step 1.0s at 20Hz
+        for _ in 0..20 {
+            world.step(0.05);
+        }
+
+        let snap = world.snapshot();
+        let skels: Vec<_> = ids
+            .iter()
+            .map(|&id| snap.enemies.iter().find(|e| e.id == id).expect("Skeleton alive"))
+            .collect();
+
+        for i in 0..skels.len() {
+            for j in (i + 1)..skels.len() {
+                let d = ((skels[i].x - skels[j].x).powi(2) + (skels[i].y - skels[j].y).powi(2)).sqrt();
+                assert!(
+                    d >= 0.72,
+                    "5 stacked Skeletons must separate cleanly within 1s (pair {},{} dist={})",
+                    i,
+                    j,
+                    d
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_flow_field_navigates_skeleton_around_l_shaped_wall() {
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        let pid = world.add_player("nav".into(), "Nav".into(), RobeColor::Crimson, WizardHat::PointedHood);
+
+        // Build an L-shaped wall blocking direct east/north movement:
+        // vertical wall at x = 13, y = 5..=11, plus horizontal top bar at x = 9..=13, y = 5.
+        for y in 5..=11 {
+            world.debug_set_tile(13, y, TileKind::Wall);
+        }
+        for x in 9..=13 {
+            world.debug_set_tile(x, 5, TileKind::Wall);
+        }
+
+        // Place Skeleton inside the L-pocket at (11.5, 8.5) and player across the wall at (16.5, 8.5).
+        // Direct line is blocked; flow_walkers must guide it SOUTH around y = 12, then EAST and NORTH!
+        world.debug_teleport_player(pid, 16.5, 8.5);
+        let skel_id = world.debug_spawn_enemy(EnemyKind::Skeleton, 11.5, 8.5);
+
+        let mut cleared_wall = false;
+        let mut min_dist = f32::MAX;
+        for _ in 0..140 {
+            world.step(0.05); // up to 7.0s
+            let s = world.snapshot();
+            if let Some(sk) = s.enemies.iter().find(|e| e.id == skel_id) {
+                if sk.x > 13.4 {
+                    cleared_wall = true;
+                }
+                let d = ((sk.x - 16.5).powi(2) + (sk.y - 8.5).powi(2)).sqrt();
+                if d < min_dist {
+                    min_dist = d;
+                }
+            }
+        }
+        assert!(
+            cleared_wall,
+            "Skeleton behind L-shaped wall must navigate around the corner via flow_walkers"
+        );
+        assert!(
+            min_dist < 2.2,
+            "Skeleton should close in on player after rounding L-shaped wall (min_dist={})",
+            min_dist
+        );
+    }
+
+    #[test]
+    fn test_dread_knight_facing_rotates_gradually_for_flanking() {
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        let pid = world.add_player("flank".into(), "Flank".into(), RobeColor::Amethyst, WizardHat::SparkCrown);
+
+        // DreadKnight starts facing West (-1, 0); place player directly behind it to the East!
+        let dk_id = world.debug_spawn_enemy(EnemyKind::DreadKnight, 12.5, 9.5);
+        world.debug_teleport_player(pid, 16.5, 9.5);
+
+        // After 1 tick (0.05s), facing should rotate by at most ~0.12 rad — MUST NOT snap 180 deg!
+        world.step(0.05);
+        let s1 = world.snapshot();
+        let dk1 = s1.enemies.iter().find(|e| e.id == dk_id).unwrap();
+        assert!(
+            dk1.facing_x < -0.85,
+            "DreadKnight must NOT snap 180° in 1 tick (facing=({}, {}))",
+            dk1.facing_x,
+            dk1.facing_y
+        );
+
+        // After 0.5s total (~1.2 rad turn), still mid-turn (flankable window!)
+        for _ in 0..9 {
+            world.step(0.05);
+        }
+        let s_mid = world.snapshot();
+        let dk_mid = s_mid.enemies.iter().find(|e| e.id == dk_id).unwrap();
+        assert!(
+            dk_mid.facing_x < 0.5,
+            "DreadKnight should still be turning at 0.5s so wizards can flank (facing=({}, {}))",
+            dk_mid.facing_x,
+            dk_mid.facing_y
+        );
+
+        // After 1.5s total (> pi / 2.4 = 1.31s), DreadKnight finishes turning to face East (+1, 0)
+        for _ in 0..22 {
+            world.step(0.05);
+        }
+        let s_end = world.snapshot();
+        let dk_end = s_end.enemies.iter().find(|e| e.id == dk_id).unwrap();
+        assert!(
+            dk_end.facing_x > 0.9,
+            "DreadKnight must finish turning toward player within ~1.5s (facing=({}, {}))",
+            dk_end.facing_x,
+            dk_end.facing_y
         );
     }
 }

@@ -30,6 +30,12 @@ const MAX_ACTIONS_PER_TICK: usize = 8;
 const MAX_LICH_BONE_PILES: usize = 10;
 const DOT_HIT_SFX_COOLDOWN: f32 = 0.18;
 const STEAM_DETONATOR_COOLDOWN: f32 = 0.25;
+const FLOW_UNREACHABLE: u16 = u16::MAX;
+const FLOW_CARDINAL_COST: u16 = 10;
+const FLOW_DIAG_COST: u16 = 14;
+const FLOW_HAZARD_PENALTY: u16 = 40;
+const FLOW_RECOMPUTE_SECS: f32 = 0.20;
+const DREAD_KNIGHT_TURN_RATE: f32 = 2.4;
 
 const FF_EPITAPHS: [&str; 6] = [
     "Vaporized in the name of teamwork.",
@@ -261,6 +267,13 @@ pub struct World {
     floating_texts: Vec<FloatingText>,
     pending_events: Vec<SimEvent>,
     stat_deltas: Vec<StatDelta>,
+
+    /// Dual multi-source BFS flow-fields (walkers avoid walls+pits & penalize fire/shock; floaters cross pits/water).
+    flow_walkers: Vec<u16>,
+    flow_floaters: Vec<u16>,
+    flow_queue: VecDeque<usize>,
+    flow_timer: f32,
+    last_player_tiles: Vec<(i32, i32)>,
 }
 
 static HUB_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -315,6 +328,11 @@ impl World {
             floating_texts: Vec::new(),
             pending_events: Vec::new(),
             stat_deltas: Vec::new(),
+            flow_walkers: Vec::new(),
+            flow_floaters: Vec::new(),
+            flow_queue: VecDeque::with_capacity(512),
+            flow_timer: 0.0,
+            last_player_tiles: Vec::new(),
         };
         world.populate_entities_from_map(0);
         world
@@ -369,6 +387,11 @@ impl World {
             floating_texts: Vec::new(),
             pending_events: Vec::new(),
             stat_deltas: Vec::new(),
+            flow_walkers: Vec::new(),
+            flow_floaters: Vec::new(),
+            flow_queue: VecDeque::with_capacity(512),
+            flow_timer: 0.0,
+            last_player_tiles: Vec::new(),
         };
         world.populate_entities_from_map(floor);
         world.pending_events.push(SimEvent::RunStarted { seed, floor });
@@ -403,6 +426,8 @@ impl World {
         self.active_beams.clear();
         self.transient_beams.clear();
         self.singularities.clear();
+        self.flow_timer = 0.0;
+        self.last_player_tiles.clear();
 
         let party_size = self.players.len().max(1);
         self.hp_party_scale_applied = party_size;
@@ -1021,7 +1046,8 @@ impl World {
         // 6. Process elemental tile overlays (fire spread, burn, electrified water, steam wet, glass shards)
         self.step_overlays(dt);
 
-        // 7. Process enemy AI & Necromancer bone raising & Reliquary Lich boss phases
+        // 7. Refresh dual multi-source BFS flow-fields & step enemy tactical AI + separation
+        self.update_flow_fields(dt);
         self.step_enemies(dt);
 
         // 8. Clean up dead enemies & check room clears, boss victory, hub summon circle, game over
@@ -2349,7 +2375,11 @@ impl World {
                 }
             }
 
-            if tile == TileKind::Water || self.map.overlay(tx, ty) == TileOverlayKind::Steam {
+            let tile_ov = self.map.overlay(tx, ty);
+            if tile == TileKind::Water
+                || tile_ov == TileOverlayKind::Steam
+                || tile_ov == TileOverlayKind::Electrified
+            {
                 let tcoord = (tx as u16, ty as u16);
                 if !water_tiles.contains(&tcoord) {
                     water_tiles.push(tcoord);
@@ -3891,9 +3921,11 @@ impl World {
             (_, TileOverlayKind::Fire) if base == TileKind::Water => {
                 self.map.set_overlay(tx, ty, TileOverlayKind::Steam, 5.5);
             }
-            // Shock onto Water/Steam -> Electrify connected water/steam
+            // Shock onto Water/Steam/Electrified -> Electrify connected conductive channel
             (_, TileOverlayKind::Electrified)
-                if base == TileKind::Water || existing == TileOverlayKind::Steam =>
+                if base == TileKind::Water
+                    || existing == TileOverlayKind::Steam
+                    || existing == TileOverlayKind::Electrified =>
             {
                 self.electrify_water_from(tx, ty);
             }
@@ -3907,34 +3939,58 @@ impl World {
         // Fast short-circuit before allocating VecDeque!
         let start_base = self.map.tile(start_x as i32, start_y as i32);
         let start_ov = self.map.overlay(start_x as i32, start_y as i32);
-        if start_ov == TileOverlayKind::Electrified
-            || (start_base != TileKind::Water && start_ov != TileOverlayKind::Steam)
+        if start_base != TileKind::Water
+            && start_ov != TileOverlayKind::Steam
+            && start_ov != TileOverlayKind::Electrified
         {
             return;
         }
-        let mut q = VecDeque::with_capacity(24);
+        let mut q = VecDeque::with_capacity(48);
+        let mut visited: Vec<(u16, u16)> = Vec::with_capacity(40);
+        let mut conductive_sensors: Vec<(u16, u16)> = Vec::new();
         q.push_back((start_x, start_y));
+        visited.push((start_x, start_y));
         let mut count = 0usize;
         while let Some((cx, cy)) = q.pop_front() {
-            if count >= 18 {
+            if count >= 36 {
                 break;
             }
             let base = self.map.tile(cx as i32, cy as i32);
             let ov = self.map.overlay(cx as i32, cy as i32);
-            if ov == TileOverlayKind::Electrified {
-                continue;
-            }
-            if base == TileKind::Water || ov == TileOverlayKind::Steam {
+            if base == TileKind::Water
+                || ov == TileOverlayKind::Steam
+                || ov == TileOverlayKind::Electrified
+            {
                 self.map.set_overlay(cx, cy, TileOverlayKind::Electrified, 1.2);
                 count += 1;
                 for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
                     let nx = cx as i32 + dx;
                     let ny = cy as i32 + dy;
-                    if self.map.in_bounds(nx, ny) {
-                        q.push_back((nx as u16, ny as u16));
+                    if !self.map.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let ncoord = (nx as u16, ny as u16);
+                    let nbase = self.map.tile(nx, ny);
+                    if nbase == TileKind::BeamSensor {
+                        if !conductive_sensors.contains(&ncoord) {
+                            conductive_sensors.push(ncoord);
+                        }
+                        continue;
+                    }
+                    let nov = self.map.overlay(nx, ny);
+                    if (nbase == TileKind::Water
+                        || nov == TileOverlayKind::Steam
+                        || nov == TileOverlayKind::Electrified)
+                        && !visited.contains(&ncoord)
+                    {
+                        visited.push(ncoord);
+                        q.push_back(ncoord);
                     }
                 }
             }
+        }
+        for sensor_tile in conductive_sensors {
+            self.trigger_puzzle_tile(PuzzleTriggerKind::ConductiveChannel, sensor_tile);
         }
     }
 
@@ -4094,6 +4150,225 @@ impl World {
     }
 
     // -------------------------------------------------------------------------
+    // Dual Multi-Source BFS Flow-Fields (Walkers & Floaters)
+    // -------------------------------------------------------------------------
+    fn is_flow_tile_passable(&self, x: i32, y: i32, floater: bool) -> bool {
+        if !self.map.in_bounds(x, y) {
+            return false;
+        }
+        let t = self.map.tile(x, y);
+        if t.is_solid() {
+            return false;
+        }
+        if !floater && t == TileKind::Pit {
+            return false;
+        }
+        true
+    }
+
+    fn update_flow_fields(&mut self, dt: f32) {
+        let len = (self.map.width as usize) * (self.map.height as usize);
+        let resized = self.flow_walkers.len() != len || self.flow_floaters.len() != len;
+        if resized {
+            self.flow_walkers.resize(len, FLOW_UNREACHABLE);
+            self.flow_floaters.resize(len, FLOW_UNREACHABLE);
+        }
+
+        // Check whether any alive player changed integer tile
+        let mut alive_count = 0usize;
+        let mut tile_changed = false;
+        for p in &self.players {
+            if !p.alive {
+                continue;
+            }
+            let pt = (p.pos.x.floor() as i32, p.pos.y.floor() as i32);
+            if self.last_player_tiles.get(alive_count).copied() != Some(pt) {
+                tile_changed = true;
+            }
+            alive_count += 1;
+        }
+        if alive_count != self.last_player_tiles.len() {
+            tile_changed = true;
+        }
+
+        self.flow_timer -= dt;
+        if resized || tile_changed || self.flow_timer <= 0.0 {
+            self.flow_timer = FLOW_RECOMPUTE_SECS;
+            self.last_player_tiles.clear();
+            for p in &self.players {
+                if p.alive {
+                    self.last_player_tiles
+                        .push((p.pos.x.floor() as i32, p.pos.y.floor() as i32));
+                }
+            }
+            self.recompute_flow_field(false);
+            self.recompute_flow_field(true);
+        }
+    }
+
+    fn recompute_flow_field(&mut self, floater: bool) {
+        const DIRS: [(i32, i32, u16); 8] = [
+            (1, 0, FLOW_CARDINAL_COST),
+            (-1, 0, FLOW_CARDINAL_COST),
+            (0, 1, FLOW_CARDINAL_COST),
+            (0, -1, FLOW_CARDINAL_COST),
+            (1, 1, FLOW_DIAG_COST),
+            (1, -1, FLOW_DIAG_COST),
+            (-1, 1, FLOW_DIAG_COST),
+            (-1, -1, FLOW_DIAG_COST),
+        ];
+
+        let w = self.map.width as usize;
+        let h = self.map.height as usize;
+        let len = w * h;
+
+        let mut field = if floater {
+            std::mem::take(&mut self.flow_floaters)
+        } else {
+            std::mem::take(&mut self.flow_walkers)
+        };
+        field.resize(len, FLOW_UNREACHABLE);
+        field.fill(FLOW_UNREACHABLE);
+
+        self.flow_queue.clear();
+        for &(px, py) in &self.last_player_tiles {
+            if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                let idx = (py as usize) * w + (px as usize);
+                if field[idx] != 0 {
+                    field[idx] = 0;
+                    self.flow_queue.push_back(idx);
+                }
+            }
+        }
+
+        while let Some(cidx) = self.flow_queue.pop_front() {
+            let cur_cost = field[cidx];
+            let cx = (cidx % w) as i32;
+            let cy = (cidx / w) as i32;
+
+            for &(dx, dy, step_cost) in &DIRS {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if !self.is_flow_tile_passable(nx, ny, floater) {
+                    continue;
+                }
+                // Strict no-corner-cutting on diagonal steps
+                if dx != 0 && dy != 0 {
+                    if !self.is_flow_tile_passable(cx + dx, cy, floater)
+                        || !self.is_flow_tile_passable(cx, cy + dy, floater)
+                    {
+                        continue;
+                    }
+                }
+                let nidx = (ny as usize) * w + (nx as usize);
+                let hazard_pen = if !floater
+                    && matches!(
+                        self.map.overlays[nidx],
+                        TileOverlayKind::Fire | TileOverlayKind::Electrified
+                    ) {
+                    FLOW_HAZARD_PENALTY
+                } else {
+                    0
+                };
+                let cand_cost = cur_cost.saturating_add(step_cost).saturating_add(hazard_pen);
+                if cand_cost < field[nidx] {
+                    field[nidx] = cand_cost;
+                    self.flow_queue.push_back(nidx);
+                }
+            }
+        }
+
+        if floater {
+            self.flow_floaters = field;
+        } else {
+            self.flow_walkers = field;
+        }
+    }
+
+    fn sample_flow_dir(&self, pos: Vec2, target_pos: Vec2, floater: bool) -> Vec2 {
+        let direct = target_pos - pos;
+        let dist = direct.length();
+        let direct_dir = if dist > 1e-4 {
+            direct / dist
+        } else {
+            Vec2::new(1.0, 0.0)
+        };
+
+        // Switch to smooth direct seek at close range when LOS is clear (and no hazard underfoot for walkers)
+        if dist < 3.2 && self.has_line_of_sight(pos, target_pos) {
+            return direct_dir;
+        }
+
+        let w = self.map.width as usize;
+        let field = if floater {
+            &self.flow_floaters
+        } else {
+            &self.flow_walkers
+        };
+        let cx = pos.x.floor() as i32;
+        let cy = pos.y.floor() as i32;
+        if !self.map.in_bounds(cx, cy) {
+            return direct_dir;
+        }
+        let cidx = (cy as usize) * w + (cx as usize);
+        let Some(&cur_cost) = field.get(cidx) else {
+            return direct_dir;
+        };
+        if cur_cost == 0 || cur_cost == FLOW_UNREACHABLE {
+            return direct_dir;
+        }
+
+        const DIRS: [(i32, i32); 8] = [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ];
+
+        let mut grad = Vec2::ZERO;
+        let mut best_cost = cur_cost;
+        let mut best_center = Vec2::ZERO;
+        for &(dx, dy) in &DIRS {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if !self.is_flow_tile_passable(nx, ny, floater) {
+                continue;
+            }
+            if dx != 0 && dy != 0 {
+                if !self.is_flow_tile_passable(cx + dx, cy, floater)
+                    || !self.is_flow_tile_passable(cx, cy + dy, floater)
+                {
+                    continue;
+                }
+            }
+            let nidx = (ny as usize) * w + (nx as usize);
+            let ncost = field[nidx];
+            if ncost < cur_cost {
+                let drop = (cur_cost - ncost) as f32;
+                let center = Vec2::new(nx as f32 + 0.5, ny as f32 + 0.5);
+                let to_center = (center - pos).normalize_or_zero();
+                grad += to_center * (drop * drop);
+                if ncost < best_cost {
+                    best_cost = ncost;
+                    best_center = center;
+                }
+            }
+        }
+
+        if grad.length_squared() > 1e-6 {
+            grad.normalize()
+        } else if best_cost < cur_cost {
+            (best_center - pos).normalize_or_zero()
+        } else {
+            direct_dir
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Enemies & Multi-Phase Reliquary Lich AI
     // -------------------------------------------------------------------------
     fn step_enemies(&mut self, dt: f32) {
@@ -4221,13 +4496,35 @@ impl World {
             let to_player = target_pos - pos;
             let dist = to_player.length();
             let dir = if dist > 0.01 { to_player / dist } else { Vec2::new(1.0, 0.0) };
-            self.enemies[i].facing = dir;
-
             let speed_mult = if self.enemies[i].status_frozen > 0.0 { 0.35 } else { 1.0 };
+
+            // DreadKnight rate-limits facing rotation (~2.4 rad/s) so agile wizards can flank its 120° shield!
+            if kind == EnemyKind::DreadKnight {
+                let cur_facing = if self.enemies[i].facing.length_squared() > 1e-4 {
+                    self.enemies[i].facing.normalize()
+                } else {
+                    dir
+                };
+                let cur_ang = cur_facing.y.atan2(cur_facing.x);
+                let target_ang = dir.y.atan2(dir.x);
+                let mut delta_ang = target_ang - cur_ang;
+                while delta_ang > std::f32::consts::PI {
+                    delta_ang -= std::f32::consts::TAU;
+                }
+                while delta_ang < -std::f32::consts::PI {
+                    delta_ang += std::f32::consts::TAU;
+                }
+                let max_turn = DREAD_KNIGHT_TURN_RATE * dt * speed_mult;
+                let new_ang = cur_ang + delta_ang.clamp(-max_turn, max_turn);
+                self.enemies[i].facing = Vec2::new(new_ang.cos(), new_ang.sin());
+            } else {
+                self.enemies[i].facing = dir;
+            }
 
             match kind {
                 EnemyKind::Skeleton => {
-                    let desired = dir * (2.65 * speed_mult);
+                    let steer = self.sample_flow_dir(pos, target_pos, false);
+                    let desired = steer * (2.65 * speed_mult);
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(6.0, dt));
@@ -4238,7 +4535,8 @@ impl World {
                 }
 
                 EnemyKind::DreadKnight => {
-                    let desired = dir * (1.85 * speed_mult);
+                    let steer = self.sample_flow_dir(pos, target_pos, false);
+                    let desired = steer * (1.85 * speed_mult);
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(4.5, dt));
@@ -4249,7 +4547,8 @@ impl World {
                 }
 
                 EnemyKind::FrostWraith => {
-                    let desired = dir * 2.55;
+                    let steer = self.sample_flow_dir(pos, target_pos, true);
+                    let desired = steer * 2.55;
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(5.5, dt));
@@ -4263,20 +4562,29 @@ impl World {
                 }
 
                 EnemyKind::OilGoblin => {
-                    let desired = if dist < 4.5 {
-                        -dir * (2.8 * speed_mult)
-                    } else if dist > 7.5 {
-                        dir * (2.8 * speed_mult)
+                    let has_los = self.has_line_of_sight(pos, target_pos);
+                    let strafe_sign = if ((self.time * 0.45 + self.enemies[i].id as f32) as i32) % 2 == 0 {
+                        1.0
                     } else {
-                        Vec2::ZERO
+                        -1.0
+                    };
+                    let perp = Vec2::new(-dir.y, dir.x) * strafe_sign;
+                    let desired = if !has_los || dist > 8.5 {
+                        self.sample_flow_dir(pos, target_pos, false) * (2.8 * speed_mult)
+                    } else if dist < 3.5 {
+                        // Backpedal + strafe when rushed
+                        let retreat = (-dir * 0.85 + perp * 0.55).normalize_or_zero();
+                        retreat * (2.9 * speed_mult)
+                    } else if dist < 4.2 {
+                        let sidestep = (-dir * 0.30 + perp * 0.90).normalize_or_zero();
+                        sidestep * (1.85 * speed_mult)
+                    } else {
+                        perp * (1.25 * speed_mult)
                     };
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(6.0, dt));
-                    if dist < 9.5
-                        && self.enemies[i].attack_cd <= 0.0
-                        && self.has_line_of_sight(pos, target_pos)
-                    {
+                    if dist <= 9.0 && self.enemies[i].attack_cd <= 0.0 && has_los {
                         self.enemies[i].attack_cd = 2.6;
                         let pid = self.alloc_entity_id();
                         self.projectiles.push(Projectile {
@@ -4318,8 +4626,11 @@ impl World {
                             self.enemies[i].raise_timer = 0.0;
                         }
                     } else {
+                        // Check if any alive player is crowding within < 4.45 tiles
+                        let threatened = dist < 4.45;
+
                         // Look for nearby BonePile with line-of-sight to raise!
-                        let near_bone = if self.enemies[i].attack_cd <= 0.0 {
+                        let near_bone = if !threatened && self.enemies[i].attack_cd <= 0.0 {
                             self.props
                                 .iter()
                                 .filter(|p| {
@@ -4342,11 +4653,42 @@ impl World {
                         if let Some(bid) = near_bone {
                             self.enemies[i].channeling_raise = Some(bid);
                             self.enemies[i].raise_timer = 0.0;
+                        } else if threatened {
+                            // Kite away from close players while avoiding backing straight into walls
+                            let strafe = Vec2::new(-dir.y, dir.x)
+                                * if self.enemies[i].id % 2 == 0 { 1.0 } else { -1.0 };
+                            let away = -dir;
+                            let probe = pos + away * 0.9;
+                            let kite_dir = if self.collides_solid_tile(probe, self.enemies[i].radius, true) {
+                                (away * 0.35 + strafe * 0.95).normalize_or_zero()
+                            } else {
+                                (away * 0.85 + strafe * 0.30).normalize_or_zero()
+                            };
+                            let desired = kite_dir * (2.15 * speed_mult);
+                            self.enemies[i].vel = self.enemies[i]
+                                .vel
+                                .lerp(desired, exp_lerp_factor(5.5, dt));
                         } else {
-                            let desired = if dist < 5.0 {
-                                -dir * (1.9 * speed_mult)
-                            } else if dist > 8.0 {
-                                dir * (1.9 * speed_mult)
+                            // Seek LOS to an uncremated BonePile within 9.5 tiles if one exists!
+                            let blocked_bone = self
+                                .props
+                                .iter()
+                                .filter(|p| {
+                                    p.active
+                                        && p.kind == PropKind::BonePile
+                                        && p.pos.distance(pos) <= 9.5
+                                })
+                                .min_by(|a, b| {
+                                    a.pos
+                                        .distance_squared(pos)
+                                        .partial_cmp(&b.pos.distance_squared(pos))
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|p| p.pos);
+                            let desired = if let Some(bpos) = blocked_bone {
+                                (bpos - pos).normalize_or_zero() * (1.85 * speed_mult)
+                            } else if dist > 8.5 || !self.has_line_of_sight(pos, target_pos) {
+                                self.sample_flow_dir(pos, target_pos, false) * (1.9 * speed_mult)
                             } else {
                                 Vec2::ZERO
                             };
@@ -4559,6 +4901,85 @@ impl World {
                     heavy: true,
                 });
                 self.spawn_floating_text(np, "ABYSS!", [180, 120, 255], 1.25);
+            }
+        }
+
+        // Pairwise enemy-enemy separation (dist < e1.radius + e2.radius + 0.16), tile/pit-safe,
+        // with deterministic fallback angle on exact overlap so stacked hordes fan out cleanly!
+        let n_enemies = self.enemies.len();
+        if n_enemies >= 2 {
+            let mut sep_push = vec![Vec2::ZERO; n_enemies];
+            for i in 0..n_enemies {
+                let e1 = &self.enemies[i];
+                if e1.hp <= 0.0
+                    || matches!(e1.kind, EnemyKind::TrainingDummy | EnemyKind::FriendlySkull)
+                {
+                    continue;
+                }
+                for j in (i + 1)..n_enemies {
+                    let e2 = &self.enemies[j];
+                    if e2.hp <= 0.0
+                        || matches!(e2.kind, EnemyKind::TrainingDummy | EnemyKind::FriendlySkull)
+                    {
+                        continue;
+                    }
+                    let min_sep = e1.radius + e2.radius + 0.16;
+                    let diff = e1.pos - e2.pos;
+                    let dist_sq = diff.length_squared();
+                    if dist_sq < min_sep * min_sep {
+                        let (dir, dist) = if dist_sq > 1e-6 {
+                            let d = dist_sq.sqrt();
+                            (diff / d, d)
+                        } else {
+                            let hash = e1
+                                .id
+                                .wrapping_mul(2654435761)
+                                ^ e2.id.wrapping_mul(2246822519);
+                            let ang = (hash % 3600) as f32 * (std::f32::consts::TAU / 3600.0);
+                            (Vec2::new(ang.cos(), ang.sin()), 0.0)
+                        };
+                        let overlap = min_sep - dist;
+                        let push = dir * (overlap * 0.55);
+                        sep_push[i] += push;
+                        sep_push[j] -= push;
+                    }
+                }
+            }
+            let sep_factor = exp_lerp_factor(10.0, dt);
+            for (i, push) in sep_push.into_iter().enumerate() {
+                if push.length_squared() <= 1e-8 {
+                    continue;
+                }
+                let kind = self.enemies[i].kind;
+                let avoid_pits = matches!(
+                    kind,
+                    EnemyKind::Skeleton
+                        | EnemyKind::OilGoblin
+                        | EnemyKind::DreadKnight
+                        | EnemyKind::Necromancer
+                );
+                let rad = self.enemies[i].radius;
+                let pos = self.enemies[i].pos;
+                let delta = push.clamp_length_max(1.25) * sep_factor;
+                let cand = pos + delta;
+                if !self.collides_solid_tile(cand, rad, avoid_pits)
+                    && !self.collides_solid_prop(cand, rad)
+                {
+                    self.enemies[i].pos = cand;
+                } else {
+                    let cand_x = Vec2::new(cand.x, pos.y);
+                    if !self.collides_solid_tile(cand_x, rad, avoid_pits)
+                        && !self.collides_solid_prop(cand_x, rad)
+                    {
+                        self.enemies[i].pos.x = cand_x.x;
+                    }
+                    let cand_y = Vec2::new(self.enemies[i].pos.x, cand.y);
+                    if !self.collides_solid_tile(cand_y, rad, avoid_pits)
+                        && !self.collides_solid_prop(cand_y, rad)
+                    {
+                        self.enemies[i].pos.y = cand_y.y;
+                    }
+                }
             }
         }
 
@@ -5751,12 +6172,25 @@ impl World {
         out
     }
 
+    pub fn map(&self) -> &DungeonMap {
+        &self.map
+    }
+
     // Helper for deterministic test setup & scripted headless demos
     pub fn debug_teleport_player(&mut self, id: PlayerId, x: f32, y: f32) {
         if let Some(p) = self.players.iter_mut().find(|p| p.id == id) {
             p.pos = Vec2::new(x, y);
             p.vel = Vec2::ZERO;
         }
+    }
+
+    pub fn debug_set_tile(&mut self, x: u16, y: u16, kind: TileKind) {
+        self.map.set_tile(x, y, kind);
+        self.flow_timer = 0.0;
+    }
+
+    pub fn debug_clear_enemies(&mut self) {
+        self.enemies.clear();
     }
 
     pub fn debug_spawn_enemy(&mut self, kind: EnemyKind, x: f32, y: f32) -> EntityId {
