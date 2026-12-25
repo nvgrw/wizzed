@@ -357,30 +357,65 @@ impl World {
                     }
                 }
 
-                // Check PressurePlate activation by StoneBoulder (swept segment test)!
+                // Check liquid-water sinking BEFORE PressurePlate activation so heavy boulders
+                // can NEVER hydroplane or tunnel over an unfrozen moat onto the Frostweight plate!
                 if kind == PropKind::StoneBoulder {
                     let bpos = self.props[i].pos;
-                    let plate_hits: Vec<(u16, u16)> = self
-                        .map
-                        .puzzle_links
-                        .iter()
-                        .filter(|l| {
-                            !l.unlocked
-                                && l.trigger_kind == PuzzleTriggerKind::PressurePlate
-                                && dist_sq_point_to_segment(
-                                    Vec2::new(
-                                        l.trigger_tile.0 as f32 + 0.5,
-                                        l.trigger_tile.1 as f32 + 0.5,
-                                    ),
-                                    pos,
-                                    bpos,
-                                ) <= 0.95 * 0.95
-                        })
-                        .map(|l| l.trigger_tile)
-                        .collect();
-                    for pt in plate_hits {
-                        self.trigger_puzzle_tile(PuzzleTriggerKind::PressurePlate, pt);
+                    let seg_len = bpos.distance(pos);
+                    let water_steps = ((seg_len / 0.25).ceil() as usize).max(1);
+                    let mut sank_in_water = false;
+                    for s in 0..=water_steps {
+                        let pt = pos.lerp(bpos, s as f32 / water_steps as f32);
+                        let wx = pt.x.floor() as i32;
+                        let wy = pt.y.floor() as i32;
+                        if self.map.tile(wx, wy) == TileKind::Water
+                            && self.map.overlay(wx, wy) != TileOverlayKind::Ice
+                        {
+                            sank_in_water = true;
+                            break;
+                        }
                     }
+
+                    if sank_in_water {
+                        if let Some((hx, hy)) = self.props[i].pedestal_tile {
+                            let home = Vec2::new(hx as f32 + 0.5, hy as f32 + 0.5);
+                            self.props[i].pos = home;
+                            self.props[i].vel = Vec2::ZERO;
+                            self.props[i].stuck_timer = 0.0;
+                            self.spawn_floating_text(
+                                home,
+                                "SANK! FREEZE WATER!",
+                                [120, 210, 255],
+                                1.1,
+                            );
+                        } else {
+                            self.props[i].vel = Vec2::ZERO;
+                        }
+                    } else {
+                        let plate_hits: Vec<(u16, u16)> = self
+                            .map
+                            .puzzle_links
+                            .iter()
+                            .filter(|l| {
+                                !l.unlocked
+                                    && l.trigger_kind == PuzzleTriggerKind::PressurePlate
+                                    && dist_sq_point_to_segment(
+                                        Vec2::new(
+                                            l.trigger_tile.0 as f32 + 0.5,
+                                            l.trigger_tile.1 as f32 + 0.5,
+                                        ),
+                                        pos,
+                                        bpos,
+                                    ) <= 0.95 * 0.95
+                            })
+                            .map(|l| l.trigger_tile)
+                            .collect();
+                        for pt in plate_hits {
+                            self.trigger_puzzle_tile(PuzzleTriggerKind::PressurePlate, pt);
+                        }
+                    }
+
+                    let bpos = self.props[i].pos;
 
                     // Puzzle I anti-soft-lock: auto-reset home-linked boulders if dropped into a Pit
                     // or wedged motionless in a wall corner / pushed out of their room before solving!

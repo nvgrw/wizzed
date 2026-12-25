@@ -4,7 +4,7 @@ pub mod movement;
 
 /// Wire protocol version checked during WebSocket `Welcome` handshake so stale
 /// browser tabs detect breaking protocol deployments and cleanly auto-reload.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub type PlayerId = u32;
 pub type EntityId = u32;
@@ -328,6 +328,41 @@ impl TileOverlayKind {
     }
 }
 
+/// Visual & environmental biome palette for a floor or hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BiomeKind {
+    #[default]
+    HighlandRuins,
+    AutumnSanctuary,
+    MidnightCrypt,
+    ObsidianCitadel,
+}
+
+impl BiomeKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::HighlandRuins => "Highland Ruins",
+            Self::AutumnSanctuary => "Autumn Sanctuary",
+            Self::MidnightCrypt => "Midnight Crypt",
+            Self::ObsidianCitadel => "Obsidian Citadel",
+        }
+    }
+
+    pub fn is_outdoor(self) -> bool {
+        matches!(self, Self::HighlandRuins | Self::AutumnSanctuary)
+    }
+}
+
+/// Summon portal telegraph shown on the ground before an enemy materializes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpawnTelegraph {
+    pub x: f32,
+    pub y: f32,
+    /// 0.0..=1.0 summon portal buildup before enemy materializes.
+    pub progress: f32,
+    pub is_boss: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactTileMap {
     pub width: u16,
@@ -335,6 +370,12 @@ pub struct CompactTileMap {
     /// Monotonically increasing revision bumped whenever base tiles or dimensions change.
     #[serde(default)]
     pub tiles_rev: u32,
+    /// Floor biome theme.
+    #[serde(default)]
+    pub biome: BiomeKind,
+    /// Deterministic seed for biome foliage/stone variation.
+    #[serde(default)]
+    pub biome_seed: u32,
     /// RLE-encoded base tiles `[(tile_u8, run_len)]`, present only when tiles changed or on initial sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tiles_rle: Option<Vec<(u8, u16)>>,
@@ -357,6 +398,8 @@ pub struct CompactWorldSnapshot {
     pub projectiles: Vec<ProjectileSnapshot>,
     pub beams: Vec<BeamSegment>,
     pub singularities: Vec<SingularitySnapshot>,
+    #[serde(default)]
+    pub spawn_telegraphs: Vec<SpawnTelegraph>,
     pub floating_texts: Vec<FloatingText>,
     pub events: Vec<SimEvent>,
     pub summon_progress: f32,
@@ -404,6 +447,8 @@ impl CompactWorldSnapshot {
                 width: snap.map.width,
                 height: snap.map.height,
                 tiles_rev: snap.map.tiles_rev,
+                biome: snap.map.biome,
+                biome_seed: snap.map.biome_seed,
                 tiles_rle,
                 overlays_sparse,
                 rooms: snap.map.rooms,
@@ -415,6 +460,7 @@ impl CompactWorldSnapshot {
             projectiles: snap.projectiles,
             beams: snap.beams,
             singularities: snap.singularities,
+            spawn_telegraphs: snap.spawn_telegraphs,
             floating_texts: snap.floating_texts,
             events: snap.events,
             summon_progress: snap.summon_progress,
@@ -457,6 +503,8 @@ impl CompactWorldSnapshot {
         dst.map.width = self.map.width;
         dst.map.height = self.map.height;
         dst.map.tiles_rev = self.map.tiles_rev;
+        dst.map.biome = self.map.biome;
+        dst.map.biome_seed = self.map.biome_seed;
         dst.map.rooms = self.map.rooms;
         dst.map.active_room_id = self.map.active_room_id;
         dst.players = self.players;
@@ -465,6 +513,7 @@ impl CompactWorldSnapshot {
         dst.projectiles = self.projectiles;
         dst.beams = self.beams;
         dst.singularities = self.singularities;
+        dst.spawn_telegraphs = self.spawn_telegraphs;
         dst.floating_texts = self.floating_texts;
         dst.events = self.events;
         dst.summon_progress = self.summon_progress;
@@ -505,6 +554,8 @@ impl CompactWorldSnapshot {
                 width: self.map.width,
                 height: self.map.height,
                 tiles_rev: self.map.tiles_rev,
+                biome: self.map.biome,
+                biome_seed: self.map.biome_seed,
                 tiles: cached_tiles.clone(),
                 overlays,
                 rooms: self.map.rooms,
@@ -516,6 +567,7 @@ impl CompactWorldSnapshot {
             projectiles: self.projectiles,
             beams: self.beams,
             singularities: self.singularities,
+            spawn_telegraphs: self.spawn_telegraphs,
             floating_texts: self.floating_texts,
             events: self.events,
             summon_progress: self.summon_progress,
@@ -555,6 +607,10 @@ pub struct TileMapSnapshot {
     pub height: u16,
     #[serde(default)]
     pub tiles_rev: u32,
+    #[serde(default)]
+    pub biome: BiomeKind,
+    #[serde(default)]
+    pub biome_seed: u32,
     pub tiles: Vec<TileKind>,
     pub overlays: Vec<TileOverlayKind>,
     pub rooms: Vec<RoomInfo>,
@@ -864,6 +920,8 @@ pub struct WorldSnapshot {
     pub projectiles: Vec<ProjectileSnapshot>,
     pub beams: Vec<BeamSegment>,
     pub singularities: Vec<SingularitySnapshot>,
+    #[serde(default)]
+    pub spawn_telegraphs: Vec<SpawnTelegraph>,
     pub floating_texts: Vec<FloatingText>,
     pub events: Vec<SimEvent>,
     pub summon_progress: f32,
@@ -1131,6 +1189,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 tiles_rev: 3,
+                biome: BiomeKind::AutumnSanctuary,
+                biome_seed: 0x5EED_1234,
                 tiles: vec![
                     TileKind::Wall,
                     TileKind::Floor,
@@ -1152,6 +1212,12 @@ mod tests {
             projectiles: vec![],
             beams: vec![],
             singularities: vec![],
+            spawn_telegraphs: vec![SpawnTelegraph {
+                x: 4.5,
+                y: 7.25,
+                progress: 0.6,
+                is_boss: false,
+            }],
             floating_texts: vec![],
             events: vec![],
             summon_progress: 0.0,
@@ -1159,23 +1225,52 @@ mod tests {
             hitstop_secs: 0.0,
             shake_intensity: 0.0,
         };
+        assert_eq!(BiomeKind::HighlandRuins.display_name(), "Highland Ruins");
+        assert_eq!(BiomeKind::AutumnSanctuary.display_name(), "Autumn Sanctuary");
+        assert_eq!(BiomeKind::MidnightCrypt.display_name(), "Midnight Crypt");
+        assert_eq!(BiomeKind::ObsidianCitadel.display_name(), "Obsidian Citadel");
+        assert!(BiomeKind::HighlandRuins.is_outdoor());
+        assert!(BiomeKind::AutumnSanctuary.is_outdoor());
+        assert!(!BiomeKind::MidnightCrypt.is_outdoor());
+        assert!(!BiomeKind::ObsidianCitadel.is_outdoor());
+
         let mut cache = Vec::new();
-        let mut dst = CompactWorldSnapshot::from_world(initial.clone(), true).into_world(&mut cache);
+        let compact1 = CompactWorldSnapshot::from_world(initial.clone(), true);
+        let compact1_rt: CompactWorldSnapshot =
+            serde_json::from_str(&serde_json::to_string(&compact1).unwrap()).unwrap();
+        let mut dst = compact1_rt.into_world(&mut cache);
         assert_eq!(dst.map.tiles_rev, 3);
+        assert_eq!(dst.map.biome, BiomeKind::AutumnSanctuary);
+        assert_eq!(dst.map.biome_seed, 0x5EED_1234);
         assert_eq!(dst.map.tiles, initial.map.tiles);
         assert_eq!(dst.map.overlays[1], TileOverlayKind::Ice);
+        assert_eq!(dst.spawn_telegraphs, initial.spawn_telegraphs);
 
-        // Second delta snapshot without tiles_rle should preserve tiles and clear old overlays.
+        // Second delta snapshot without tiles_rle should preserve tiles, update biome/seed & telegraphs, and clear old overlays.
         let mut second = initial;
         second.tick = 2;
+        second.map.biome = BiomeKind::ObsidianCitadel;
+        second.map.biome_seed = 99;
         second.map.overlays = vec![TileOverlayKind::None; 4];
         second.map.overlays[2] = TileOverlayKind::Oil;
-        CompactWorldSnapshot::from_world(second, false).into_world_in_place(&mut dst);
+        second.spawn_telegraphs = vec![SpawnTelegraph {
+            x: 12.0,
+            y: 9.0,
+            progress: 0.9,
+            is_boss: true,
+        }];
+        let compact2 = CompactWorldSnapshot::from_world(second.clone(), false);
+        let compact2_rt: CompactWorldSnapshot =
+            serde_json::from_str(&serde_json::to_string(&compact2).unwrap()).unwrap();
+        compact2_rt.into_world_in_place(&mut dst);
         assert_eq!(dst.tick, 2);
         assert_eq!(dst.map.tiles_rev, 3);
+        assert_eq!(dst.map.biome, BiomeKind::ObsidianCitadel);
+        assert_eq!(dst.map.biome_seed, 99);
         assert_eq!(dst.map.tiles[0], TileKind::Wall);
         assert_eq!(dst.map.overlays[1], TileOverlayKind::None);
         assert_eq!(dst.map.overlays[2], TileOverlayKind::Oil);
+        assert_eq!(dst.spawn_telegraphs, second.spawn_telegraphs);
     }
 
     #[test]

@@ -86,6 +86,92 @@ pub struct RenderTargets {
     pub composite_tex_bg: wgpu::BindGroup,
 }
 
+/// Per-tile `R8Unorm` Fog-of-War discovery mask texture + combined `(atlas, fow)` bind group
+/// for `world.wgsl` (recreated ONLY when map dimensions change; updated in-place via `write_texture`).
+pub struct FowTarget {
+    pub width: u32,
+    pub height: u32,
+    pub tex: wgpu::Texture,
+    pub world_tex_bg: wgpu::BindGroup,
+}
+
+pub fn create_fow_target(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    atlas_view: &wgpu::TextureView,
+    nearest_sampler: &wgpu::Sampler,
+    linear_sampler: &wgpu::Sampler,
+    dual_tex_bgl: &wgpu::BindGroupLayout,
+) -> FowTarget {
+    let w = width.max(1);
+    let h = height.max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gaem-fow-mask-tex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let init_white = vec![255u8; (w * h) as usize];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &init_white,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let world_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gaem-world-atlas-fow-bg"),
+        layout: dual_tex_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(nearest_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(linear_sampler),
+            },
+        ],
+    });
+    FowTarget {
+        width: w,
+        height: h,
+        tex,
+        world_tex_bg,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_render_targets(
     device: &wgpu::Device,

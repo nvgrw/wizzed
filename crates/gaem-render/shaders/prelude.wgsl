@@ -36,12 +36,20 @@ struct Scene3DUniform {
     view_proj: mat4x4<f32>,
     // xyz = camera world position, w = wrapped local time
     camera_pos_time: vec4<f32>,
-    // rgb = linear Midnight Crypt ambient color, w = hdr_scale (1.0 on Rgba16Float, 0.25 on Rgba8UnormSrgb)
+    // rgb = linear ambient color, w = hdr_scale (1.0 on Rgba16Float, 0.25 on Rgba8UnormSrgb)
     ambient_hdr: vec4<f32>,
     // xyz = unit camera forward vector, w = inv_hdr_scale (1.0 on Rgba16Float, 4.0 on Rgba8UnormSrgb)
     cam_fwd_inv_hdr: vec4<f32>,
     // x = light_count (<=MAX_LIGHTS), y = occluder_count (<=MAX_OCCLUDERS), z = hitstop_flash, w = is_reflection_pass (>0.5)
     counts_flags: vec4<f32>,
+    // xyz = unit directional sun/moon light vector (pointing toward sky light), w = directional strength
+    sun_dir_strength: vec4<f32>,
+    // rgb = linear directional sun/moon color, w = outdoor_flag (>0.5 for outdoor biomes)
+    sun_color_mist: vec4<f32>,
+    // rgb = linear biome atmospheric mist/clear color, w = fow_mist_enabled (>0.5)
+    mist_color_params: vec4<f32>,
+    // xy = 1.0 / map_size, zw = map_size (for per-tile Fog-of-War discovery mask UV)
+    map_inv_size: vec4<f32>,
     lights: array<Light3D, __MAX_LIGHTS__>,
     // 2D XZ occluder segments (ax, az, bx, bz) in world tiles
     occluders: array<vec4<f32>, __MAX_OCCLUDERS__>,
@@ -103,6 +111,24 @@ fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, s
     let spec_thresh = 0.88 - shiny * 0.14;
     let spec_gain = 0.45 + 0.95 * shiny;
 
+    // Directional outdoor sun/moon (or faint vault rim) 3-band cel light
+    let sun_strength = u_scene.sun_dir_strength.w;
+    if (sun_strength > 0.01) {
+        let sun_dir = normalize(u_scene.sun_dir_strength.xyz);
+        let sun_raw = clamp(dot(n, sun_dir), 0.0, 1.0);
+        let sun_mid = smoothstep(0.16, 0.25, sun_raw);
+        let sun_hi = smoothstep(0.58, 0.68, sun_raw);
+        let sun_cel = 0.14 + sun_mid * 0.46 + sun_hi * 0.42;
+        let sun_col = u_scene.sun_color_mist.rgb * sun_strength;
+        diff_accum = diff_accum + sun_col * sun_cel;
+        if (shiny > 0.01) {
+            let h_sun = normalize(sun_dir + v_dir);
+            let sun_ndoth = max(dot(n, h_sun), 0.0);
+            let sun_spec = smoothstep(spec_thresh, spec_thresh + 0.05, sun_ndoth) * spec_gain;
+            spec_accum = spec_accum + sun_col * (sun_spec * 0.85);
+        }
+    }
+
     for (var i: u32 = 0u; i < MAX_LIGHTS; i = i + 1u) {
         if (i >= light_count) {
             break;
@@ -156,6 +182,11 @@ fn eval_billboard_light(world_pos: vec3<f32>, flat_xz: bool) -> vec3<f32> {
     let n = select(vec3<f32>(0.0, 0.55, 0.835), vec3<f32>(0.0, 1.0, 0.0), flat_xz);
 
     var accum = u_scene.ambient_hdr.rgb;
+    let sun_strength = u_scene.sun_dir_strength.w;
+    if (sun_strength > 0.01) {
+        let sun_ndotl = max(dot(n, normalize(u_scene.sun_dir_strength.xyz)), 0.36);
+        accum = accum + u_scene.sun_color_mist.rgb * (sun_strength * sun_ndotl * 0.85);
+    }
     for (var i: u32 = 0u; i < MAX_LIGHTS; i = i + 1u) {
         if (i >= light_count) {
             break;

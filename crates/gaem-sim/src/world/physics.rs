@@ -1,7 +1,9 @@
 use gaem_proto::movement::{
     self, PlayerMotionParams, PlayerMotionState,
 };
-use gaem_proto::{EnemyKind, PlayerId, ProjectileKind, PropKind, RelicKind, TileOverlayKind};
+use gaem_proto::{
+    EnemyKind, PlayerId, ProjectileKind, PropKind, RelicKind, TileKind, TileOverlayKind,
+};
 use glam::Vec2;
 
 use super::{DamageKind, World, PLAYER_RADIUS};
@@ -407,6 +409,25 @@ impl World {
         for s in 1..steps {
             let pt = from + diff * (s as f32 / steps as f32);
             if self.map.tile(pt.x.floor() as i32, pt.y.floor() as i32).is_solid() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Pit-aware line-of-sight for ground walkers (blocks on both solid tiles AND chasm Pits
+    /// so walkers steer via flow-fields around chasms instead of trying to direct-seek over a Pit).
+    pub(super) fn has_line_of_sight_walkable(&self, from: Vec2, to: Vec2) -> bool {
+        let diff = to - from;
+        let dist = diff.length();
+        if dist < 0.05 {
+            return true;
+        }
+        let steps = ((dist / 0.2).ceil() as usize).max(1);
+        for s in 1..steps {
+            let pt = from + diff * (s as f32 / steps as f32);
+            let tile = self.map.tile(pt.x.floor() as i32, pt.y.floor() as i32);
+            if tile.is_solid() || tile == TileKind::Pit {
                 return false;
             }
         }

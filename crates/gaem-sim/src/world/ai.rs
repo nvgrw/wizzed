@@ -157,8 +157,14 @@ impl World {
             Vec2::new(1.0, 0.0)
         };
 
-        // Switch to smooth direct seek at close range when LOS is clear (and no hazard underfoot for walkers)
-        if dist < 3.2 && self.has_line_of_sight(pos, target_pos) {
+        // Switch to smooth direct seek at close range when LOS is clear
+        // (walkers also require no chasm Pit along the direct line so they route around chasms!)
+        let direct_clear = if floater {
+            self.has_line_of_sight(pos, target_pos)
+        } else {
+            self.has_line_of_sight_walkable(pos, target_pos)
+        };
+        if dist < 3.2 && direct_clear {
             return direct_dir;
         }
 

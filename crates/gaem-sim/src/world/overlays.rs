@@ -298,6 +298,11 @@ impl World {
                 self.map.active_overlays.swap_remove(idx_pos);
                 continue;
             }
+            if self.map.overlay_timers[i] >= 90_000.0 {
+                // Permanent biome hazard dressing persists until overwritten or ignited
+                idx_pos += 1;
+                continue;
+            }
             self.map.overlay_timers[i] -= dt;
             if self.map.overlay_timers[i] <= 0.0 {
                 self.map.overlays[i] = TileOverlayKind::None;

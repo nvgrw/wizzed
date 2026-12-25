@@ -4,9 +4,285 @@
 use crate::pipelines::{GpuLight3D, Scene3DUniform};
 use crate::shaders::{MAX_LIGHTS, MAX_OCCLUDERS, MAX_SHADOW_LIGHTS};
 use gaem_proto::{
-    ChannelKind, Element, EnemyKind, ProjectileKind, PropKind, RoomKind, WorldSnapshot,
+    BiomeKind, ChannelKind, Element, EnemyKind, ProjectileKind, PropKind, RoomKind, TileKind,
+    WorldSnapshot,
 };
 use glam::{Mat4, Vec2, Vec3};
+use std::collections::VecDeque;
+
+/// Data-driven visual atmosphere profile for each procedural biome (linear colors + sun/moon light).
+#[derive(Debug, Clone, Copy)]
+pub struct BiomeVisualProfile {
+    pub sun_dir: [f32; 3],
+    pub sun_strength: f32,
+    pub sun_color_linear: [f32; 3],
+    pub mist_color_linear: [f32; 3],
+    pub ambient_base_srgb: Vec3,
+    pub ambient_blend: f32,
+    pub is_outdoor: bool,
+}
+
+/// Deterministic subtle per-floor warmth/hue shift from `biome_seed` (`-1.0..=1.0`).
+#[inline]
+fn seed_jitter(seed: u32, salt: u32) -> f32 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    ((x & 0xFFFF) as f32 / 32767.5) - 1.0
+}
+
+/// Compute the directional sun/moon light, linear sky/mist clear color, and ambient base
+/// for `(biome, biome_seed)`.
+pub fn biome_visual_profile(biome: BiomeKind, biome_seed: u32) -> BiomeVisualProfile {
+    let warm = seed_jitter(biome_seed, 1) * 0.045;
+    let cool = seed_jitter(biome_seed, 2) * 0.035;
+    let clamp_rgb = |r: f32, g: f32, b: f32| -> [f32; 3] {
+        [r.clamp(0.02, 1.0), g.clamp(0.02, 1.0), b.clamp(0.02, 1.0)]
+    };
+
+    match biome {
+        BiomeKind::HighlandRuins => {
+            let dir = Vec3::new(-0.42 + warm * 0.6, 0.78, 0.46 + cool * 0.5).normalize();
+            let sun_srgb = clamp_rgb(0.66 + warm * 0.5, 0.85 + cool * 0.4, 1.0);
+            let mist_srgb = clamp_rgb(0.060 + warm * 0.08, 0.125 + cool * 0.08, 0.195);
+            BiomeVisualProfile {
+                sun_dir: dir.to_array(),
+                sun_strength: 0.76,
+                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
+                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
+                ambient_base_srgb: Vec3::new(
+                    (0.20 + warm * 0.4).clamp(0.10, 0.45),
+                    (0.31 + cool * 0.4).clamp(0.16, 0.48),
+                    0.38,
+                ),
+                ambient_blend: 0.68,
+                is_outdoor: true,
+            }
+        }
+        BiomeKind::AutumnSanctuary => {
+            let dir = Vec3::new(0.54 + warm * 0.5, 0.68, 0.49 - cool * 0.4).normalize();
+            let sun_srgb = clamp_rgb(1.0, 0.80 + warm * 0.6, 0.50 + cool * 0.5);
+            let mist_srgb = clamp_rgb(0.215 + warm * 0.10, 0.118 + cool * 0.06, 0.095);
+            BiomeVisualProfile {
+                sun_dir: dir.to_array(),
+                sun_strength: 0.92,
+                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
+                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
+                ambient_base_srgb: Vec3::new(
+                    (0.35 + warm * 0.4).clamp(0.20, 0.50),
+                    (0.25 + cool * 0.3).clamp(0.15, 0.42),
+                    0.22,
+                ),
+                ambient_blend: 0.72,
+                is_outdoor: true,
+            }
+        }
+        BiomeKind::MidnightCrypt => {
+            let dir = Vec3::new(-0.30, 0.88, 0.36).normalize();
+            let sun_srgb = clamp_rgb(0.48, 0.52, 0.88);
+            BiomeVisualProfile {
+                sun_dir: dir.to_array(),
+                sun_strength: 0.14,
+                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
+                mist_color_linear: [0.0032, 0.0022, 0.0082],
+                ambient_base_srgb: Vec3::new(0.19, 0.16, 0.32),
+                ambient_blend: 0.0,
+                is_outdoor: false,
+            }
+        }
+        BiomeKind::ObsidianCitadel => {
+            let dir = Vec3::new(0.35 + warm * 0.4, 0.82, -0.45).normalize();
+            let sun_srgb = clamp_rgb(1.0, 0.46 + warm * 0.5, 0.34);
+            let mist_srgb = clamp_rgb(0.15 + warm * 0.08, 0.048, 0.078 + cool * 0.06);
+            BiomeVisualProfile {
+                sun_dir: dir.to_array(),
+                sun_strength: 0.24,
+                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
+                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
+                ambient_base_srgb: Vec3::new(
+                    (0.27 + warm * 0.4).clamp(0.16, 0.42),
+                    0.13,
+                    (0.22 + cool * 0.3).clamp(0.12, 0.36),
+                ),
+                ambient_blend: 0.65,
+                is_outdoor: false,
+            }
+        }
+    }
+}
+
+/// Compact cache key detecting when the per-tile Fog-of-War discovery texture needs re-upload.
+pub fn fow_discovery_signature(snap: &WorldSnapshot) -> (u16, u16, u32, u64) {
+    let mut mask = 0u64;
+    for (i, r) in snap.map.rooms.iter().enumerate() {
+        if r.discovered {
+            mask ^= 1u64.wrapping_shl((i as u32) & 63);
+            mask = mask.rotate_left(3) ^ (r.id as u64).wrapping_mul(0x9E37_79B9);
+        }
+    }
+    (snap.map.width, snap.map.height, snap.map.tiles_rev, mask)
+}
+
+/// Build the per-tile `R8Unorm` Fog-of-War discovery mask (`255` = clear, `0` = shrouded in
+/// rolling biome mist) purely on CPU so it is headless-testable and uploaded ONLY on change!
+///
+/// Rules:
+/// - Discovered rooms (`r.discovered == true`) + their 1-tile perimeter walls are `255`.
+/// - Connecting trails/corridors outside undiscovered rooms that touch a discovered room are
+///   revealed up to the threshold of any undiscovered room (never leaking inside `!r.discovered`).
+/// - Undiscovered rooms remain strictly `0` in their interior with a soft 1-pass border feather
+///   so rolling mist dissolves smoothly as the player crosses a doorway!
+pub fn build_fow_mask(snap: &WorldSnapshot, out: &mut Vec<u8>) {
+    let w = snap.map.width as usize;
+    let h = snap.map.height as usize;
+    let total = w.saturating_mul(h);
+    out.clear();
+    out.resize(total, 0);
+    if total == 0 {
+        return;
+    }
+    if snap.map.rooms.is_empty() || snap.map.rooms.iter().all(|r| r.discovered) {
+        out.fill(255);
+        return;
+    }
+
+    // Tag every tile inside an undiscovered room so corridor flood-fill NEVER enters it!
+    let mut in_undiscovered = vec![false; total];
+    for r in &snap.map.rooms {
+        if !r.discovered {
+            let x0 = (r.x as usize).min(w);
+            let y0 = (r.y as usize).min(h);
+            let x1 = ((r.x + r.w) as usize).min(w);
+            let y1 = ((r.y + r.h) as usize).min(h);
+            for ty in y0..y1 {
+                for tx in x0..x1 {
+                    in_undiscovered[ty * w + tx] = true;
+                }
+            }
+        }
+    }
+
+    let mut raw = vec![0u8; total];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+
+    // 1. Reveal every discovered room + its 1-tile surrounding border walls
+    for r in &snap.map.rooms {
+        if !r.discovered {
+            continue;
+        }
+        let x0 = (r.x as usize).saturating_sub(1).min(w);
+        let y0 = (r.y as usize).saturating_sub(1).min(h);
+        let x1 = ((r.x + r.w) as usize + 1).min(w);
+        let y1 = ((r.y + r.h) as usize + 1).min(h);
+        for ty in y0..y1 {
+            for tx in x0..x1 {
+                let idx = ty * w + tx;
+                if !in_undiscovered[idx] {
+                    raw[idx] = 255;
+                }
+            }
+        }
+        // Seed corridor BFS from room border walkable/doorway tiles
+        let rx0 = (r.x as usize).min(w);
+        let ry0 = (r.y as usize).min(h);
+        let rx1 = ((r.x + r.w) as usize).min(w);
+        let ry1 = ((r.y + r.h) as usize).min(h);
+        for ty in ry0..ry1 {
+            for tx in rx0..rx1 {
+                if tx == rx0 || tx + 1 == rx1 || ty == ry0 || ty + 1 == ry1 {
+                    queue.push_back((tx, ty));
+                }
+            }
+        }
+    }
+
+    // 2. Flood-fill connecting trails/corridors outside undiscovered rooms so trails stay visible
+    let has_tiles = snap.map.tiles.len() == total;
+    let mut visited_corridor = vec![false; total];
+    while let Some((cx, cy)) = queue.pop_front() {
+        for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+            let nx = cx as isize + dx;
+            let ny = cy as isize + dy;
+            if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                continue;
+            }
+            let ux = nx as usize;
+            let uy = ny as usize;
+            let idx = uy * w + ux;
+            if visited_corridor[idx] || in_undiscovered[idx] {
+                continue;
+            }
+            let tile = if has_tiles {
+                snap.map.tiles[idx]
+            } else {
+                TileKind::Void
+            };
+            if matches!(
+                tile,
+                TileKind::Floor
+                    | TileKind::Water
+                    | TileKind::DoorOpen
+                    | TileKind::PortcullisOpen
+                    | TileKind::PortcullisClosed
+                    | TileKind::PressurePlate
+            ) {
+                visited_corridor[idx] = true;
+                raw[idx] = 255;
+                queue.push_back((ux, uy));
+                // Reveal 1-tile corridor wall edges (never piercing into undiscovered rooms!)
+                for oy in -1isize..=1 {
+                    for ox in -1isize..=1 {
+                        let wx = ux as isize + ox;
+                        let wy = uy as isize + oy;
+                        if wx >= 0 && wy >= 0 && wx < w as isize && wy < h as isize {
+                            let widx = wy as usize * w + wx as usize;
+                            if !in_undiscovered[widx] {
+                                raw[widx] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Soft 3x3 feather along the boundary (discovered interior stays crisp 255; undiscovered interior stays 0!)
+    for ty in 0..h {
+        for tx in 0..w {
+            let idx = ty * w + tx;
+            if raw[idx] == 255 {
+                out[idx] = 255;
+                continue;
+            }
+            if in_undiscovered[idx] {
+                // Keep deep interior of undiscovered rooms strictly 0 (zero peeking!)
+                let mut adj_vis = 0u32;
+                for oy in -1isize..=1 {
+                    for ox in -1isize..=1 {
+                        let nx = (tx as isize + ox).clamp(0, w as isize - 1) as usize;
+                        let ny = (ty as isize + oy).clamp(0, h as isize - 1) as usize;
+                        if raw[ny * w + nx] == 255 {
+                            adj_vis += 1;
+                        }
+                    }
+                }
+                // Only a faint mist feather right on the 1-tile threshold wall
+                out[idx] = ((adj_vis * 18).min(72)) as u8;
+            } else {
+                let mut sum = 0u32;
+                for oy in -1isize..=1 {
+                    for ox in -1isize..=1 {
+                        let nx = (tx as isize + ox).clamp(0, w as isize - 1) as usize;
+                        let ny = (ty as isize + oy).clamp(0, h as isize - 1) as usize;
+                        sum += raw[ny * w + nx] as u32;
+                    }
+                }
+                out[idx] = (sum / 9) as u8;
+            }
+        }
+    }
+}
 
 /// Persistent CPU staging & ambient smoothing state for 3D scene lighting (zero wgpu dependency).
 pub struct LightingState {
@@ -316,6 +592,17 @@ impl LightingState {
             push_light(sing.x, 0.75, sing.y, 6.6, 1.15, [0.72, 0.34, 1.0], false, -9.0);
         }
 
+        // Arcane summoning portal lights for incoming encounter-on-entry spawn telegraphs!
+        for tg in &snap.spawn_telegraphs {
+            let prog = tg.progress.clamp(0.0, 1.0);
+            let (col, rad, inten, bias) = if tg.is_boss {
+                ([1.0, 0.36, 0.22], 7.5 + prog * 3.0, 0.85 + prog * 1.35, -15.0)
+            } else {
+                ([0.88, 0.32, 1.0], 5.2 + prog * 2.4, 0.55 + prog * 1.05, -9.0)
+            };
+            push_light(tg.x, 0.95 + prog * 0.5, tg.y, rad, inten, col, false, bias);
+        }
+
         for e in &snap.enemies {
             if e.hp <= 0.0 {
                 continue;
@@ -391,8 +678,10 @@ impl LightingState {
             occluders[i] = seg;
         }
 
-        // Smooth per-chamber atmospheric color mood (converted to calibrated linear ambient!)
-        let target_ambient = room_ambient_mood(snap);
+        // Smooth biome + per-chamber atmospheric color mood (converted to calibrated linear ambient!)
+        let profile = biome_visual_profile(snap.map.biome, snap.map.biome_seed);
+        let room_mood = room_ambient_mood(snap);
+        let target_ambient = room_mood.lerp(profile.ambient_base_srgb, profile.ambient_blend);
         let amb_alpha = 1.0 - (-3.0 * dt).exp();
         self.current_ambient = self.current_ambient.lerp(target_ambient, amb_alpha);
         let amb_lin = srgb_to_linear_rgb([
@@ -400,12 +689,25 @@ impl LightingState {
             self.current_ambient.y,
             self.current_ambient.z,
         ]);
-        let ambient_hdr = [
-            amb_lin[0] * 3.8 + 0.045,
-            amb_lin[1] * 3.8 + 0.040,
-            amb_lin[2] * 3.8 + 0.065,
-            hdr_scale,
-        ];
+        let ambient_hdr = if profile.is_outdoor {
+            [
+                amb_lin[0] * 3.2 + 0.055,
+                amb_lin[1] * 3.2 + 0.060,
+                amb_lin[2] * 3.2 + 0.072,
+                hdr_scale,
+            ]
+        } else {
+            [
+                amb_lin[0] * 3.8 + 0.045,
+                amb_lin[1] * 3.8 + 0.040,
+                amb_lin[2] * 3.8 + 0.065,
+                hdr_scale,
+            ]
+        };
+
+        let map_w = (snap.map.width.max(1)) as f32;
+        let map_h = (snap.map.height.max(1)) as f32;
+        let has_undiscovered = snap.map.rooms.iter().any(|r| !r.discovered);
 
         let main_uni = Scene3DUniform {
             view_proj: main_vp.to_cols_array_2d(),
@@ -413,6 +715,25 @@ impl LightingState {
             ambient_hdr,
             cam_fwd_inv_hdr: [cam_fwd.x, cam_fwd.y, cam_fwd.z, inv_hdr_scale],
             counts_flags: [light_count as f32, occ_count as f32, impact_flash, 0.0],
+            sun_dir_strength: [
+                profile.sun_dir[0],
+                profile.sun_dir[1],
+                profile.sun_dir[2],
+                profile.sun_strength,
+            ],
+            sun_color_mist: [
+                profile.sun_color_linear[0],
+                profile.sun_color_linear[1],
+                profile.sun_color_linear[2],
+                if profile.is_outdoor { 1.0 } else { 0.0 },
+            ],
+            mist_color_params: [
+                profile.mist_color_linear[0],
+                profile.mist_color_linear[1],
+                profile.mist_color_linear[2],
+                if has_undiscovered { 1.0 } else { 0.0 },
+            ],
+            map_inv_size: [1.0 / map_w, 1.0 / map_h, map_w, map_h],
             lights,
             occluders,
         };

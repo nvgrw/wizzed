@@ -1,7 +1,8 @@
 use gaem_proto::{
-    public_id_for_account, EnemyKind, EnemySnapshot, EntityId, PlayerId, PlayerSnapshot,
-    ProjectileSnapshot, PropKind, PropSnapshot, RelicKind, SimEvent, SingularitySnapshot,
-    TileKind, TileMapSnapshot, TileOverlayKind, WorldSnapshot,
+    public_id_for_account, EnemyKind, EnemySnapshot, EntityId, GamePhase, PlayerId,
+    PlayerSnapshot, ProjectileSnapshot, PropKind, PropSnapshot, RelicKind, SimEvent,
+    SingularitySnapshot, SpawnTelegraph, TileKind, TileMapSnapshot, TileOverlayKind,
+    WorldSnapshot,
 };
 use glam::Vec2;
 
@@ -30,6 +31,26 @@ impl World {
         self.build_snapshot(Vec::new())
     }
 
+    /// Anti-peek server-side culling: entities/props/telegraphs inside undiscovered rooms
+    /// are omitted from wire snapshots; entities on connecting trails are visible within 5.5 tiles
+    /// of any alive player. Everything is visible in the Hub.
+    fn is_pos_visible_in_snapshot(&self, pos: Vec2) -> bool {
+        if matches!(self.phase, GamePhase::Hub) {
+            return true;
+        }
+        if let Some(rid) = self.map.room_at(pos.x, pos.y) {
+            return self
+                .map
+                .rooms
+                .iter()
+                .any(|r| r.id == rid && r.discovered);
+        }
+        let max_sq = 5.5_f32 * 5.5_f32;
+        self.players
+            .iter()
+            .any(|p| p.alive && p.pos.distance_squared(pos) <= max_sq)
+    }
+
     pub(super) fn build_snapshot(&self, events: Vec<SimEvent>) -> WorldSnapshot {
         WorldSnapshot {
             tick: self.tick,
@@ -40,6 +61,8 @@ impl World {
                 width: self.map.width,
                 height: self.map.height,
                 tiles_rev: self.map.tiles_rev,
+                biome: self.map.biome,
+                biome_seed: self.map.biome_seed,
                 tiles: self.map.tiles.clone(),
                 overlays: self.map.overlays.clone(),
                 rooms: self.map.rooms.clone(),
@@ -86,6 +109,7 @@ impl World {
             enemies: self
                 .enemies
                 .iter()
+                .filter(|e| self.is_pos_visible_in_snapshot(e.pos))
                 .map(|e| EnemySnapshot {
                     id: e.id,
                     kind: e.kind,
@@ -113,6 +137,7 @@ impl World {
             props: self
                 .props
                 .iter()
+                .filter(|p| self.is_pos_visible_in_snapshot(p.pos))
                 .map(|p| PropSnapshot {
                     id: p.id,
                     kind: p.kind,
@@ -161,6 +186,17 @@ impl World {
                     y: s.pos.y,
                     radius: s.radius,
                     ttl: s.ttl,
+                })
+                .collect(),
+            spawn_telegraphs: self
+                .active_telegraphs
+                .iter()
+                .filter(|t| self.is_pos_visible_in_snapshot(t.pos))
+                .map(|t| SpawnTelegraph {
+                    x: t.pos.x,
+                    y: t.pos.y,
+                    progress: (t.elapsed / t.duration.max(0.001)).clamp(0.0, 1.0),
+                    is_boss: t.is_boss,
                 })
                 .collect(),
             floating_texts: self.floating_texts.clone(),
@@ -293,6 +329,8 @@ impl World {
 
     pub fn debug_clear_enemies(&mut self) {
         self.enemies.clear();
+        self.pending_room_spawns.clear();
+        self.active_telegraphs.clear();
     }
 
     pub fn debug_spawn_enemy(&mut self, kind: EnemyKind, x: f32, y: f32) -> EntityId {

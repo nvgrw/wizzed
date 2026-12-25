@@ -7,8 +7,8 @@ use gaem_proto::movement::{
     PLAYER_RADIUS,
 };
 use gaem_proto::{
-    ChannelKind, Element, EnemyKind, EntityId, GamePhase, PlayerId, PropKind, RelicKind, RobeColor,
-    RoomKind, ServerMsg, TileKind, TileMapSnapshot, WorldSnapshot, PROTOCOL_VERSION,
+    BiomeKind, ChannelKind, Element, EnemyKind, EntityId, GamePhase, PlayerId, PropKind, RelicKind,
+    RobeColor, RoomKind, ServerMsg, TileKind, TileMapSnapshot, WorldSnapshot, PROTOCOL_VERSION,
 };
 use gaem_render::{ActiveBackend, Renderer};
 use serde::Serialize;
@@ -110,6 +110,7 @@ struct HudBossDigest {
 struct HudDigest {
     friendly_fire: bool,
     phase: HudPhaseKey,
+    biome: BiomeKind,
     room_label: String,
     summon_pct: u8,
     players_on_summon: u8,
@@ -159,6 +160,7 @@ struct HudPayload<'a> {
     kind: &'static str,
     friendly_fire: bool,
     phase: &'a GamePhase,
+    biome: &'static str,
     room_label: &'a str,
     summon_progress: f32,
     players_on_summon: u8,
@@ -683,17 +685,23 @@ impl GaemWebClient {
             .rooms
             .iter()
             .find(|r| r.id == snap.map.active_room_id);
-        let is_boss = active_room
-            .map(|r| r.kind == RoomKind::BossSanctum)
-            .unwrap_or(false)
-            && snap
-                .enemies
-                .iter()
-                .any(|e| e.kind == EnemyKind::ReliquaryLich && e.hp > 0.0);
-        let in_combat = matches!(snap.phase, GamePhase::ActiveRun { .. })
-            && active_room
-                .map(|r| matches!(r.kind, RoomKind::Combat | RoomKind::BossSanctum) && !r.cleared)
-                .unwrap_or(false);
+        let has_boss_telegraph = snap.spawn_telegraphs.iter().any(|t| t.is_boss);
+        let has_any_telegraph = !snap.spawn_telegraphs.is_empty();
+        let is_boss = has_boss_telegraph
+            || (active_room
+                .map(|r| r.kind == RoomKind::BossSanctum)
+                .unwrap_or(false)
+                && snap
+                    .enemies
+                    .iter()
+                    .any(|e| e.kind == EnemyKind::ReliquaryLich && e.hp > 0.0));
+        let in_combat = has_any_telegraph
+            || (matches!(snap.phase, GamePhase::ActiveRun { .. })
+                && active_room
+                    .map(|r| {
+                        matches!(r.kind, RoomKind::Combat | RoomKind::BossSanctum) && !r.cleared
+                    })
+                    .unwrap_or(false));
 
         // 1c. BGM mode & enemy intensity -> kind 2: [2, mode, intensity, 0, 0]
         let bgm_mode_id: u32 = if is_boss {
@@ -704,15 +712,21 @@ impl GaemWebClient {
             0
         };
         let active_enemies: u32 = if in_combat || is_boss {
-            snap.enemies
+            let live_enemies = snap
+                .enemies
                 .iter()
                 .filter(|e| {
                     e.hp > 0.0
                         && !matches!(e.kind, EnemyKind::TrainingDummy | EnemyKind::FriendlySkull)
                         && ((e.x - lx).powi(2) + (e.y - ly).powi(2)) <= 18.0 * 18.0
                 })
-                .count()
-                .min(255) as u32
+                .count();
+            let incoming_telegraphs = snap
+                .spawn_telegraphs
+                .iter()
+                .filter(|t| ((t.x - lx).powi(2) + (t.y - ly).powi(2)) <= 18.0 * 18.0)
+                .count();
+            (live_enemies + incoming_telegraphs).min(255) as u32
         } else {
             0
         };
@@ -845,9 +859,14 @@ impl GaemWebClient {
         }
 
         // 4. Dirty-check HUD state so unchanged 20Hz ticks return "" (zero JSON/DOM churn)
-        let room_label = active_room
-            .map(|r| r.label.as_str())
-            .unwrap_or("Midnight Crypt");
+        let biome_name = snap.map.biome.display_name();
+        let room_label = match active_room.map(|r| r.label.as_str()) {
+            Some(label) if !label.is_empty() && !label.contains(biome_name) => {
+                format!("{label} • {biome_name}")
+            }
+            Some(label) if !label.is_empty() => label.to_string(),
+            _ => biome_name.to_string(),
+        };
 
         let local_player = self
             .local_player_id
@@ -907,7 +926,8 @@ impl GaemWebClient {
                     seed: *seed,
                 },
             },
-            room_label: room_label.to_string(),
+            biome: snap.map.biome,
+            room_label: room_label.clone(),
             summon_pct: (snap.summon_progress.clamp(0.0, 1.0) * 100.0).round() as u8,
             players_on_summon: snap.players_on_summon,
             player_count: snap.players.len(),
@@ -962,7 +982,8 @@ impl GaemWebClient {
             kind: "hud",
             friendly_fire: snap.friendly_fire,
             phase: &snap.phase,
-            room_label,
+            biome: biome_name,
+            room_label: &room_label,
             summon_progress: snap.summon_progress,
             players_on_summon: snap.players_on_summon,
             player_count: snap.players.len(),

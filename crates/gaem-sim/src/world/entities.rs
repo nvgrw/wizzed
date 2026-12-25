@@ -10,8 +10,8 @@ use crate::dungeon::{build_hub_map, generate_procedural_floor};
 
 use super::tables::{enemy_stats, prop_stats};
 use super::{
-    fresh_entropy_seed, Enemy, Player, Prop, StatDelta, World, MAX_ACTIONS_PER_TICK,
-    PLAYER_MAX_HP, PLAYER_RADIUS,
+    fresh_entropy_seed, Enemy, PendingEnemySpawn, Player, Prop, StatDelta, World,
+    MAX_ACTIONS_PER_TICK, PLAYER_MAX_HP, PLAYER_RADIUS,
 };
 
 impl World {
@@ -44,6 +44,8 @@ impl World {
             map,
             players: Vec::new(),
             enemies: Vec::new(),
+            pending_room_spawns: Vec::new(),
+            active_telegraphs: Vec::new(),
             props: Vec::new(),
             projectiles: Vec::new(),
             active_beams: Vec::new(),
@@ -103,6 +105,8 @@ impl World {
             map,
             players: Vec::new(),
             enemies: Vec::new(),
+            pending_room_spawns: Vec::new(),
+            active_telegraphs: Vec::new(),
             props: Vec::new(),
             projectiles: Vec::new(),
             active_beams: Vec::new(),
@@ -145,6 +149,8 @@ impl World {
 
     pub(super) fn populate_entities_from_map(&mut self, floor: u8) {
         self.enemies.clear();
+        self.pending_room_spawns.clear();
+        self.active_telegraphs.clear();
         self.props.clear();
         self.projectiles.clear();
         self.active_beams.clear();
@@ -158,15 +164,23 @@ impl World {
 
         let enemy_spawns = self.map.initial_enemies.clone();
         for es in enemy_spawns {
-            let id = self.alloc_entity_id();
-            self.enemies.push(Self::make_enemy(
-                id,
-                es.kind,
-                Vec2::new(es.x, es.y),
-                es.room_id,
-                floor,
-                party_size,
-            ));
+            if floor == 0 || es.kind == EnemyKind::TrainingDummy {
+                let id = self.alloc_entity_id();
+                self.enemies.push(Self::make_enemy(
+                    id,
+                    es.kind,
+                    Vec2::new(es.x, es.y),
+                    es.room_id,
+                    floor,
+                    party_size,
+                ));
+            } else {
+                self.pending_room_spawns.push(PendingEnemySpawn {
+                    kind: es.kind,
+                    pos: Vec2::new(es.x, es.y),
+                    room_id: es.room_id,
+                });
+            }
         }
 
         let prop_spawns = self.map.initial_props.clone();

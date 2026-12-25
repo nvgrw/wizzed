@@ -229,6 +229,23 @@ struct Singularity {
     owner: Option<PlayerId>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PendingEnemySpawn {
+    pub(super) kind: EnemyKind,
+    pub(super) pos: Vec2,
+    pub(super) room_id: u8,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ActiveSpawnTelegraph {
+    pub(super) kind: EnemyKind,
+    pub(super) pos: Vec2,
+    pub(super) room_id: u8,
+    pub(super) elapsed: f32,
+    pub(super) duration: f32,
+    pub(super) is_boss: bool,
+}
+
 pub struct World {
     tick: u64,
     time: f32,
@@ -259,6 +276,8 @@ pub struct World {
     map: DungeonMap,
     players: Vec<Player>,
     enemies: Vec<Enemy>,
+    pending_room_spawns: Vec<PendingEnemySpawn>,
+    active_telegraphs: Vec<ActiveSpawnTelegraph>,
     props: Vec<Prop>,
     projectiles: Vec<Projectile>,
     active_beams: Vec<ActiveBeam>,
@@ -387,7 +406,8 @@ impl World {
         // 6. Process elemental tile overlays (fire spread, burn, electrified water, steam wet, glass shards)
         self.step_overlays(dt);
 
-        // 7. Refresh dual multi-source BFS flow-fields & step enemy tactical AI + separation
+        // 7. Tick encounter spawn telegraphs, refresh dual BFS flow-fields & step enemy AI + separation
+        self.step_spawn_telegraphs(dt);
         self.update_flow_fields(dt);
         self.step_enemies(dt);
         self.resolve_player_enemy_separation();

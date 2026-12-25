@@ -8,6 +8,12 @@ var t_atlas: texture_2d<f32>;
 @group(1) @binding(1)
 var s_atlas: sampler;
 
+@group(1) @binding(2)
+var t_fow: texture_2d<f32>;
+
+@group(1) @binding(3)
+var s_fow: sampler;
+
 struct StaticVertexIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -97,7 +103,7 @@ fn vs_prop(in: PropVertexIn) -> WorldOut {
     return out;
 }
 
-fn shade_world_linear(in: WorldOut, tex: vec4<f32>) -> vec3<f32> {
+fn shade_world_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {
     // `tex.rgb` is hardware-decoded linear from `Rgba8UnormSrgb`; `color_ao.rgb` & `tint.rgb` are linear from VS
     let base = tex.rgb * in.color_ao.rgb * in.tint.rgb;
     let to_cam = u_scene.camera_pos_time.xyz - in.world_pos;
@@ -112,12 +118,14 @@ fn shade_world_linear(in: WorldOut, tex: vec4<f32>) -> vec3<f32> {
 
     let light_res = eval_lighting_3d(in.world_pos, n, v_dir, shiny);
 
-    // Cool purple-shifted deep shadow band for cohesive Midnight Crypt cel shading!
+    // Biome-aware shadow band: cooler purple-indigo in crypts, airy teal/violet outdoors!
     let direct_luma = dot(light_res.diffuse, vec3<f32>(0.299, 0.587, 0.114));
     let shadow_t = 1.0 - smoothstep(0.05, 0.36, direct_luma);
+    let is_outdoor = u_scene.sun_color_mist.w > 0.5;
+    let shadow_tint = select(vec3<f32>(0.82, 0.76, 1.26), vec3<f32>(0.86, 0.92, 1.14), is_outdoor);
     let cool_ambient = u_scene.ambient_hdr.rgb * mix(
         vec3<f32>(1.0, 1.0, 1.0),
-        vec3<f32>(0.82, 0.76, 1.26),
+        shadow_tint,
         shadow_t
     );
 
@@ -133,7 +141,8 @@ fn shade_world_linear(in: WorldOut, tex: vec4<f32>) -> vec3<f32> {
     let rim_band = smoothstep(0.62, 0.72, fresnel);
     let non_floor = 1.0 - smoothstep(0.84, 0.96, n.y);
     let non_emissive = 1.0 - smoothstep(0.05, 0.20, emissive);
-    let rim_col = vec3<f32>(0.042, 0.060, 0.18) + min(light_res.diffuse, vec3<f32>(1.0)) * 0.24;
+    let base_rim = select(vec3<f32>(0.042, 0.060, 0.18), u_scene.sun_color_mist.rgb * 0.22, is_outdoor);
+    let rim_col = base_rim + min(light_res.diffuse, vec3<f32>(1.0)) * 0.24;
     lit = lit + rim_col * (rim_band * non_emissive * (0.28 * non_floor + 0.36 * shiny));
 
     // Pure linear HDR emissive radiance (>1.0 naturally crosses bloom threshold while stone stays <1.0!)
@@ -142,9 +151,10 @@ fn shade_world_linear(in: WorldOut, tex: vec4<f32>) -> vec3<f32> {
         lit = max(lit, base * em_hdr);
     }
 
-    // Midnight Crypt linear atmospheric depth fog
+    // Biome atmospheric depth fog
+    let mist_base = u_scene.mist_color_params.rgb;
     let fog_t = clamp((cam_dist - 19.0) / 28.0, 0.0, 0.58);
-    lit = mix(lit, vec3<f32>(0.0032, 0.0022, 0.0082), fog_t);
+    lit = mix(lit, mist_base, fog_t);
 
     // Subtle impact flash on heavy hit-stop + crisp white entity hit_flash (`inst_scale_xyz.w`)
     let hit_flash = u_scene.counts_flags.z;
@@ -153,16 +163,32 @@ fn shade_world_linear(in: WorldOut, tex: vec4<f32>) -> vec3<f32> {
         lit = mix(lit, vec3<f32>(1.35, 1.30, 1.18), in.hit_flash * 0.85);
     }
 
+    // In-world anti-peek Fog-of-War rolling atmospheric mist shroud over undiscovered rooms!
+    if (u_scene.mist_color_params.w > 0.5) {
+        let mist_factor = 1.0 - smoothstep(0.08, 0.88, fow_vis);
+        if (mist_factor > 0.002) {
+            let t = u_scene.camera_pos_time.w;
+            let w1 = sin(in.world_pos.x * 0.42 + t * 0.55) * cos(in.world_pos.z * 0.38 - t * 0.42);
+            let w2 = sin((in.world_pos.x - in.world_pos.z) * 0.27 + t * 0.34);
+            let swirl = 0.5 + 0.5 * (w1 * 0.65 + w2 * 0.35);
+            let shroud = mist_base * (0.85 + 0.55 * swirl) + u_scene.sun_color_mist.rgb * (0.016 * swirl);
+            lit = mix(lit, shroud, mist_factor);
+        }
+    }
+
     return clamp(lit * u_scene.ambient_hdr.w, vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
 @fragment
 fn fs_opaque(in: WorldOut) -> @location(0) vec4<f32> {
+    // Sample BOTH textures in uniform control flow before any discard!
     let tex = textureSample(t_atlas, s_atlas, in.uv);
+    let fow_uv = clamp(in.world_pos.xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let fow_vis = textureSample(t_fow, s_fow, fow_uv).r;
     if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < -0.14) {
         discard;
     }
-    let lit = shade_world_linear(in, tex);
+    let lit = shade_world_linear(in, tex, fow_vis);
     // Main pass packs normalized linear camera depth in `.a` for DOF; reflection pass stores coverage `1.0`!
     let view_z = dot(in.world_pos - u_scene.camera_pos_time.xyz, u_scene.cam_fwd_inv_hdr.xyz);
     let lin_depth = clamp(view_z / 42.0, 0.0, 1.0);
@@ -173,6 +199,8 @@ fn fs_opaque(in: WorldOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_alpha(in: WorldOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_atlas, s_atlas, in.uv);
+    let fow_uv = clamp(in.world_pos.xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let fow_vis = textureSample(t_fow, s_fow, fow_uv).r;
     if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < -0.14) {
         discard;
     }
@@ -180,6 +208,6 @@ fn fs_alpha(in: WorldOut) -> @location(0) vec4<f32> {
     if (alpha < 0.04) {
         discard;
     }
-    let lit = shade_world_linear(in, tex);
+    let lit = shade_world_linear(in, tex, fow_vis);
     return vec4<f32>(lit, alpha);
 }

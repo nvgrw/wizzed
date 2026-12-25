@@ -6,7 +6,13 @@ use glam::Vec2;
 use rand::Rng;
 
 use super::physics::exp_lerp_factor;
-use super::{Player, Projectile, World, MAX_LICH_BONE_PILES};
+use super::tables::enemy_stats;
+use super::{
+    ActiveSpawnTelegraph, PendingEnemySpawn, Player, Projectile, World, MAX_LICH_BONE_PILES,
+};
+
+const SPAWN_TELEGRAPH_SECS: f32 = 0.90;
+const SPAWN_MIN_PLAYER_DIST: f32 = 2.80;
 
 impl World {
     #[allow(clippy::too_many_arguments)]
@@ -257,6 +263,177 @@ impl World {
     }
 
     // -------------------------------------------------------------------------
+    // Encounter-on-Entry Spawn Telegraphs
+    // -------------------------------------------------------------------------
+    pub(super) fn trigger_room_encounter(&mut self, room_id: u8) {
+        let mut to_spawn: Vec<PendingEnemySpawn> = Vec::new();
+        let mut idx = 0;
+        while idx < self.pending_room_spawns.len() {
+            if self.pending_room_spawns[idx].room_id == room_id {
+                to_spawn.push(self.pending_room_spawns.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if to_spawn.is_empty() {
+            return;
+        }
+
+        let room_rect = self
+            .map
+            .rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .map(|r| (r.x, r.y, r.w, r.h));
+        let alive_players: Vec<Vec2> = self
+            .players
+            .iter()
+            .filter(|p| p.alive)
+            .map(|p| p.pos)
+            .collect();
+        let mut placed: Vec<Vec2> = self
+            .active_telegraphs
+            .iter()
+            .filter(|t| t.room_id == room_id)
+            .map(|t| t.pos)
+            .collect();
+
+        for pending in to_spawn {
+            let is_boss = pending.kind == EnemyKind::ReliquaryLich;
+            let radius = enemy_stats(pending.kind).radius;
+            let avoid_pits = !matches!(
+                pending.kind,
+                EnemyKind::FrostWraith | EnemyKind::ReliquaryLich
+            );
+            let chosen = self.pick_safe_encounter_spawn_pos(
+                pending.pos,
+                room_rect,
+                radius,
+                avoid_pits,
+                &alive_players,
+                &placed,
+            );
+            placed.push(chosen);
+            self.active_telegraphs.push(ActiveSpawnTelegraph {
+                kind: pending.kind,
+                pos: chosen,
+                room_id,
+                elapsed: 0.0,
+                duration: SPAWN_TELEGRAPH_SECS,
+                is_boss,
+            });
+        }
+    }
+
+    fn pick_safe_encounter_spawn_pos(
+        &self,
+        desired: Vec2,
+        room_rect: Option<(u16, u16, u16, u16)>,
+        radius: f32,
+        avoid_pits: bool,
+        players: &[Vec2],
+        placed: &[Vec2],
+    ) -> Vec2 {
+        let is_valid = |cand: Vec2, min_p_dist: f32, allow_water: bool| -> bool {
+            let tile = self.map.tile(cand.x.floor() as i32, cand.y.floor() as i32);
+            if tile.is_solid() || (avoid_pits && tile == TileKind::Pit) {
+                return false;
+            }
+            if !allow_water && tile == TileKind::Water {
+                return false;
+            }
+            if self.collides_solid_tile(cand, radius, avoid_pits)
+                || self.collides_solid_prop(cand, radius + 0.1)
+            {
+                return false;
+            }
+            if players.iter().any(|p| p.distance(cand) < min_p_dist) {
+                return false;
+            }
+            if placed.iter().any(|p| p.distance(cand) < 1.25) {
+                return false;
+            }
+            true
+        };
+
+        if is_valid(desired, SPAWN_MIN_PLAYER_DIST, false) {
+            return desired;
+        }
+
+        if let Some((rx, ry, rw, rh)) = room_rect {
+            let room_center = Vec2::new(rx as f32 + rw as f32 * 0.5, ry as f32 + rh as f32 * 0.5);
+            let mean_player = if players.is_empty() {
+                room_center
+            } else {
+                players.iter().copied().sum::<Vec2>() / (players.len() as f32)
+            };
+            let flank_dir = (room_center - mean_player).normalize_or_zero();
+
+            for &(min_p_dist, allow_water) in &[
+                (SPAWN_MIN_PLAYER_DIST, false),
+                (SPAWN_MIN_PLAYER_DIST, true),
+                (2.2, true),
+                (1.2, true),
+            ] {
+                let mut best: Option<(f32, Vec2)> = None;
+                for ly in 1..rh.saturating_sub(1) {
+                    for lx in 1..rw.saturating_sub(1) {
+                        let cand = Vec2::new((rx + lx) as f32 + 0.5, (ry + ly) as f32 + 0.5);
+                        if !is_valid(cand, min_p_dist, allow_water) {
+                            continue;
+                        }
+                        // Prefer spots close to the room's planned spawn while flanking away from the entry doorway
+                        let dist_desired = cand.distance(desired);
+                        let flank_bonus = (cand - room_center).dot(flank_dir) * 0.35;
+                        let score = dist_desired - flank_bonus;
+                        if best.map_or(true, |(b_score, _)| score < b_score) {
+                            best = Some((score, cand));
+                        }
+                    }
+                }
+                if let Some((_, pos)) = best {
+                    return pos;
+                }
+            }
+        }
+
+        desired
+    }
+
+    pub(super) fn step_spawn_telegraphs(&mut self, dt: f32) {
+        if self.active_telegraphs.is_empty() {
+            return;
+        }
+        let mut ready: Vec<ActiveSpawnTelegraph> = Vec::new();
+        let mut idx = 0;
+        while idx < self.active_telegraphs.len() {
+            self.active_telegraphs[idx].elapsed += dt;
+            if self.active_telegraphs[idx].elapsed >= self.active_telegraphs[idx].duration {
+                ready.push(self.active_telegraphs.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let party_size = self.players.len().max(1);
+        for tg in ready {
+            let id = self.alloc_entity_id();
+            let mut enemy = Self::make_enemy(
+                id,
+                tg.kind,
+                tg.pos,
+                tg.room_id,
+                self.current_floor,
+                party_size,
+            );
+            enemy.activated = true;
+            self.enemies.push(enemy);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Room Discovery, Combat Clears, Relic Draft, Boss Seal & Hub Summon Circle
     // -------------------------------------------------------------------------
     pub(super) fn step_rooms_and_phase(&mut self, dt: f32) {
@@ -303,28 +480,25 @@ impl World {
             return;
         }
 
-        // Discover rooms players enter or approach
+        // Discover rooms players enter and trigger encounter-on-entry spawn portals!
         let player_positions: Vec<Vec2> = self.players.iter().filter(|p| p.alive).map(|p| p.pos).collect();
+        let mut entered_non_boss_rooms: Vec<u8> = Vec::new();
         for pos in &player_positions {
             if let Some(rid) = self.map.room_at(pos.x, pos.y) {
                 self.active_room_id = rid;
                 if let Some(room) = self.map.rooms.iter_mut().find(|r| r.id == rid) {
                     room.discovered = true;
-                }
-            }
-            // Reveal adjacent side room on minimap once close
-            for room in &mut self.map.rooms {
-                if room.kind == RoomKind::RelicSide && !room.discovered {
-                    let cx = room.x as f32 + room.w as f32 * 0.5;
-                    let cy = room.y as f32 + room.h as f32 * 0.5;
-                    if Vec2::new(cx, cy).distance(*pos) < 12.0 {
-                        room.discovered = true;
+                    if room.kind != RoomKind::BossSanctum && !entered_non_boss_rooms.contains(&rid) {
+                        entered_non_boss_rooms.push(rid);
                     }
                 }
             }
         }
+        for rid in entered_non_boss_rooms {
+            self.trigger_room_encounter(rid);
+        }
 
-        // Check Boss Sanctum entry -> pull stragglers & seal entrance!
+        // Check Boss Sanctum entry -> pull stragglers, seal entrance & summon Reliquary Lich!
         if let Some(boss_id) = self.map.boss_room_id {
             if !self.boss_sealed {
                 let someone_in_boss = player_positions
@@ -342,20 +516,29 @@ impl World {
                     for &(gx, gy) in &self.map.boss_gate_tiles.clone() {
                         self.map.set_tile(gx, gy, TileKind::PortcullisClosed);
                     }
+                    self.trigger_room_encounter(boss_id);
                     self.spawn_floating_text(pull, "THE RELIQUARY LICH AWAKENS!", [210, 110, 255], 1.35);
                 }
             }
         }
 
-        // Check Combat Room clears
+        // Check Combat Room clears (must wait for both pending spawns & active summon telegraphs!)
         let mut newly_cleared = 0u8;
         for room in &mut self.map.rooms {
             if room.kind == RoomKind::Combat && room.discovered && !room.cleared {
-                let remaining = self
+                let remaining_enemies = self
                     .enemies
                     .iter()
                     .any(|e| e.hp > 0.0 && e.room_id == room.id && e.kind != EnemyKind::FriendlySkull);
-                if !remaining {
+                let remaining_pending = self
+                    .pending_room_spawns
+                    .iter()
+                    .any(|s| s.room_id == room.id);
+                let remaining_telegraphs = self
+                    .active_telegraphs
+                    .iter()
+                    .any(|t| t.room_id == room.id);
+                if !remaining_enemies && !remaining_pending && !remaining_telegraphs {
                     room.cleared = true;
                     newly_cleared += 1;
                 }

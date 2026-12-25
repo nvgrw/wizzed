@@ -30,10 +30,10 @@ pub use targets::{compute_hdr_size, compute_virtual_size};
 
 use atlas::ATLAS_SIZE;
 use camera::CameraState;
-use gaem_proto::{PlayerId, WorldSnapshot};
+use gaem_proto::{BiomeKind, PlayerId, WorldSnapshot};
 use glam::Mat4;
-use lighting::LightingState;
-use mesh::{CpuMesh, WorldVertex};
+use lighting::{build_fow_mask, fow_discovery_signature, LightingState};
+use mesh::{chunk_visible_from_focus, CpuMesh, DungeonChunk, WorldVertex};
 use particles::ParticleSystem;
 use pipelines::{
     draw_instanced_mesh, safe_limits_for_adapter, BillboardInstance, CharMeshBatch,
@@ -43,7 +43,7 @@ use pipelines::{
 };
 use scene::FrameLists;
 use shaders::{MAX_LIGHTS, MAX_OCCLUDERS};
-use targets::{create_render_targets, RenderTargets};
+use targets::{create_fow_target, create_render_targets, FowTarget, RenderTargets};
 use wgpu::util::DeviceExt;
 
 pub const TILE_PX: f32 = 16.0;
@@ -87,18 +87,24 @@ pub struct Renderer {
     hud_uni_buf: wgpu::Buffer,
     hud_uni_bg: wgpu::BindGroup,
 
-    // Pipelines & offscreen targets
+    // Pipelines, offscreen targets & per-tile Fog-of-War discovery mask
     pipelines: Pipelines,
     targets: RenderTargets,
+    fow: FowTarget,
+    fow_cpu: Vec<u8>,
+    cached_fow_sig: (u16, u16, u32, u64),
 
-    // Cached static 3D dungeon mesh (rebuilt ONLY on `tiles_rev` change!)
+    // Cached 16×16-chunked static 3D dungeon mesh (rebuilt ONLY on `tiles_rev` / biome change!)
     dungeon_cpu: CpuMesh,
+    dungeon_chunks: Vec<DungeonChunk>,
     dungeon_vb: DynamicBuffer<WorldVertex>,
     dungeon_ib: DynamicBuffer<u32>,
     dungeon_index_count: u32,
     cached_tiles_rev: u32,
     cached_map_w: u16,
     cached_map_h: u16,
+    cached_biome: BiomeKind,
+    cached_biome_seed: u32,
 
     // Pre-built procedural 3D prop & character meshes
     mesh_boulder: GpuMesh,
@@ -388,6 +394,10 @@ impl Renderer {
             ambient_hdr: [0.18, 0.14, 0.36, hdr_scale],
             cam_fwd_inv_hdr: [0.0, -0.75, -0.66, inv_hdr_scale],
             counts_flags: [0.0; 4],
+            sun_dir_strength: [-0.42, 0.78, 0.46, 0.72],
+            sun_color_mist: [0.40, 0.68, 1.0, 1.0],
+            mist_color_params: [0.004, 0.012, 0.025, 0.0],
+            map_inv_size: [1.0 / 32.0, 1.0 / 32.0, 32.0, 32.0],
             lights: [GpuLight3D {
                 pos_radius: [0.0; 4],
                 color_kind: [0.0; 4],
@@ -460,6 +470,16 @@ impl Renderer {
             &pipelines.single_tex_bgl,
             &pipelines.dual_tex_bgl,
             &pipelines.composite_tex_bgl,
+        );
+        let fow = create_fow_target(
+            &device,
+            &queue,
+            32,
+            32,
+            &atlas_view,
+            &nearest_sampler,
+            &linear_sampler,
+            &pipelines.dual_tex_bgl,
         );
 
         let mesh_boulder = GpuMesh::from_cpu(&device, "gaem-mesh-boulder", &mesh::build_boulder_mesh());
@@ -555,13 +575,19 @@ impl Renderer {
             hud_uni_bg,
             pipelines,
             targets,
+            fow,
+            fow_cpu: Vec::with_capacity(120 * 90),
+            cached_fow_sig: (0, 0, u32::MAX, u64::MAX),
             dungeon_cpu: CpuMesh::with_capacity(4096, 6144),
+            dungeon_chunks: Vec::with_capacity(64),
             dungeon_vb,
             dungeon_ib,
             dungeon_index_count: 0,
             cached_tiles_rev: u32::MAX,
             cached_map_w: 0,
             cached_map_h: 0,
+            cached_biome: BiomeKind::HighlandRuins,
+            cached_biome_seed: u32::MAX,
             mesh_boulder,
             mesh_cask,
             mesh_prism,
@@ -719,8 +745,9 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 3. Rebuild static 3D dungeon mesh & wall occluders ONLY when `tiles_rev` changes!
+        // 3. Rebuild static 16×16-chunked 3D dungeon mesh, wall occluders & Fog-of-War mask ONLY on change!
         self.ensure_dungeon_cached(snap);
+        self.ensure_fow_cached(snap);
 
         let native_1to1 =
             self.targets.hdr_w == self.config.width && self.targets.hdr_h == self.config.height;
@@ -863,15 +890,23 @@ impl Renderer {
             if self.dungeon_index_count > 0 {
                 rpass.set_pipeline(&self.pipelines.world_refl);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
-                rpass.set_bind_group(1, &self.atlas_bg, &[]);
+                rpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
                 rpass.set_vertex_buffer(0, self.dungeon_vb.buffer.slice(..));
                 rpass.set_index_buffer(self.dungeon_ib.buffer.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..self.dungeon_index_count, 0, 0..1);
+                for chunk in &self.dungeon_chunks {
+                    if chunk_visible_from_focus(chunk, cam.focus_xz, 24.0) {
+                        rpass.draw_indexed(
+                            chunk.index_start..(chunk.index_start + chunk.index_count),
+                            0,
+                            0..1,
+                        );
+                    }
+                }
             }
 
             rpass.set_pipeline(&self.pipelines.prop_opaque_refl);
             rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
-            rpass.set_bind_group(1, &self.atlas_bg, &[]);
+            rpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
             draw_instanced_mesh(&mut rpass, &self.mesh_boulder, &self.inst_boulder_buf.buffer, n_boulder);
             draw_instanced_mesh(&mut rpass, &self.mesh_cask, &self.inst_cask_buf.buffer, n_cask);
             draw_instanced_mesh(&mut rpass, &self.mesh_brazier, &self.inst_brazier_buf.buffer, n_brazier);
@@ -893,7 +928,7 @@ impl Renderer {
             if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 {
                 rpass.set_pipeline(&self.pipelines.prop_alpha_refl);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
-                rpass.set_bind_group(1, &self.atlas_bg, &[]);
+                rpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
                 draw_instanced_mesh(&mut rpass, &self.mesh_prism, &self.inst_prism_buf.buffer, n_prism);
                 draw_instanced_mesh(&mut rpass, &self.mesh_pillar, &self.inst_pillar_alpha_buf.buffer, n_pillar_al);
                 draw_instanced_mesh(&mut rpass, &self.mesh_ice_cube, &self.inst_ice_cube_buf.buffer, n_ice_cube);
@@ -923,9 +958,9 @@ impl Renderer {
         // PASS 2: Offscreen Low-Res Linear HDR 3D Scene (t3ssel8r texel-density unified, depth in `.a`!)
         {
             let clear_col = wgpu::Color {
-                r: 0.0032 * self.hdr_scale as f64,
-                g: 0.0022 * self.hdr_scale as f64,
-                b: 0.0082 * self.hdr_scale as f64,
+                r: (main_scene_uni.mist_color_params[0] * self.hdr_scale) as f64,
+                g: (main_scene_uni.mist_color_params[1] * self.hdr_scale) as f64,
+                b: (main_scene_uni.mist_color_params[2] * self.hdr_scale) as f64,
                 a: 1.0,
             };
             let mut mpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -953,15 +988,23 @@ impl Renderer {
             if self.dungeon_index_count > 0 {
                 mpass.set_pipeline(&self.pipelines.world_main);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
-                mpass.set_bind_group(1, &self.atlas_bg, &[]);
+                mpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
                 mpass.set_vertex_buffer(0, self.dungeon_vb.buffer.slice(..));
                 mpass.set_index_buffer(self.dungeon_ib.buffer.slice(..), wgpu::IndexFormat::Uint32);
-                mpass.draw_indexed(0..self.dungeon_index_count, 0, 0..1);
+                for chunk in &self.dungeon_chunks {
+                    if chunk_visible_from_focus(chunk, cam.focus_xz, 24.0) {
+                        mpass.draw_indexed(
+                            chunk.index_start..(chunk.index_start + chunk.index_count),
+                            0,
+                            0..1,
+                        );
+                    }
+                }
             }
 
             mpass.set_pipeline(&self.pipelines.prop_opaque_main);
             mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
-            mpass.set_bind_group(1, &self.atlas_bg, &[]);
+            mpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
             draw_instanced_mesh(&mut mpass, &self.mesh_boulder, &self.inst_boulder_buf.buffer, n_boulder);
             draw_instanced_mesh(&mut mpass, &self.mesh_cask, &self.inst_cask_buf.buffer, n_cask);
             draw_instanced_mesh(&mut mpass, &self.mesh_brazier, &self.inst_brazier_buf.buffer, n_brazier);
@@ -993,7 +1036,7 @@ impl Renderer {
             if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 {
                 mpass.set_pipeline(&self.pipelines.prop_alpha_main);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
-                mpass.set_bind_group(1, &self.atlas_bg, &[]);
+                mpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
                 draw_instanced_mesh(&mut mpass, &self.mesh_prism, &self.inst_prism_buf.buffer, n_prism);
                 draw_instanced_mesh(&mut mpass, &self.mesh_pillar, &self.inst_pillar_alpha_buf.buffer, n_pillar_al);
                 draw_instanced_mesh(&mut mpass, &self.mesh_ice_cube, &self.inst_ice_cube_buf.buffer, n_ice_cube);
@@ -1140,12 +1183,14 @@ impl Renderer {
         Ok(())
     }
 
-    /// Rebuild static 3D dungeon GPU mesh AND cached 2D XZ wall occluders ONLY when
-    /// `snap.map.tiles_rev` or map dimensions change.
+    /// Rebuild static 16×16-chunked 3D dungeon GPU mesh AND cached 2D XZ wall occluders ONLY when
+    /// `snap.map.tiles_rev`, map dimensions, `biome`, or `biome_seed` change.
     fn ensure_dungeon_cached(&mut self, snap: &WorldSnapshot) {
         if self.cached_tiles_rev == snap.map.tiles_rev
             && self.cached_map_w == snap.map.width
             && self.cached_map_h == snap.map.height
+            && self.cached_biome == snap.map.biome
+            && self.cached_biome_seed == snap.map.biome_seed
             && self.dungeon_index_count > 0
         {
             return;
@@ -1153,8 +1198,10 @@ impl Renderer {
         self.cached_tiles_rev = snap.map.tiles_rev;
         self.cached_map_w = snap.map.width;
         self.cached_map_h = snap.map.height;
+        self.cached_biome = snap.map.biome;
+        self.cached_biome_seed = snap.map.biome_seed;
 
-        mesh::build_dungeon_mesh(snap, &mut self.dungeon_cpu);
+        mesh::build_dungeon_chunks(snap, &mut self.dungeon_cpu, &mut self.dungeon_chunks);
         let _ = self
             .dungeon_vb
             .upload(&self.device, &self.queue, &self.dungeon_cpu.vertices);
@@ -1163,6 +1210,53 @@ impl Renderer {
                 .upload(&self.device, &self.queue, &self.dungeon_cpu.indices);
 
         self.lighting.rebuild_wall_occluders(snap);
+    }
+
+    /// Upload the per-tile `R8Unorm` Fog-of-War discovery mask texture ONLY when map dimensions,
+    /// `tiles_rev`, or room discovery bitmask changes (zero per-frame GPU texture churn!).
+    fn ensure_fow_cached(&mut self, snap: &WorldSnapshot) {
+        let sig = fow_discovery_signature(snap);
+        if self.cached_fow_sig == sig {
+            return;
+        }
+        self.cached_fow_sig = sig;
+
+        let w = (snap.map.width as u32).max(1);
+        let h = (snap.map.height as u32).max(1);
+        if self.fow.width != w || self.fow.height != h {
+            self.fow = create_fow_target(
+                &self.device,
+                &self.queue,
+                w,
+                h,
+                &self.atlas_view,
+                &self.nearest_sampler,
+                &self.linear_sampler,
+                &self.pipelines.dual_tex_bgl,
+            );
+        }
+        build_fow_mask(snap, &mut self.fow_cpu);
+        if self.fow_cpu.len() == (w * h) as usize {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.fow.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.fow_cpu,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 }
 
@@ -1174,8 +1268,9 @@ mod tests {
     use crate::lighting::{compute_light_cap_fade, room_mood_for};
     use crate::pipelines::{CharModel, KawaseUniform, PostUniform};
     use gaem_proto::{
-        Element, EnemyKind, EnemySnapshot, GamePhase, PlayerSnapshot, PropKind, PropSnapshot,
-        RobeColor, RoomInfo, RoomKind, TileKind, TileMapSnapshot, TileOverlayKind, WizardHat,
+        BiomeKind, Element, EnemyKind, EnemySnapshot, GamePhase, PlayerSnapshot, PropKind,
+        PropSnapshot, RobeColor, RoomInfo, RoomKind, SpawnTelegraph, TileKind, TileMapSnapshot,
+        TileOverlayKind, WizardHat,
     };
     use glam::Vec2;
 
@@ -1382,7 +1477,7 @@ mod tests {
     #[test]
     fn uniform_and_vertex_layouts_match_webgl2_limits() {
         assert_eq!(std::mem::size_of::<GpuLight3D>(), 32);
-        assert_eq!(std::mem::size_of::<Scene3DUniform>(), 896);
+        assert_eq!(std::mem::size_of::<Scene3DUniform>(), 960);
         assert_eq!(std::mem::size_of::<Scene3DUniform>() % 16, 0);
         assert!(std::mem::size_of::<Scene3DUniform>() <= 16384);
         assert_eq!(std::mem::size_of::<PostUniform>(), 32);
@@ -1608,6 +1703,8 @@ mod tests {
                     label: "Test".into(),
                 }],
                 active_room_id: 0,
+                biome: BiomeKind::HighlandRuins,
+                biome_seed: 42,
             },
             players: vec![],
             enemies: vec![],
@@ -1615,6 +1712,7 @@ mod tests {
             projectiles: vec![],
             beams: vec![],
             singularities: vec![],
+            spawn_telegraphs: vec![],
             floating_texts: vec![],
             events: vec![],
             summon_progress: 0.0,
@@ -1752,6 +1850,8 @@ mod tests {
                     label: "Hub".into(),
                 }],
                 active_room_id: 0,
+                biome: BiomeKind::HighlandRuins,
+                biome_seed: 42,
             },
             players: vec![PlayerSnapshot {
                 id: 1,
@@ -1900,6 +2000,7 @@ mod tests {
             projectiles: vec![],
             beams: vec![],
             singularities: vec![],
+            spawn_telegraphs: vec![],
             floating_texts: vec![],
             events: vec![],
             summon_progress: 0.0,
@@ -2005,6 +2106,8 @@ mod tests {
                     label: "Hub".into(),
                 }],
                 active_room_id: 0,
+                biome: BiomeKind::HighlandRuins,
+                biome_seed: 42,
             },
             players: vec![PlayerSnapshot {
                 id: 1,
@@ -2067,6 +2170,7 @@ mod tests {
             projectiles: vec![],
             beams: vec![],
             singularities: vec![],
+            spawn_telegraphs: vec![],
             floating_texts: vec![],
             events: vec![],
             summon_progress: 0.0,
@@ -2118,5 +2222,181 @@ mod tests {
         assert!(twist.abs() <= 100.5_f32.to_radians(), "owl-neck twist exceeded ±100°: {twist}");
         // Emerald heal glow emitted
         assert!(fl.glow_insts.iter().any(|g| g.color_alpha[1] > 0.9 && g.color_alpha[0] < 0.35));
+    }
+
+    #[test]
+    fn v3_biomes_chunk_culling_fow_mask_and_spawn_telegraphs() {
+        // 1. Validate all 4 biomes build outward-CCW chunked meshes + lower outdoor perimeter walls
+        let mut tiles = vec![TileKind::Void; 12 * 12];
+        for y in 1..11 {
+            for x in 1..11 {
+                tiles[y * 12 + x] = if x == 1 || x == 10 || y == 1 || y == 10 {
+                    TileKind::Wall
+                } else {
+                    TileKind::Floor
+                };
+            }
+        }
+        tiles[5 * 12 + 5] = TileKind::Water;
+        let base_snap = |biome: BiomeKind| WorldSnapshot {
+            tick: 1,
+            time: 1.0,
+            friendly_fire: true,
+            phase: GamePhase::Hub,
+            map: TileMapSnapshot {
+                width: 12,
+                height: 12,
+                tiles_rev: 1,
+                tiles: tiles.clone(),
+                overlays: vec![TileOverlayKind::None; 12 * 12],
+                rooms: vec![RoomInfo {
+                    id: 0,
+                    kind: RoomKind::Hub,
+                    x: 1,
+                    y: 1,
+                    w: 10,
+                    h: 10,
+                    discovered: true,
+                    cleared: true,
+                    label: "Moonlit Camp".into(),
+                }],
+                active_room_id: 0,
+                biome,
+                biome_seed: 1337,
+            },
+            players: vec![],
+            enemies: vec![],
+            props: vec![],
+            projectiles: vec![],
+            beams: vec![],
+            singularities: vec![],
+            spawn_telegraphs: vec![],
+            floating_texts: vec![],
+            events: vec![],
+            summon_progress: 0.0,
+            players_on_summon: 0,
+            hitstop_secs: 0.0,
+            shake_intensity: 0.0,
+        };
+
+        let mut max_y_highland = 0.0_f32;
+        let mut max_y_crypt = 0.0_f32;
+        for biome in [
+            BiomeKind::HighlandRuins,
+            BiomeKind::AutumnSanctuary,
+            BiomeKind::MidnightCrypt,
+            BiomeKind::ObsidianCitadel,
+        ] {
+            let s = base_snap(biome);
+            let mut m = CpuMesh::new();
+            let mut chunks = Vec::new();
+            mesh::build_dungeon_chunks(&s, &mut m, &mut chunks);
+            models::assert_mesh_valid(biome.display_name(), &m);
+            assert!(!chunks.is_empty());
+            let my = m.vertices.iter().map(|v| v.pos[1]).fold(0.0_f32, f32::max);
+            if biome == BiomeKind::HighlandRuins {
+                max_y_highland = my;
+            } else if biome == BiomeKind::MidnightCrypt {
+                max_y_crypt = my;
+            }
+            let prof = crate::lighting::biome_visual_profile(biome, 1337);
+            assert_eq!(prof.is_outdoor, biome.is_outdoor());
+            if biome.is_outdoor() {
+                assert!(prof.sun_strength >= 0.65);
+            }
+        }
+        assert!(
+            max_y_highland < 1.0 && max_y_crypt > 1.5,
+            "expected outdoor perimeter parapets (<1.0) vs indoor walls (>1.5), got {max_y_highland} vs {max_y_crypt}"
+        );
+
+        // 2. Spacious 120×90 map splits into 16×16 chunks & culls >70% outside focus radius
+        let big_w = 120usize;
+        let big_h = 90usize;
+        let mut big_tiles = vec![TileKind::Floor; big_w * big_h];
+        for x in 0..big_w {
+            big_tiles[x] = TileKind::Wall;
+            big_tiles[(big_h - 1) * big_w + x] = TileKind::Wall;
+        }
+        let mut big_snap = base_snap(BiomeKind::AutumnSanctuary);
+        big_snap.map.width = big_w as u16;
+        big_snap.map.height = big_h as u16;
+        big_snap.map.tiles = big_tiles;
+        big_snap.map.overlays = vec![TileOverlayKind::None; big_w * big_h];
+        big_snap.map.rooms = vec![
+            RoomInfo {
+                id: 0,
+                kind: RoomKind::Hub,
+                x: 2,
+                y: 2,
+                w: 18,
+                h: 12,
+                discovered: true,
+                cleared: true,
+                label: "Vestibule".into(),
+            },
+            RoomInfo {
+                id: 1,
+                kind: RoomKind::Combat,
+                x: 26,
+                y: 2,
+                w: 18,
+                h: 12,
+                discovered: false,
+                cleared: false,
+                label: "Hidden Courtyard".into(),
+            },
+        ];
+        big_snap.spawn_telegraphs = vec![
+            SpawnTelegraph { x: 10.0, y: 8.0, progress: 0.65, is_boss: false },
+            SpawnTelegraph { x: 14.0, y: 8.0, progress: 0.80, is_boss: true },
+        ];
+
+        let mut big_mesh = CpuMesh::new();
+        let mut big_chunks = Vec::new();
+        mesh::build_dungeon_chunks(&big_snap, &mut big_mesh, &mut big_chunks);
+        assert!(big_chunks.len() >= 40, "expected >=40 chunks on 120x90 map, got {}", big_chunks.len());
+        let visible_chunks = big_chunks
+            .iter()
+            .filter(|c| chunk_visible_from_focus(c, Vec2::new(10.0, 8.0), 24.0))
+            .count();
+        assert!(visible_chunks > 0 && visible_chunks * 4 < big_chunks.len());
+
+        // 3. Per-tile Fog-of-War discovery mask reveals discovered room (`255`) and shrouds undiscovered interior (`0`)
+        let mut fow_mask = Vec::new();
+        build_fow_mask(&big_snap, &mut fow_mask);
+        assert_eq!(fow_mask.len(), big_w * big_h);
+        assert_eq!(fow_mask[8 * big_w + 10], 255); // inside discovered Vestibule
+        assert_eq!(fow_mask[8 * big_w + 35], 0); // deep inside undiscovered Courtyard -> strictly shrouded!
+
+        // 4. Spawn telegraphs emit portal rings, glow halos, particles & dynamic point lights!
+        let mut camera = CameraState::new();
+        let mut particles = ParticleSystem::new();
+        let mut fl = FrameLists::new();
+        let mut lighting = crate::lighting::LightingState::new();
+        let cam = camera.update_3d(&big_snap, None, &particles, 1.0, 0.016, 16.0 / 9.0, 640.0, 360.0);
+        // Step ambient particle timer past 0.033s so telegraph sparks emit
+        particles.update(&big_snap, Vec2::new(11.0, 8.0), 0.04);
+        assert!(!particles.particles.is_empty());
+
+        fl.build_scene_3d(&big_snap, &particles, cam.cam_pos, cam.cam_fwd, Vec2::new(11.0, 8.0), 1.0, 0.016);
+        assert!(fl.bb_blend.len() >= 6); // rings + vertical beams for 2 telegraphs
+        assert!(fl.glow_insts.len() >= 4);
+
+        let (uni, _) = lighting.build_scene_uniforms(
+            &big_snap,
+            cam.cam_pos,
+            cam.cam_fwd,
+            Vec2::new(11.0, 8.0),
+            cam.snapped_main_vp,
+            cam.snapped_refl_vp,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            0.016,
+        );
+        assert!(uni.counts_flags[0] as usize >= 2); // dynamic lights for both telegraphs
+        assert_eq!(uni.mist_color_params[3], 1.0); // FoW mist enabled while undiscovered rooms exist
     }
 }

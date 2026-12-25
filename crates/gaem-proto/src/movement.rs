@@ -473,6 +473,8 @@ mod tests {
             width,
             height,
             tiles_rev: 1,
+            biome: crate::BiomeKind::default(),
+            biome_seed: 0,
             tiles,
             overlays: vec![overlay; total],
             rooms: vec![],

@@ -35,11 +35,19 @@ pub struct GpuLight3D {
 pub struct Scene3DUniform {
     pub view_proj: [[f32; 4]; 4],
     pub camera_pos_time: [f32; 4],
-    /// `rgb` = linear Midnight Crypt ambient, `w` = `hdr_scale` (1.0 on f16, 0.25 on sRGB fallback).
+    /// `rgb` = linear biome ambient, `w` = `hdr_scale` (1.0 on f16, 0.25 on sRGB fallback).
     pub ambient_hdr: [f32; 4],
     /// `xyz` = unit camera forward vector, `w` = `inv_hdr_scale` (1.0 on f16, 4.0 on sRGB fallback).
     pub cam_fwd_inv_hdr: [f32; 4],
     pub counts_flags: [f32; 4],
+    /// `xyz` = unit directional sun/moon light direction, `w` = directional strength.
+    pub sun_dir_strength: [f32; 4],
+    /// `rgb` = linear directional sun/moon color, `w` = `outdoor_flag` (> 0.5).
+    pub sun_color_mist: [f32; 4],
+    /// `rgb` = linear biome atmospheric mist/clear color, `w` = `fow_mist_enabled` (> 0.5).
+    pub mist_color_params: [f32; 4],
+    /// `xy` = `1.0 / map_size`, `zw` = `map_size` (for Fog-of-War discovery mask UV).
+    pub map_inv_size: [f32; 4],
     pub lights: [GpuLight3D; MAX_LIGHTS],
     pub occluders: [[f32; 4]; MAX_OCCLUDERS],
 }
@@ -673,7 +681,7 @@ impl Pipelines {
             |label: &str, target_fmt: wgpu::TextureFormat, front_face: wgpu::FrontFace| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
-                    layout: Some(&single_tex_pl_layout),
+                    layout: Some(&dual_tex_pl_layout),
                     vertex: wgpu::VertexState {
                         module: &world_shader,
                         entry_point: Some("vs_static"),
@@ -719,7 +727,7 @@ impl Pipelines {
             };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&single_tex_pl_layout),
+                layout: Some(&dual_tex_pl_layout),
                 vertex: wgpu::VertexState {
                     module: &world_shader,
                     entry_point: Some("vs_prop"),

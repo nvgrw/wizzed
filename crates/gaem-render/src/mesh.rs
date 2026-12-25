@@ -10,13 +10,106 @@
 
 use crate::atlas::SpriteId;
 use bytemuck::{Pod, Zeroable};
-use gaem_proto::{RoomKind, TileKind, WorldSnapshot};
-use glam::Vec3;
+use gaem_proto::{BiomeKind, RoomKind, TileKind, WorldSnapshot};
+use glam::{Vec2, Vec3};
 
+pub const CHUNK_SIZE: i32 = 16;
 pub const WALL_HEIGHT: f32 = 1.65;
 pub const WATER_Y: f32 = -0.12;
 pub const WATER_FLOOR_Y: f32 = -0.24;
 pub const PIT_DEPTH: f32 = -2.2;
+
+/// 16×16-tile static geometry chunk index range + world XZ AABB for fast frustum/radius culling.
+#[derive(Debug, Clone, Copy)]
+pub struct DungeonChunk {
+    pub min_x: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_z: f32,
+    pub index_start: u32,
+    pub index_count: u32,
+}
+
+/// Fast AABB-to-circle visibility check around the active camera focus point (`cull_radius` in tiles).
+#[inline]
+pub fn chunk_visible_from_focus(chunk: &DungeonChunk, focus_xz: Vec2, cull_radius: f32) -> bool {
+    let cx = focus_xz.x.clamp(chunk.min_x, chunk.max_x);
+    let cz = focus_xz.y.clamp(chunk.min_z, chunk.max_z);
+    let dx = focus_xz.x - cx;
+    let dz = focus_xz.y - cz;
+    dx * dx + dz * dz <= cull_radius * cull_radius
+}
+
+#[derive(Clone, Copy)]
+struct BiomeMeshPalette {
+    floor_tint: [f32; 3],
+    floor_edge_tint: [f32; 3],
+    wall_tint: [f32; 3],
+    water_bed: [f32; 3],
+    curb_tint: [f32; 3],
+    perimeter_wall_h: f32,
+    interior_wall_h: f32,
+    outdoor: bool,
+}
+
+#[inline]
+fn tint_col(c: [f32; 4], m: [f32; 3]) -> [f32; 4] {
+    [
+        (c[0] * m[0]).clamp(0.0, 1.35),
+        (c[1] * m[1]).clamp(0.0, 1.35),
+        (c[2] * m[2]).clamp(0.0, 1.35),
+        c[3],
+    ]
+}
+
+fn biome_mesh_palette(biome: BiomeKind, biome_seed: u32) -> BiomeMeshPalette {
+    let jitter = ((((biome_seed.wrapping_mul(2654435761)) >> 16) & 0xFF) as f32 / 255.0 - 0.5) * 0.08;
+    match biome {
+        BiomeKind::HighlandRuins => BiomeMeshPalette {
+            // Lush moonlit mossy flagstones + emerald grass edges + low weathered mossy parapets
+            floor_tint: [0.68 + jitter * 0.4, 0.94, 0.80 - jitter * 0.3],
+            floor_edge_tint: [0.46 + jitter * 0.3, 0.88, 0.58],
+            wall_tint: [0.76, 0.94, 0.84],
+            water_bed: [0.22, 0.58, 0.78],
+            curb_tint: [0.78, 0.94, 0.84],
+            perimeter_wall_h: 0.76,
+            interior_wall_h: 1.28,
+            outdoor: true,
+        },
+        BiomeKind::AutumnSanctuary => BiomeMeshPalette {
+            // Warm sunlit golden-ochre sandstone courtyards + terracotta autumn foliage borders
+            floor_tint: [1.12 + jitter * 0.4, 0.94, 0.72],
+            floor_edge_tint: [1.14, 0.68 + jitter * 0.5, 0.42],
+            wall_tint: [1.10, 0.88, 0.66],
+            water_bed: [0.28, 0.66, 0.72],
+            curb_tint: [1.10, 0.90, 0.70],
+            perimeter_wall_h: 0.78,
+            interior_wall_h: 1.32,
+            outdoor: true,
+        },
+        BiomeKind::MidnightCrypt => BiomeMeshPalette {
+            floor_tint: [1.0, 1.0, 1.0],
+            floor_edge_tint: [1.0, 1.0, 1.0],
+            wall_tint: [1.0, 1.0, 1.0],
+            water_bed: [0.22, 0.34, 0.48],
+            curb_tint: [1.0, 1.0, 1.0],
+            perimeter_wall_h: WALL_HEIGHT,
+            interior_wall_h: WALL_HEIGHT,
+            outdoor: false,
+        },
+        BiomeKind::ObsidianCitadel => BiomeMeshPalette {
+            // Charred volcanic obsidian slabs with warm ember-violet trim
+            floor_tint: [0.70 + jitter * 0.3, 0.58, 0.76],
+            floor_edge_tint: [0.92, 0.52, 0.56],
+            wall_tint: [0.68, 0.58, 0.74],
+            water_bed: [0.46, 0.22, 0.34],
+            curb_tint: [0.84, 0.62, 0.72],
+            perimeter_wall_h: 1.68,
+            interior_wall_h: 1.68,
+            outdoor: false,
+        },
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -245,21 +338,28 @@ impl Default for CpuMesh {
     }
 }
 
-/// Build the cached static 3D gothic dungeon mesh for `snap.map` (rebuilt ONLY when `tiles_rev` changes!).
-/// Includes:
-/// - Tall 3-tier ornate 3D Carved Stone Columns (`Y = 0..2.25`) for isolated 1x1 pillars
-/// - 3D Gothic Stone Archways + keystones spanning doorways & portcullises
-/// - Context-aware crimson runner carpets, beveled wall flagstones, mossy water curbs,
-///   ossuary bone mosaics & arcane puzzle conduits
-/// - Aqueduct stone bridge parapets spanning water basins
-/// - Draped gothic wall banners, wall-edge stone sarcophagi, corner rubble & tiny glowing wax candles
+/// Build the cached static 3D dungeon mesh as a single flat mesh (wrapper over `build_dungeon_chunks`).
 pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
+    let mut chunks = Vec::new();
+    build_dungeon_chunks(snap, out, &mut chunks);
+}
+
+/// Build the cached static 3D biome-tinted dungeon mesh partitioned into `16×16`-tile chunks
+/// (rebuilt ONLY when `tiles_rev`, map size, `biome`, or `biome_seed` change!).
+pub fn build_dungeon_chunks(
+    snap: &WorldSnapshot,
+    out: &mut CpuMesh,
+    chunks: &mut Vec<DungeonChunk>,
+) {
     out.clear();
+    chunks.clear();
     let w = snap.map.width as i32;
     let h = snap.map.height as i32;
     if w <= 0 || h <= 0 || snap.map.tiles.len() != (w * h) as usize {
         return;
     }
+
+    let pal = biome_mesh_palette(snap.map.biome, snap.map.biome_seed);
 
     let tile_at = |tx: i32, ty: i32| -> TileKind {
         if tx < 0 || ty < 0 || tx >= w || ty >= h {
@@ -294,6 +394,26 @@ pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
         (open_n + open_s + open_e + open_w) >= 3
     };
 
+    let wall_height_at = |tx: i32, ty: i32, tile: TileKind| -> f32 {
+        if tile == TileKind::PortcullisClosed {
+            return 1.42;
+        }
+        if !pal.outdoor {
+            return pal.interior_wall_h;
+        }
+        // In outdoor biomes, perimeter walls bordering Void become low mossy/sandstone ruined parapets!
+        let touches_void = tile_at(tx - 1, ty) == TileKind::Void
+            || tile_at(tx + 1, ty) == TileKind::Void
+            || tile_at(tx, ty - 1) == TileKind::Void
+            || tile_at(tx, ty + 1) == TileKind::Void;
+        if touches_void {
+            let h_var = (((tx.wrapping_mul(37) ^ ty.wrapping_mul(73)) as u32) & 3) as f32 * 0.04;
+            pal.perimeter_wall_h + h_var
+        } else {
+            pal.interior_wall_h
+        }
+    };
+
     let room_for = |tx: i32, ty: i32| -> Option<&gaem_proto::RoomInfo> {
         snap.map.rooms.iter().find(|r| {
             tx >= r.x as i32
@@ -324,625 +444,688 @@ pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
         wall_uv[3],
     ];
 
-    for ty in 0..h {
-        for tx in 0..w {
-            let tile = tile_at(tx, ty);
-            if tile == TileKind::Void {
-                continue;
-            }
-            let x0 = tx as f32;
-            let x1 = x0 + 1.0;
-            let z0 = ty as f32;
-            let z1 = z0 + 1.0;
-            let room_opt = room_for(tx, ty);
-            let room_kind = room_opt.map(|r| r.kind);
+    let chunks_x = (w + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    let chunks_y = (h + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    chunks.reserve((chunks_x * chunks_y) as usize);
 
-            // 1. Ornate 3-tier Carved 3D Gothic Stone Column for isolated 1x1 pillars!
-            if is_isolated_pillar(tx, ty) {
-                // Ground floor pad beneath plinth so column base sits seamlessly on stone
-                let base_ao = [0.64, 0.62, 0.72, 0.0];
-                out.push_quad(
-                    [x0, 0.0, z0],
-                    [x1, 0.0, z0],
-                    [x1, 0.0, z1],
-                    [x0, 0.0, z1],
-                    [0.0, 1.0, 0.0],
-                    trim_uv,
-                    base_ao,
-                    base_ao,
-                    base_ao,
-                    base_ao,
-                );
-                // Tier 1: Stepped stone plinth base (Y = 0.0..0.28)
-                out.push_box(
-                    x0 + 0.04,
-                    x1 - 0.04,
-                    0.0,
-                    0.28,
-                    z0 + 0.04,
-                    z1 - 0.04,
-                    trim_uv,
-                    brick_uv,
-                    [0.98, 0.96, 1.04, 0.0],
-                    [0.92, 0.90, 0.98, 0.0],
-                    [0.54, 0.52, 0.62, 0.0],
-                );
-                // Tier 2: Fluted carved column shaft (Y = 0.28..1.94)
-                out.push_box(
-                    x0 + 0.16,
-                    x1 - 0.16,
-                    0.28,
-                    1.94,
-                    z0 + 0.16,
-                    z1 - 0.16,
-                    wall_top_uv,
-                    pillar_uv,
-                    [1.0, 0.98, 1.06, 0.0],
-                    [1.04, 1.02, 1.08, 0.04],
-                    [0.68, 0.66, 0.76, 0.0],
-                );
-                // Tier 3: Wide overhanging carved gothic capital (Y = 1.94..2.26)
-                out.push_box(
-                    x0 + 0.01,
-                    x1 - 0.01,
-                    1.94,
-                    2.26,
-                    z0 + 0.01,
-                    z1 - 0.01,
-                    trim_uv,
-                    pillar_uv,
-                    [1.12, 1.08, 1.14, 0.04],
-                    [1.06, 1.02, 1.08, 0.02],
-                    [0.72, 0.68, 0.80, 0.0],
-                );
-                continue;
-            }
+    for cy in 0..chunks_y {
+        for cx in 0..chunks_x {
+            let tx0 = cx * CHUNK_SIZE;
+            let ty0 = cy * CHUNK_SIZE;
+            let tx1 = (tx0 + CHUNK_SIZE).min(w);
+            let ty1 = (ty0 + CHUNK_SIZE).min(h);
+            let index_start = out.indices.len() as u32;
 
-            // 2. Solid walls, cracked secret walls, closed portcullises
-            if is_wall_block(tile) {
-                let (top_uv, side_uv, em) = match tile {
-                    TileKind::CrackedWall => (cracked_uv, cracked_uv, 0.36),
-                    TileKind::PortcullisClosed => (portcullis_uv, portcullis_uv, 0.0),
-                    _ => (wall_top_uv, brick_uv, 0.0),
-                };
-                let wh = if tile == TileKind::PortcullisClosed {
-                    1.42
-                } else {
-                    WALL_HEIGHT
-                };
+            for ty in ty0..ty1 {
+                for tx in tx0..tx1 {
+                    let tile = tile_at(tx, ty);
+                    if tile == TileKind::Void {
+                        continue;
+                    }
+                    let x0 = tx as f32;
+                    let x1 = x0 + 1.0;
+                    let z0 = ty as f32;
+                    let z1 = z0 + 1.0;
+                    let room_opt = room_for(tx, ty);
+                    let room_kind = room_opt.map(|r| r.kind);
 
-                // Top cap (Y = wh)
-                let top_c = [1.06, 1.04, 1.10, em];
-                out.push_quad(
-                    [x0, wh, z0],
-                    [x1, wh, z0],
-                    [x1, wh, z1],
-                    [x0, wh, z1],
-                    [0.0, 1.0, 0.0],
-                    top_uv,
-                    top_c,
-                    top_c,
-                    top_c,
-                    top_c,
-                );
-
-                // Neighbor check: skip hidden shared interior faces between full solid walls
-                let hides_face = |nt: TileKind, ntx: i32, nty: i32| -> bool {
-                    matches!(nt, TileKind::Wall | TileKind::CrackedWall)
-                        && tile != TileKind::PortcullisClosed
-                        && !is_isolated_pillar(ntx, nty)
-                };
-
-                // South front face (+Z, facing camera!) with grounded floor-edge vertex AO
-                let south_exposed = !hides_face(tile_at(tx, ty + 1), tx, ty + 1);
-                if south_exposed {
-                    let hi = [1.02, 1.00, 1.06, em];
-                    let lo = [0.56, 0.54, 0.64, em * 0.7];
-                    out.push_quad(
-                        [x0, wh, z1],
-                        [x1, wh, z1],
-                        [x1, 0.0, z1],
-                        [x0, 0.0, z1],
-                        [0.0, 0.0, 1.0],
-                        side_uv,
-                        hi,
-                        hi,
-                        lo,
-                        lo,
-                    );
-
-                    // Draped gothic wall tapestries / banners on select south-facing interior walls!
-                    let south_t = tile_at(tx, ty + 1);
-                    if tile == TileKind::Wall
-                        && south_t == TileKind::Floor
-                        && is_wall_block(tile_at(tx - 1, ty))
-                        && is_wall_block(tile_at(tx + 1, ty))
-                        && ((tx.wrapping_mul(31) ^ ty.wrapping_mul(17)).rem_euclid(5) == 0)
-                    {
-                        let south_room = room_for(tx, ty + 1).map(|r| r.kind);
-                        let b_uv = match south_room {
-                            Some(RoomKind::Puzzle | RoomKind::RelicSide | RoomKind::SecretRoom) => {
-                                banner_vio_uv
-                            }
-                            _ => banner_red_uv,
-                        };
-                        let b_hi = [1.05, 1.02, 1.05, 0.08];
-                        let b_lo = [0.76, 0.72, 0.80, 0.04];
+                    // 1. Ornate 3-tier Carved 3D Stone Column for isolated 1x1 pillars!
+                    if is_isolated_pillar(tx, ty) {
+                        let base_ao = tint_col([0.64, 0.62, 0.72, 0.0], pal.floor_tint);
                         out.push_quad(
-                            [x0 + 0.14, 1.48, z1 + 0.035],
-                            [x1 - 0.14, 1.48, z1 + 0.035],
-                            [x1 - 0.14, 0.34, z1 + 0.035],
-                            [x0 + 0.14, 0.34, z1 + 0.035],
-                            [0.0, 0.0, 1.0],
-                            b_uv,
-                            b_hi,
-                            b_hi,
-                            b_lo,
-                            b_lo,
+                            [x0, 0.0, z0],
+                            [x1, 0.0, z0],
+                            [x1, 0.0, z1],
+                            [x0, 0.0, z1],
+                            [0.0, 1.0, 0.0],
+                            trim_uv,
+                            base_ao,
+                            base_ao,
+                            base_ao,
+                            base_ao,
                         );
-                    }
-                }
-
-                // North back face (-Z)
-                if !hides_face(tile_at(tx, ty - 1), tx, ty - 1) {
-                    let hi = [0.76, 0.74, 0.84, em];
-                    let lo = [0.46, 0.44, 0.54, em * 0.7];
-                    out.push_quad(
-                        [x1, wh, z0],
-                        [x0, wh, z0],
-                        [x0, 0.0, z0],
-                        [x1, 0.0, z0],
-                        [0.0, 0.0, -1.0],
-                        side_uv,
-                        hi,
-                        hi,
-                        lo,
-                        lo,
-                    );
-                }
-
-                // East side face (+X)
-                if !hides_face(tile_at(tx + 1, ty), tx + 1, ty) {
-                    let hi = [0.84, 0.82, 0.92, em];
-                    let lo = [0.50, 0.48, 0.58, em * 0.7];
-                    out.push_quad(
-                        [x1, wh, z1],
-                        [x1, wh, z0],
-                        [x1, 0.0, z0],
-                        [x1, 0.0, z1],
-                        [1.0, 0.0, 0.0],
-                        side_uv,
-                        hi,
-                        hi,
-                        lo,
-                        lo,
-                    );
-                }
-
-                // West side face (-X)
-                if !hides_face(tile_at(tx - 1, ty), tx - 1, ty) {
-                    let hi = [0.90, 0.88, 0.98, em];
-                    let lo = [0.54, 0.52, 0.62, em * 0.7];
-                    out.push_quad(
-                        [x0, wh, z0],
-                        [x0, wh, z1],
-                        [x0, 0.0, z1],
-                        [x0, 0.0, z0],
-                        [-1.0, 0.0, 0.0],
-                        side_uv,
-                        hi,
-                        hi,
-                        lo,
-                        lo,
-                    );
-                }
-
-                // Closed portcullises still wear an ornate overhead gothic stone archway!
-                if tile == TileKind::PortcullisClosed {
-                    let wn = is_wall_block(tile_at(tx, ty - 1));
-                    let ws = is_wall_block(tile_at(tx, ty + 1));
-                    let ww = is_wall_block(tile_at(tx - 1, ty));
-                    let we = is_wall_block(tile_at(tx + 1, ty));
-                    let dn = is_door_tile(tile_at(tx, ty - 1));
-                    let ds = is_door_tile(tile_at(tx, ty + 1));
-                    emit_door_archway(out, tx, ty, wn, ws, ww, we, dn || ds || (wn && ws), trim_uv, pillar_uv, brick_uv);
-                }
-                continue;
-            }
-
-            if tile == TileKind::Pit {
-                let abyss = [0.06, 0.05, 0.10, 0.0];
-                out.push_quad(
-                    [x0, PIT_DEPTH, z0],
-                    [x1, PIT_DEPTH, z0],
-                    [x1, PIT_DEPTH, z1],
-                    [x0, PIT_DEPTH, z1],
-                    [0.0, 1.0, 0.0],
-                    pit_uv,
-                    abyss,
-                    abyss,
-                    abyss,
-                    abyss,
-                );
-                let rim = [0.68, 0.64, 0.78, 0.0];
-                let deep = [0.06, 0.05, 0.10, 0.0];
-                if tile_at(tx, ty - 1) != TileKind::Pit {
-                    out.push_quad(
-                        [x0, 0.0, z0],
-                        [x1, 0.0, z0],
-                        [x1, PIT_DEPTH, z0],
-                        [x0, PIT_DEPTH, z0],
-                        [0.0, 0.0, 1.0],
-                        brick_uv,
-                        rim,
-                        rim,
-                        deep,
-                        deep,
-                    );
-                }
-                if tile_at(tx, ty + 1) != TileKind::Pit {
-                    out.push_quad(
-                        [x1, 0.0, z1],
-                        [x0, 0.0, z1],
-                        [x0, PIT_DEPTH, z1],
-                        [x1, PIT_DEPTH, z1],
-                        [0.0, 0.0, -1.0],
-                        brick_uv,
-                        rim,
-                        rim,
-                        deep,
-                        deep,
-                    );
-                }
-                if tile_at(tx - 1, ty) != TileKind::Pit {
-                    out.push_quad(
-                        [x0, 0.0, z1],
-                        [x0, 0.0, z0],
-                        [x0, PIT_DEPTH, z0],
-                        [x0, PIT_DEPTH, z1],
-                        [1.0, 0.0, 0.0],
-                        brick_uv,
-                        rim,
-                        rim,
-                        deep,
-                        deep,
-                    );
-                }
-                if tile_at(tx + 1, ty) != TileKind::Pit {
-                    out.push_quad(
-                        [x1, 0.0, z0],
-                        [x1, 0.0, z1],
-                        [x1, PIT_DEPTH, z1],
-                        [x1, PIT_DEPTH, z0],
-                        [-1.0, 0.0, 0.0],
-                        brick_uv,
-                        rim,
-                        rim,
-                        deep,
-                        deep,
-                    );
-                }
-                continue;
-            }
-
-            if tile == TileKind::Water {
-                let bed = [0.22, 0.34, 0.48, 0.0];
-                out.push_quad(
-                    [x0, WATER_FLOOR_Y, z0],
-                    [x1, WATER_FLOOR_Y, z0],
-                    [x1, WATER_FLOOR_Y, z1],
-                    [x0, WATER_FLOOR_Y, z1],
-                    [0.0, 1.0, 0.0],
-                    water_uv,
-                    bed,
-                    bed,
-                    bed,
-                    bed,
-                );
-                let curb_hi = [0.74, 0.72, 0.86, 0.0];
-                let curb_lo = [0.34, 0.38, 0.52, 0.0];
-                if tile_at(tx, ty - 1) != TileKind::Water {
-                    out.push_quad(
-                        [x0, 0.0, z0],
-                        [x1, 0.0, z0],
-                        [x1, WATER_FLOOR_Y, z0],
-                        [x0, WATER_FLOOR_Y, z0],
-                        [0.0, 0.0, 1.0],
-                        brick_uv,
-                        curb_hi,
-                        curb_hi,
-                        curb_lo,
-                        curb_lo,
-                    );
-                }
-                if tile_at(tx, ty + 1) != TileKind::Water {
-                    out.push_quad(
-                        [x1, 0.0, z1],
-                        [x0, 0.0, z1],
-                        [x0, WATER_FLOOR_Y, z1],
-                        [x1, WATER_FLOOR_Y, z1],
-                        [0.0, 0.0, -1.0],
-                        brick_uv,
-                        curb_hi,
-                        curb_hi,
-                        curb_lo,
-                        curb_lo,
-                    );
-                }
-                if tile_at(tx - 1, ty) != TileKind::Water {
-                    out.push_quad(
-                        [x0, 0.0, z1],
-                        [x0, 0.0, z0],
-                        [x0, WATER_FLOOR_Y, z0],
-                        [x0, WATER_FLOOR_Y, z1],
-                        [1.0, 0.0, 0.0],
-                        brick_uv,
-                        curb_hi,
-                        curb_hi,
-                        curb_lo,
-                        curb_lo,
-                    );
-                }
-                if tile_at(tx + 1, ty) != TileKind::Water {
-                    out.push_quad(
-                        [x1, 0.0, z0],
-                        [x1, 0.0, z1],
-                        [x1, WATER_FLOOR_Y, z1],
-                        [x1, WATER_FLOOR_Y, z0],
-                        [-1.0, 0.0, 0.0],
-                        brick_uv,
-                        curb_hi,
-                        curb_hi,
-                        curb_lo,
-                        curb_lo,
-                    );
-                }
-                continue;
-            }
-
-            // 3. Context-aware Walkable Floor Tiles (Carpets, Mossy Water Edges, Flagstone Trim, Ossuary, Conduit)
-            let adj_water_n = tile_at(tx, ty - 1) == TileKind::Water;
-            let adj_water_s = tile_at(tx, ty + 1) == TileKind::Water;
-            let adj_water_e = tile_at(tx + 1, ty) == TileKind::Water;
-            let adj_water_w = tile_at(tx - 1, ty) == TileKind::Water;
-            let adj_water = adj_water_n || adj_water_s || adj_water_e || adj_water_w;
-
-            let adj_wall_n = is_wall_block(tile_at(tx, ty - 1));
-            let adj_wall_s = is_wall_block(tile_at(tx, ty + 1));
-            let adj_wall_e = is_wall_block(tile_at(tx + 1, ty));
-            let adj_wall_w = is_wall_block(tile_at(tx - 1, ty));
-            let adj_wall = adj_wall_n || adj_wall_s || adj_wall_e || adj_wall_w;
-
-            let (floor_sp, em) = match tile {
-                TileKind::Floor => {
-                    let mut chosen: Option<(SpriteId, f32)> = None;
-
-                    // Royal crimson woven carpets along room center aisles!
-                    if let Some(r) = room_opt {
-                        let rcx = r.x as i32 + (r.w as i32) / 2;
-                        let rcy = r.y as i32 + (r.h as i32) / 2;
-                        let in_inner = tx >= r.x as i32 + 2
-                            && tx <= (r.x + r.w) as i32 - 3
-                            && ty >= r.y as i32 + 2
-                            && ty <= (r.y + r.h) as i32 - 3;
-                        match r.kind {
-                            RoomKind::Hub if in_inner && !adj_water => {
-                                let on_x = (ty - rcy).abs() <= 1 && (tx - rcx).abs() <= 5;
-                                let on_y = (tx - rcx).abs() <= 1 && (ty - rcy).abs() <= 4;
-                                if on_x || on_y {
-                                    let is_end = (tx - rcx).abs() == 5 || (ty - rcy).abs() == 4;
-                                    chosen = Some((
-                                        if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
-                                        0.0,
-                                    ));
-                                }
-                            }
-                            RoomKind::BossSanctum if in_inner && !adj_water => {
-                                if (ty - rcy).abs() <= 1 || (tx - rcx).abs() <= 1 {
-                                    chosen = Some((SpriteId::CarpetMid, 0.0));
-                                }
-                            }
-                            RoomKind::Combat if in_inner && !adj_water => {
-                                if ty == rcy && (tx - rcx).abs() <= 4 {
-                                    let is_end = (tx - rcx).abs() == 4;
-                                    chosen = Some((
-                                        if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
-                                        0.0,
-                                    ));
-                                }
-                            }
-                            _ => {}
-                        }
+                        let col_h = if pal.outdoor { 1.62 } else { 1.94 };
+                        out.push_box(
+                            x0 + 0.04,
+                            x1 - 0.04,
+                            0.0,
+                            0.28,
+                            z0 + 0.04,
+                            z1 - 0.04,
+                            trim_uv,
+                            brick_uv,
+                            tint_col([0.98, 0.96, 1.04, 0.0], pal.wall_tint),
+                            tint_col([0.92, 0.90, 0.98, 0.0], pal.wall_tint),
+                            tint_col([0.54, 0.52, 0.62, 0.0], pal.wall_tint),
+                        );
+                        out.push_box(
+                            x0 + 0.16,
+                            x1 - 0.16,
+                            0.28,
+                            col_h,
+                            z0 + 0.16,
+                            z1 - 0.16,
+                            wall_top_uv,
+                            pillar_uv,
+                            tint_col([1.0, 0.98, 1.06, 0.0], pal.wall_tint),
+                            tint_col([1.04, 1.02, 1.08, 0.04], pal.wall_tint),
+                            tint_col([0.68, 0.66, 0.76, 0.0], pal.wall_tint),
+                        );
+                        out.push_box(
+                            x0 + 0.01,
+                            x1 - 0.01,
+                            col_h,
+                            col_h + 0.30,
+                            z0 + 0.01,
+                            z1 - 0.01,
+                            trim_uv,
+                            pillar_uv,
+                            tint_col([1.12, 1.08, 1.14, 0.04], pal.wall_tint),
+                            tint_col([1.06, 1.02, 1.08, 0.02], pal.wall_tint),
+                            tint_col([0.72, 0.68, 0.80, 0.0], pal.wall_tint),
+                        );
+                        continue;
                     }
 
-                    if let Some(res) = chosen {
-                        res
-                    } else if adj_water {
-                        (SpriteId::FloorMoss, 0.0)
-                    } else if adj_wall {
-                        (SpriteId::FloorTrim, 0.0)
-                    } else if room_kind == Some(RoomKind::BossSanctum) {
-                        (SpriteId::FloorOssuary, 0.0)
-                    } else if room_kind == Some(RoomKind::Puzzle) {
-                        let hval = ((tx.wrapping_mul(29) ^ ty.wrapping_mul(53)) & 3) as u32;
-                        if hval == 0 {
-                            (SpriteId::FloorConduit, 0.32)
-                        } else {
-                            (SpriteId::Floor0, 0.0)
-                        }
-                    } else {
-                        let hval = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 7) as u32;
-                        let sp = match hval {
-                            0 => SpriteId::Floor1,
-                            1 => SpriteId::Floor2,
-                            _ => SpriteId::Floor0,
+                    // 2. Solid walls, cracked secret walls, closed portcullises
+                    if is_wall_block(tile) {
+                        let (top_uv, side_uv, em) = match tile {
+                            TileKind::CrackedWall => (cracked_uv, cracked_uv, 0.36),
+                            TileKind::PortcullisClosed => (portcullis_uv, portcullis_uv, 0.0),
+                            _ => (wall_top_uv, brick_uv, 0.0),
                         };
-                        (sp, 0.0)
+                        let wh = wall_height_at(tx, ty, tile);
+                        let wtint = if tile == TileKind::CrackedWall {
+                            [1.0, 1.0, 1.0]
+                        } else {
+                            pal.wall_tint
+                        };
+
+                        // Top cap (Y = wh)
+                        let top_c = tint_col([1.06, 1.04, 1.10, em], wtint);
+                        out.push_quad(
+                            [x0, wh, z0],
+                            [x1, wh, z0],
+                            [x1, wh, z1],
+                            [x0, wh, z1],
+                            [0.0, 1.0, 0.0],
+                            top_uv,
+                            top_c,
+                            top_c,
+                            top_c,
+                            top_c,
+                        );
+
+                        // Neighbor check: hide shared face ONLY when neighbor wall is at least as tall (watertight!)
+                        let hides_face = |nt: TileKind, ntx: i32, nty: i32| -> bool {
+                            matches!(nt, TileKind::Wall | TileKind::CrackedWall)
+                                && tile != TileKind::PortcullisClosed
+                                && !is_isolated_pillar(ntx, nty)
+                                && wall_height_at(ntx, nty, nt) >= wh - 0.01
+                        };
+
+                        // South front face (+Z, facing camera!) with grounded floor-edge vertex AO
+                        let south_exposed = !hides_face(tile_at(tx, ty + 1), tx, ty + 1);
+                        if south_exposed {
+                            let hi = tint_col([1.02, 1.00, 1.06, em], wtint);
+                            let lo = tint_col([0.56, 0.54, 0.64, em * 0.7], wtint);
+                            out.push_quad(
+                                [x0, wh, z1],
+                                [x1, wh, z1],
+                                [x1, 0.0, z1],
+                                [x0, 0.0, z1],
+                                [0.0, 0.0, 1.0],
+                                side_uv,
+                                hi,
+                                hi,
+                                lo,
+                                lo,
+                            );
+
+                            // Draped gothic wall tapestries / banners on tall indoor walls only!
+                            let south_t = tile_at(tx, ty + 1);
+                            if !pal.outdoor
+                                && tile == TileKind::Wall
+                                && south_t == TileKind::Floor
+                                && is_wall_block(tile_at(tx - 1, ty))
+                                && is_wall_block(tile_at(tx + 1, ty))
+                                && ((tx.wrapping_mul(31) ^ ty.wrapping_mul(17)).rem_euclid(5) == 0)
+                            {
+                                let south_room = room_for(tx, ty + 1).map(|r| r.kind);
+                                let b_uv = match south_room {
+                                    Some(RoomKind::Puzzle | RoomKind::RelicSide | RoomKind::SecretRoom) => {
+                                        banner_vio_uv
+                                    }
+                                    _ => banner_red_uv,
+                                };
+                                let b_hi = [1.05, 1.02, 1.05, 0.08];
+                                let b_lo = [0.76, 0.72, 0.80, 0.04];
+                                out.push_quad(
+                                    [x0 + 0.14, 1.48, z1 + 0.035],
+                                    [x1 - 0.14, 1.48, z1 + 0.035],
+                                    [x1 - 0.14, 0.34, z1 + 0.035],
+                                    [x0 + 0.14, 0.34, z1 + 0.035],
+                                    [0.0, 0.0, 1.0],
+                                    b_uv,
+                                    b_hi,
+                                    b_hi,
+                                    b_lo,
+                                    b_lo,
+                                );
+                            }
+                        }
+
+                        // North back face (-Z)
+                        if !hides_face(tile_at(tx, ty - 1), tx, ty - 1) {
+                            let hi = tint_col([0.76, 0.74, 0.84, em], wtint);
+                            let lo = tint_col([0.46, 0.44, 0.54, em * 0.7], wtint);
+                            out.push_quad(
+                                [x1, wh, z0],
+                                [x0, wh, z0],
+                                [x0, 0.0, z0],
+                                [x1, 0.0, z0],
+                                [0.0, 0.0, -1.0],
+                                side_uv,
+                                hi,
+                                hi,
+                                lo,
+                                lo,
+                            );
+                        }
+
+                        // East side face (+X)
+                        if !hides_face(tile_at(tx + 1, ty), tx + 1, ty) {
+                            let hi = tint_col([0.84, 0.82, 0.92, em], wtint);
+                            let lo = tint_col([0.50, 0.48, 0.58, em * 0.7], wtint);
+                            out.push_quad(
+                                [x1, wh, z1],
+                                [x1, wh, z0],
+                                [x1, 0.0, z0],
+                                [x1, 0.0, z1],
+                                [1.0, 0.0, 0.0],
+                                side_uv,
+                                hi,
+                                hi,
+                                lo,
+                                lo,
+                            );
+                        }
+
+                        // West side face (-X)
+                        if !hides_face(tile_at(tx - 1, ty), tx - 1, ty) {
+                            let hi = tint_col([0.90, 0.88, 0.98, em], wtint);
+                            let lo = tint_col([0.54, 0.52, 0.62, em * 0.7], wtint);
+                            out.push_quad(
+                                [x0, wh, z0],
+                                [x0, wh, z1],
+                                [x0, 0.0, z1],
+                                [x0, 0.0, z0],
+                                [-1.0, 0.0, 0.0],
+                                side_uv,
+                                hi,
+                                hi,
+                                lo,
+                                lo,
+                            );
+                        }
+
+                        // Closed portcullises still wear an ornate overhead stone archway!
+                        if tile == TileKind::PortcullisClosed {
+                            let wn = is_wall_block(tile_at(tx, ty - 1));
+                            let ws = is_wall_block(tile_at(tx, ty + 1));
+                            let ww = is_wall_block(tile_at(tx - 1, ty));
+                            let we = is_wall_block(tile_at(tx + 1, ty));
+                            let dn = is_door_tile(tile_at(tx, ty - 1));
+                            let ds = is_door_tile(tile_at(tx, ty + 1));
+                            emit_door_archway(out, tx, ty, wn, ws, ww, we, dn || ds || (wn && ws), trim_uv, pillar_uv, brick_uv);
+                        }
+                        continue;
+                    }
+
+                    if tile == TileKind::Pit {
+                        let abyss = [0.06, 0.05, 0.10, 0.0];
+                        out.push_quad(
+                            [x0, PIT_DEPTH, z0],
+                            [x1, PIT_DEPTH, z0],
+                            [x1, PIT_DEPTH, z1],
+                            [x0, PIT_DEPTH, z1],
+                            [0.0, 1.0, 0.0],
+                            pit_uv,
+                            abyss,
+                            abyss,
+                            abyss,
+                            abyss,
+                        );
+                        let rim = tint_col([0.68, 0.64, 0.78, 0.0], pal.wall_tint);
+                        let deep = [0.06, 0.05, 0.10, 0.0];
+                        if tile_at(tx, ty - 1) != TileKind::Pit {
+                            out.push_quad(
+                                [x0, 0.0, z0],
+                                [x1, 0.0, z0],
+                                [x1, PIT_DEPTH, z0],
+                                [x0, PIT_DEPTH, z0],
+                                [0.0, 0.0, 1.0],
+                                brick_uv,
+                                rim,
+                                rim,
+                                deep,
+                                deep,
+                            );
+                        }
+                        if tile_at(tx, ty + 1) != TileKind::Pit {
+                            out.push_quad(
+                                [x1, 0.0, z1],
+                                [x0, 0.0, z1],
+                                [x0, PIT_DEPTH, z1],
+                                [x1, PIT_DEPTH, z1],
+                                [0.0, 0.0, -1.0],
+                                brick_uv,
+                                rim,
+                                rim,
+                                deep,
+                                deep,
+                            );
+                        }
+                        if tile_at(tx - 1, ty) != TileKind::Pit {
+                            out.push_quad(
+                                [x0, 0.0, z1],
+                                [x0, 0.0, z0],
+                                [x0, PIT_DEPTH, z0],
+                                [x0, PIT_DEPTH, z1],
+                                [1.0, 0.0, 0.0],
+                                brick_uv,
+                                rim,
+                                rim,
+                                deep,
+                                deep,
+                            );
+                        }
+                        if tile_at(tx + 1, ty) != TileKind::Pit {
+                            out.push_quad(
+                                [x1, 0.0, z0],
+                                [x1, 0.0, z1],
+                                [x1, PIT_DEPTH, z1],
+                                [x1, PIT_DEPTH, z0],
+                                [-1.0, 0.0, 0.0],
+                                brick_uv,
+                                rim,
+                                rim,
+                                deep,
+                                deep,
+                            );
+                        }
+                        continue;
+                    }
+
+                    if tile == TileKind::Water {
+                        let bed = [pal.water_bed[0], pal.water_bed[1], pal.water_bed[2], 0.0];
+                        out.push_quad(
+                            [x0, WATER_FLOOR_Y, z0],
+                            [x1, WATER_FLOOR_Y, z0],
+                            [x1, WATER_FLOOR_Y, z1],
+                            [x0, WATER_FLOOR_Y, z1],
+                            [0.0, 1.0, 0.0],
+                            water_uv,
+                            bed,
+                            bed,
+                            bed,
+                            bed,
+                        );
+                        let curb_hi = tint_col([0.74, 0.72, 0.86, 0.0], pal.curb_tint);
+                        let curb_lo = tint_col([0.34, 0.38, 0.52, 0.0], pal.curb_tint);
+                        if tile_at(tx, ty - 1) != TileKind::Water {
+                            out.push_quad(
+                                [x0, 0.0, z0],
+                                [x1, 0.0, z0],
+                                [x1, WATER_FLOOR_Y, z0],
+                                [x0, WATER_FLOOR_Y, z0],
+                                [0.0, 0.0, 1.0],
+                                brick_uv,
+                                curb_hi,
+                                curb_hi,
+                                curb_lo,
+                                curb_lo,
+                            );
+                        }
+                        if tile_at(tx, ty + 1) != TileKind::Water {
+                            out.push_quad(
+                                [x1, 0.0, z1],
+                                [x0, 0.0, z1],
+                                [x0, WATER_FLOOR_Y, z1],
+                                [x1, WATER_FLOOR_Y, z1],
+                                [0.0, 0.0, -1.0],
+                                brick_uv,
+                                curb_hi,
+                                curb_hi,
+                                curb_lo,
+                                curb_lo,
+                            );
+                        }
+                        if tile_at(tx - 1, ty) != TileKind::Water {
+                            out.push_quad(
+                                [x0, 0.0, z1],
+                                [x0, 0.0, z0],
+                                [x0, WATER_FLOOR_Y, z0],
+                                [x0, WATER_FLOOR_Y, z1],
+                                [1.0, 0.0, 0.0],
+                                brick_uv,
+                                curb_hi,
+                                curb_hi,
+                                curb_lo,
+                                curb_lo,
+                            );
+                        }
+                        if tile_at(tx + 1, ty) != TileKind::Water {
+                            out.push_quad(
+                                [x1, 0.0, z0],
+                                [x1, 0.0, z1],
+                                [x1, WATER_FLOOR_Y, z1],
+                                [x1, WATER_FLOOR_Y, z0],
+                                [-1.0, 0.0, 0.0],
+                                brick_uv,
+                                curb_hi,
+                                curb_hi,
+                                curb_lo,
+                                curb_lo,
+                            );
+                        }
+                        continue;
+                    }
+
+                    // 3. Context-aware Walkable Floor Tiles (Carpets, Mossy Water Edges, Flagstone Trim, Ossuary, Conduit)
+                    let adj_water_n = tile_at(tx, ty - 1) == TileKind::Water;
+                    let adj_water_s = tile_at(tx, ty + 1) == TileKind::Water;
+                    let adj_water_e = tile_at(tx + 1, ty) == TileKind::Water;
+                    let adj_water_w = tile_at(tx - 1, ty) == TileKind::Water;
+                    let adj_water = adj_water_n || adj_water_s || adj_water_e || adj_water_w;
+
+                    let adj_wall_n = is_wall_block(tile_at(tx, ty - 1));
+                    let adj_wall_s = is_wall_block(tile_at(tx, ty + 1));
+                    let adj_wall_e = is_wall_block(tile_at(tx + 1, ty));
+                    let adj_wall_w = is_wall_block(tile_at(tx - 1, ty));
+                    let adj_wall = adj_wall_n || adj_wall_s || adj_wall_e || adj_wall_w;
+
+                    let mut is_carpet = false;
+                    let (floor_sp, em) = match tile {
+                        TileKind::Floor => {
+                            let mut chosen: Option<(SpriteId, f32)> = None;
+
+                            // Royal woven carpets in indoor crypts/citadels (outdoor ruins stay natural mossy/sandstone flagstones!)
+                            if !pal.outdoor {
+                                if let Some(r) = room_opt {
+                                    let rcx = r.x as i32 + (r.w as i32) / 2;
+                                    let rcy = r.y as i32 + (r.h as i32) / 2;
+                                    let in_inner = tx >= r.x as i32 + 2
+                                        && tx <= (r.x + r.w) as i32 - 3
+                                        && ty >= r.y as i32 + 2
+                                        && ty <= (r.y + r.h) as i32 - 3;
+                                    match r.kind {
+                                        RoomKind::Hub if in_inner && !adj_water => {
+                                            let on_x = (ty - rcy).abs() <= 1 && (tx - rcx).abs() <= 5;
+                                            let on_y = (tx - rcx).abs() <= 1 && (ty - rcy).abs() <= 4;
+                                            if on_x || on_y {
+                                                let is_end = (tx - rcx).abs() == 5 || (ty - rcy).abs() == 4;
+                                                is_carpet = true;
+                                                chosen = Some((
+                                                    if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
+                                                    0.0,
+                                                ));
+                                            }
+                                        }
+                                        RoomKind::BossSanctum if in_inner && !adj_water => {
+                                            if (ty - rcy).abs() <= 1 || (tx - rcx).abs() <= 1 {
+                                                is_carpet = true;
+                                                chosen = Some((SpriteId::CarpetMid, 0.0));
+                                            }
+                                        }
+                                        RoomKind::Combat if in_inner && !adj_water => {
+                                            if ty == rcy && (tx - rcx).abs() <= 4 {
+                                                let is_end = (tx - rcx).abs() == 4;
+                                                is_carpet = true;
+                                                chosen = Some((
+                                                    if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
+                                                    0.0,
+                                                ));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+
+                            if let Some(res) = chosen {
+                                res
+                            } else if adj_water {
+                                (SpriteId::FloorMoss, 0.0)
+                            } else if adj_wall {
+                                (if pal.outdoor { SpriteId::FloorMoss } else { SpriteId::FloorTrim }, 0.0)
+                            } else if room_kind == Some(RoomKind::BossSanctum) && !pal.outdoor {
+                                (SpriteId::FloorOssuary, 0.0)
+                            } else if room_kind == Some(RoomKind::Puzzle) {
+                                let hval = ((tx.wrapping_mul(29) ^ ty.wrapping_mul(53)) & 3) as u32;
+                                if hval == 0 {
+                                    (SpriteId::FloorConduit, 0.32)
+                                } else {
+                                    (SpriteId::Floor0, 0.0)
+                                }
+                            } else {
+                                let hval = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 7) as u32;
+                                let sp = match hval {
+                                    0 => SpriteId::Floor1,
+                                    1 => SpriteId::Floor2,
+                                    2 if pal.outdoor => SpriteId::FloorMoss,
+                                    _ => SpriteId::Floor0,
+                                };
+                                (sp, 0.0)
+                            }
+                        }
+                        TileKind::DoorOpen => (SpriteId::DoorOpen, 0.0),
+                        TileKind::PortcullisOpen => (SpriteId::PortcullisOpen, 0.0),
+                        TileKind::PressurePlate => (SpriteId::FloorTrim, 0.0),
+                        TileKind::SummonCircle => (SpriteId::SummonCircle, 0.48),
+                        TileKind::PrismPedestal => (SpriteId::PrismPedestal, 0.28),
+                        TileKind::BeamSensor => (SpriteId::BeamSensor, 0.42),
+                        TileKind::RelicPedestal => (SpriteId::RelicPedestal, 0.36),
+                        TileKind::CursedAltar => (SpriteId::CursedAltarTile, 0.42),
+                        _ => (SpriteId::Floor0, 0.0),
+                    };
+
+                    // Biome tint: carpets & special glowing rune tiles stay crisp; floors & mossy edges take biome palette!
+                    let ftint = if is_carpet
+                        || matches!(
+                            tile,
+                            TileKind::SummonCircle
+                                | TileKind::BeamSensor
+                                | TileKind::RelicPedestal
+                                | TileKind::CursedAltar
+                        ) {
+                        [1.0, 1.0, 1.0]
+                    } else if adj_wall || adj_water || floor_sp == SpriteId::FloorMoss {
+                        pal.floor_edge_tint
+                    } else {
+                        pal.floor_tint
+                    };
+
+                    // Per-corner baked ambient occlusion darkening where walls meet the floor!
+                    let corner_ao = |dx: i32, dy: i32| -> [f32; 4] {
+                        let s1 = is_wall_block(tile_at(tx + dx, ty)) as u8;
+                        let s2 = is_wall_block(tile_at(tx, ty + dy)) as u8;
+                        let diag = is_wall_block(tile_at(tx + dx, ty + dy)) as u8;
+                        let occ = s1 + s2 + if s1 + s2 == 0 { diag } else { 0 };
+                        let f = match occ {
+                            0 => 1.0,
+                            1 => if pal.outdoor { 0.80 } else { 0.70 },
+                            _ => if pal.outdoor { 0.66 } else { 0.52 },
+                        };
+                        tint_col([f, f, (f + 0.04).min(1.0), em], ftint)
+                    };
+
+                    let c_nw = corner_ao(-1, -1);
+                    let c_ne = corner_ao(1, -1);
+                    let c_se = corner_ao(1, 1);
+                    let c_sw = corner_ao(-1, 1);
+
+                    out.push_quad(
+                        [x0, 0.0, z0],
+                        [x1, 0.0, z0],
+                        [x1, 0.0, z1],
+                        [x0, 0.0, z1],
+                        [0.0, 1.0, 0.0],
+                        floor_sp.uv_rect(),
+                        c_nw,
+                        c_ne,
+                        c_se,
+                        c_sw,
+                    );
+
+                    // 4. 3D Stone Archways over open doors & portcullises
+                    if matches!(tile, TileKind::DoorOpen | TileKind::PortcullisOpen) {
+                        let wn = is_wall_block(tile_at(tx, ty - 1));
+                        let ws = is_wall_block(tile_at(tx, ty + 1));
+                        let ww = is_wall_block(tile_at(tx - 1, ty));
+                        let we = is_wall_block(tile_at(tx + 1, ty));
+                        let dn = is_door_tile(tile_at(tx, ty - 1));
+                        let ds = is_door_tile(tile_at(tx, ty + 1));
+                        emit_door_archway(out, tx, ty, wn, ws, ww, we, dn || ds || (wn && ws), trim_uv, pillar_uv, brick_uv);
+                    }
+
+                    // 5. Low Aqueduct Stone Bridge / Jetty Parapet Curbs along water-facing edges!
+                    if tile == TileKind::Floor && adj_water {
+                        let hi = tint_col([0.96, 0.94, 1.04, 0.0], pal.curb_tint);
+                        let lo = tint_col([0.54, 0.52, 0.66, 0.0], pal.curb_tint);
+                        let coping_h = if (adj_water_n && adj_water_s) || (adj_water_e && adj_water_w) {
+                            0.15
+                        } else {
+                            0.09
+                        };
+                        if adj_water_n {
+                            out.push_box(x0, x1, 0.0, coping_h, z0, z0 + 0.09, trim_uv, brick_uv, hi, hi, lo);
+                        }
+                        if adj_water_s {
+                            out.push_box(x0, x1, 0.0, coping_h, z1 - 0.09, z1, trim_uv, brick_uv, hi, hi, lo);
+                        }
+                        if adj_water_w {
+                            out.push_box(x0, x0 + 0.09, 0.0, coping_h, z0, z1, trim_uv, brick_uv, hi, hi, lo);
+                        }
+                        if adj_water_e {
+                            out.push_box(x1 - 0.09, x1, 0.0, coping_h, z0, z1, trim_uv, brick_uv, hi, hi, lo);
+                        }
+                    }
+
+                    // 6. Safe Environmental Storytelling Props tucked flush against wall edges (never blocking walkways!)
+                    if tile == TileKind::Floor {
+                        let near_door = is_door_tile(tile_at(tx - 1, ty))
+                            || is_door_tile(tile_at(tx + 1, ty))
+                            || is_door_tile(tile_at(tx, ty - 1))
+                            || is_door_tile(tile_at(tx, ty + 1));
+                        let hash = ((tx.wrapping_mul(193) ^ ty.wrapping_mul(97)) as u32) % 29;
+
+                        // Indoor gothic sarcophagus vs outdoor mossy/autumn weathered cairn stones
+                        if !near_door
+                            && adj_wall_n
+                            && !adj_wall_e
+                            && !adj_wall_w
+                            && !is_isolated_pillar(tx, ty - 1)
+                            && hash == 3
+                        {
+                            let hi = tint_col([0.94, 0.92, 1.0, 0.0], pal.wall_tint);
+                            let lo = tint_col([0.52, 0.50, 0.62, 0.0], pal.wall_tint);
+                            if !pal.outdoor {
+                                out.push_box(
+                                    x0 + 0.08,
+                                    x1 - 0.08,
+                                    0.0,
+                                    0.32,
+                                    z0 + 0.02,
+                                    z0 + 0.34,
+                                    trim_uv,
+                                    brick_uv,
+                                    hi,
+                                    hi,
+                                    lo,
+                                );
+                                out.push_box(
+                                    x0 + 0.12,
+                                    x1 - 0.12,
+                                    0.32,
+                                    0.44,
+                                    z0 + 0.05,
+                                    z0 + 0.31,
+                                    sarc_uv,
+                                    trim_uv,
+                                    [1.04, 1.02, 1.08, 0.04],
+                                    hi,
+                                    lo,
+                                );
+                            } else {
+                                // Outdoor weathered stone bench / moss-draped ruin plinth
+                                out.push_box(
+                                    x0 + 0.10,
+                                    x1 - 0.10,
+                                    0.0,
+                                    0.26,
+                                    z0 + 0.04,
+                                    z0 + 0.32,
+                                    trim_uv,
+                                    brick_uv,
+                                    tint_col([0.92, 0.96, 0.90, 0.0], pal.floor_edge_tint),
+                                    hi,
+                                    lo,
+                                );
+                            }
+                        }
+
+                        // Crumbled corner stone rubble clusters in safe wall corners
+                        if !near_door && ((adj_wall_n && adj_wall_w) || (adj_wall_n && adj_wall_e)) && (hash % 3 == 0) {
+                            let rx = if adj_wall_w { x0 + 0.06 } else { x1 - 0.34 };
+                            let hi = tint_col([0.84, 0.80, 0.92, 0.0], pal.wall_tint);
+                            let lo = tint_col([0.44, 0.42, 0.54, 0.0], pal.wall_tint);
+                            out.push_box(rx, rx + 0.22, 0.0, 0.20, z0 + 0.04, z0 + 0.24, trim_uv, brick_uv, hi, hi, lo);
+                            out.push_box(
+                                rx + 0.14,
+                                rx + 0.29,
+                                0.0,
+                                0.13,
+                                z0 + 0.16,
+                                z0 + 0.30,
+                                trim_uv,
+                                brick_uv,
+                                hi,
+                                hi,
+                                lo,
+                            );
+                        }
+
+                        // Tiny glowing wax candle clusters / lantern embers tucked against north wall edges
+                        if !near_door && adj_wall_n && !is_isolated_pillar(tx, ty - 1) && (hash == 11 || hash == 23) {
+                            let wax_hi = [0.96, 0.92, 0.82, 0.0];
+                            let wax_lo = [0.68, 0.62, 0.56, 0.0];
+                            let flame = [1.0, 0.78, 0.28, 0.98];
+                            for &(cx_c, cz_c, ch) in &[
+                                (x0 + 0.24, z0 + 0.12, 0.24_f32),
+                                (x0 + 0.35, z0 + 0.16, 0.17_f32),
+                                (x0 + 0.28, z0 + 0.20, 0.13_f32),
+                            ] {
+                                let r = 0.036;
+                                out.push_box(cx_c - r, cx_c + r, 0.0, ch, cz_c - r, cz_c + r, white_uv, white_uv, wax_hi, wax_hi, wax_lo);
+                                let fr = 0.024;
+                                out.push_box(cx_c - fr, cx_c + fr, ch, ch + 0.06, cz_c - fr, cz_c + fr, white_uv, white_uv, flame, flame, flame);
+                            }
+                        }
                     }
                 }
-                TileKind::DoorOpen => (SpriteId::DoorOpen, 0.0),
-                TileKind::PortcullisOpen => (SpriteId::PortcullisOpen, 0.0),
-                TileKind::PressurePlate => (SpriteId::FloorTrim, 0.0),
-                TileKind::SummonCircle => (SpriteId::SummonCircle, 0.48),
-                TileKind::PrismPedestal => (SpriteId::PrismPedestal, 0.28),
-                TileKind::BeamSensor => (SpriteId::BeamSensor, 0.42),
-                TileKind::RelicPedestal => (SpriteId::RelicPedestal, 0.36),
-                TileKind::CursedAltar => (SpriteId::CursedAltarTile, 0.42),
-                _ => (SpriteId::Floor0, 0.0),
-            };
-
-            // Per-corner baked ambient occlusion darkening where walls meet the floor!
-            let corner_ao = |dx: i32, dy: i32| -> [f32; 4] {
-                let s1 = is_wall_block(tile_at(tx + dx, ty)) as u8;
-                let s2 = is_wall_block(tile_at(tx, ty + dy)) as u8;
-                let diag = is_wall_block(tile_at(tx + dx, ty + dy)) as u8;
-                let occ = s1 + s2 + if s1 + s2 == 0 { diag } else { 0 };
-                let f = match occ {
-                    0 => 1.0,
-                    1 => 0.70,
-                    _ => 0.52,
-                };
-                [f, f, (f + 0.04).min(1.0), em]
-            };
-
-            let c_nw = corner_ao(-1, -1);
-            let c_ne = corner_ao(1, -1);
-            let c_se = corner_ao(1, 1);
-            let c_sw = corner_ao(-1, 1);
-
-            out.push_quad(
-                [x0, 0.0, z0],
-                [x1, 0.0, z0],
-                [x1, 0.0, z1],
-                [x0, 0.0, z1],
-                [0.0, 1.0, 0.0],
-                floor_sp.uv_rect(),
-                c_nw,
-                c_ne,
-                c_se,
-                c_sw,
-            );
-
-            // 4. 3D Gothic Stone Archways over open doors & portcullises (multi-tile aware: jambs ONLY against walls!)
-            if matches!(tile, TileKind::DoorOpen | TileKind::PortcullisOpen) {
-                let wn = is_wall_block(tile_at(tx, ty - 1));
-                let ws = is_wall_block(tile_at(tx, ty + 1));
-                let ww = is_wall_block(tile_at(tx - 1, ty));
-                let we = is_wall_block(tile_at(tx + 1, ty));
-                let dn = is_door_tile(tile_at(tx, ty - 1));
-                let ds = is_door_tile(tile_at(tx, ty + 1));
-                emit_door_archway(out, tx, ty, wn, ws, ww, we, dn || ds || (wn && ws), trim_uv, pillar_uv, brick_uv);
             }
 
-            // 5. Low Aqueduct Stone Bridge / Jetty Parapet Curbs along water-facing edges!
-            if tile == TileKind::Floor && adj_water {
-                let hi = [0.96, 0.94, 1.04, 0.0];
-                let lo = [0.54, 0.52, 0.66, 0.0];
-                let coping_h = if (adj_water_n && adj_water_s) || (adj_water_e && adj_water_w) {
-                    0.15
-                } else {
-                    0.09
-                };
-                if adj_water_n {
-                    out.push_box(x0, x1, 0.0, coping_h, z0, z0 + 0.09, trim_uv, brick_uv, hi, hi, lo);
-                }
-                if adj_water_s {
-                    out.push_box(x0, x1, 0.0, coping_h, z1 - 0.09, z1, trim_uv, brick_uv, hi, hi, lo);
-                }
-                if adj_water_w {
-                    out.push_box(x0, x0 + 0.09, 0.0, coping_h, z0, z1, trim_uv, brick_uv, hi, hi, lo);
-                }
-                if adj_water_e {
-                    out.push_box(x1 - 0.09, x1, 0.0, coping_h, z0, z1, trim_uv, brick_uv, hi, hi, lo);
-                }
-            }
-
-            // 6. Safe Environmental Storytelling Props tucked flush against wall edges (never blocking walkways!)
-            if tile == TileKind::Floor {
-                let near_door = is_door_tile(tile_at(tx - 1, ty))
-                    || is_door_tile(tile_at(tx + 1, ty))
-                    || is_door_tile(tile_at(tx, ty - 1))
-                    || is_door_tile(tile_at(tx, ty + 1));
-                let hash = ((tx.wrapping_mul(193) ^ ty.wrapping_mul(97)) as u32) % 29;
-
-                // 3D Gothic Carved Stone Sarcophagus tucked flush against north wall (z0..z0+0.34)
-                if !near_door
-                    && adj_wall_n
-                    && !adj_wall_e
-                    && !adj_wall_w
-                    && !is_isolated_pillar(tx, ty - 1)
-                    && hash == 3
-                {
-                    let hi = [0.94, 0.92, 1.0, 0.0];
-                    let lo = [0.52, 0.50, 0.62, 0.0];
-                    // Base plinth
-                    out.push_box(
-                        x0 + 0.08,
-                        x1 - 0.08,
-                        0.0,
-                        0.32,
-                        z0 + 0.02,
-                        z0 + 0.34,
-                        trim_uv,
-                        brick_uv,
-                        hi,
-                        hi,
-                        lo,
-                    );
-                    // Beveled carved coffin lid
-                    out.push_box(
-                        x0 + 0.12,
-                        x1 - 0.12,
-                        0.32,
-                        0.44,
-                        z0 + 0.05,
-                        z0 + 0.31,
-                        sarc_uv,
-                        trim_uv,
-                        [1.04, 1.02, 1.08, 0.04],
-                        hi,
-                        lo,
-                    );
-                }
-
-                // Crumbled corner stone rubble clusters in safe wall corners
-                if !near_door && ((adj_wall_n && adj_wall_w) || (adj_wall_n && adj_wall_e)) && (hash % 3 == 0) {
-                    let rx = if adj_wall_w { x0 + 0.06 } else { x1 - 0.34 };
-                    let hi = [0.84, 0.80, 0.92, 0.0];
-                    let lo = [0.44, 0.42, 0.54, 0.0];
-                    out.push_box(rx, rx + 0.22, 0.0, 0.20, z0 + 0.04, z0 + 0.24, trim_uv, brick_uv, hi, hi, lo);
-                    out.push_box(
-                        rx + 0.14,
-                        rx + 0.29,
-                        0.0,
-                        0.13,
-                        z0 + 0.16,
-                        z0 + 0.30,
-                        trim_uv,
-                        brick_uv,
-                        hi,
-                        hi,
-                        lo,
-                    );
-                }
-
-                // Tiny glowing wax candle clusters tucked against north wall edges
-                if !near_door && adj_wall_n && !is_isolated_pillar(tx, ty - 1) && (hash == 11 || hash == 23) {
-                    let wax_hi = [0.96, 0.92, 0.82, 0.0];
-                    let wax_lo = [0.68, 0.62, 0.56, 0.0];
-                    let flame = [1.0, 0.78, 0.28, 0.98];
-                    for &(cx, cz, ch) in &[
-                        (x0 + 0.24, z0 + 0.12, 0.24_f32),
-                        (x0 + 0.35, z0 + 0.16, 0.17_f32),
-                        (x0 + 0.28, z0 + 0.20, 0.13_f32),
-                    ] {
-                        let r = 0.036;
-                        out.push_box(cx - r, cx + r, 0.0, ch, cz - r, cz + r, white_uv, white_uv, wax_hi, wax_hi, wax_lo);
-                        // Tiny glowing ember wick tip
-                        let fr = 0.024;
-                        out.push_box(cx - fr, cx + fr, ch, ch + 0.06, cz - fr, cz + fr, white_uv, white_uv, flame, flame, flame);
-                    }
-                }
+            let index_count = (out.indices.len() as u32) - index_start;
+            if index_count > 0 {
+                chunks.push(DungeonChunk {
+                    min_x: tx0 as f32,
+                    min_z: ty0 as f32,
+                    max_x: tx1 as f32,
+                    max_z: ty1 as f32,
+                    index_start,
+                    index_count,
+                });
             }
         }
     }

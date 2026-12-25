@@ -1,15 +1,20 @@
 use std::collections::VecDeque;
 
-use gaem_proto::{EnemyKind, PropKind, RelicKind, RoomInfo, RoomKind, TileKind, TileOverlayKind};
+use gaem_proto::{
+    BiomeKind, EnemyKind, PropKind, RelicKind, RoomInfo, RoomKind, TileKind, TileOverlayKind,
+};
 use rand::Rng;
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
 
 pub const GRID_COLS: usize = 5;
 pub const GRID_ROWS: usize = 5;
-pub const CELL_W: u16 = 16;
-pub const CELL_H: u16 = 12;
-pub const MAP_W: u16 = (GRID_COLS as u16) * CELL_W; // 80
-pub const MAP_H: u16 = (GRID_ROWS as u16) * CELL_H; // 60
+pub const CELL_W: u16 = 24;
+pub const CELL_H: u16 = 18;
+pub const MAP_W: u16 = (GRID_COLS as u16) * CELL_W; // 120
+pub const MAP_H: u16 = (GRID_ROWS as u16) * CELL_H; // 90
+
+/// Floor hazard overlays stamped during world generation never expire until overwritten/ignited.
+pub const PERMANENT_OVERLAY_TTL: f32 = 99_999.0;
 
 #[derive(Debug, Clone)]
 pub struct EnemySpawn {
@@ -55,6 +60,8 @@ pub struct DungeonMap {
     pub width: u16,
     pub height: u16,
     pub tiles_rev: u32,
+    pub biome: BiomeKind,
+    pub biome_seed: u32,
     pub tiles: Vec<TileKind>,
     pub overlays: Vec<TileOverlayKind>,
     pub overlay_timers: Vec<f32>,
@@ -82,6 +89,8 @@ impl DungeonMap {
             width,
             height,
             tiles_rev: 1,
+            biome: BiomeKind::HighlandRuins,
+            biome_seed: 0,
             tiles: vec![TileKind::Wall; len],
             overlays: vec![TileOverlayKind::None; len],
             overlay_timers: vec![0.0; len],
@@ -189,29 +198,30 @@ impl gaem_proto::movement::TileQuery for DungeonMap {
     }
 }
 
-/// Builds the cozy 28x20 Midnight Crypt Campfire Hub where wizards test every
-/// alchemy interaction and stand on the SummonCircle to launch a run.
+/// Builds the outdoor Moonlit Camp Hub (`BiomeKind::HighlandRuins`) where wizards practice
+/// alchemy combos beside a sparkling highland stream, stone bridge, and Summon Circle.
 pub fn build_hub_map() -> DungeonMap {
     let mut map = DungeonMap::new_solid(28, 20);
+    map.biome = BiomeKind::HighlandRuins;
+    map.biome_seed = 0x4D00_4C17;
     map.carve_rect(1, 1, 26, 18, TileKind::Floor);
 
-    // Chamfered gothic corner alcoves & mid-wall buttresses (non-rectangular silhouette)
+    // Organic ruined highland stone edges & mossy corner outcrops
     for &(wx, wy) in &[
-        (1, 1), (2, 1), (1, 2),
-        (26, 1), (25, 1), (26, 2),
-        (1, 18), (2, 18), (1, 17),
-        (26, 18), (25, 18), (26, 17),
-        // Subtle gothic wall buttress notches
-        (6, 1), (21, 1),
+        (1, 1), (2, 1), (3, 1), (1, 2), (1, 3),
+        (26, 1), (25, 1), (24, 1), (26, 2), (26, 3),
+        (1, 18), (2, 18), (3, 18), (1, 17), (1, 16),
+        (26, 18), (25, 18), (24, 18), (26, 17), (26, 16),
+        // Subtle mossy outcrop niches
+        (7, 1), (20, 1),
         (10, 18), (17, 18),
-        (1, 6), (1, 12),
-        (26, 6), (26, 13),
+        (1, 7), (1, 12),
+        (26, 7), (26, 12),
     ] {
         map.set_tile(wx, wy, TileKind::Wall);
     }
 
-    // 4 symmetric 1x1 isolated Carved Stone Columns framing the central Summon Circle courtyard
-    // plus 4 outer nave columns (all well clear of spawns, boulder lane, and alchemy test lanes)
+    // 4 mossy ruined columns framing the central Summon Circle clearing
     for &(px, py) in &[
         (8, 8), (19, 8), (8, 11), (19, 11),
         (11, 2), (16, 2), (11, 17), (16, 17),
@@ -226,10 +236,11 @@ pub fn build_hub_map() -> DungeonMap {
         }
     }
 
-    // Water reflection basin in lower-left with a walkable stone jetty pier
+    // Sparkling highland stream in lower-left crossed by a walkable stone bridge
     map.carve_rect(3, 13, 5, 4, TileKind::Water);
     map.set_tile(6, 14, TileKind::Floor);
     map.set_tile(7, 14, TileKind::Floor);
+    map.set_tile(5, 14, TileKind::Floor);
 
     // Prism pedestal in lower-right
     map.set_tile(20, 14, TileKind::PrismPedestal);
@@ -238,10 +249,10 @@ pub fn build_hub_map() -> DungeonMap {
         respawn_timer: 0.0,
     });
 
-    // Pressure plate practice pad near upper-left boulder lane
+    // Pressure plate practice pad near upper boulder lane
     map.set_tile(15, 4, TileKind::PressurePlate);
 
-    // Hub props: Torches, StoneBoulder, GlassPrism, OilCask, BonePile
+    // Warm camp braziers & interactive practice props
     let torch_coords = [
         (4.5, 3.5),
         (23.5, 3.5),
@@ -310,14 +321,14 @@ pub fn build_hub_map() -> DungeonMap {
         h: 18,
         discovered: true,
         cleared: true,
-        label: "Midnight Crypt Hub".to_string(),
+        label: "Moonlit Camp".to_string(),
     });
 
     map
 }
 
 // =============================================================================
-// Truly Procedural 5x5 Coarse-Grid Spine-with-Branches Generator (80x60)
+// Spacious Multi-Biome 5x5 Spine-with-Branches Generator (120x90, 24x18 cells)
 // =============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,11 +406,80 @@ impl Cardinal {
     }
 }
 
+/// Picks a run-shuffled biome rotation biased ~75% toward outdoor biomes on Floor 1
+/// and rotating all 4 biomes without back-to-back repeats across consecutive floors.
+pub fn pick_biome_for_floor(seed: u64, floor: u8) -> BiomeKind {
+    // Derive run-stable shuffle order from `seed` alone so floor 1..4 rotate cleanly without repeats!
+    let mut run_rng = ChaCha8Rng::seed_from_u64(seed ^ 0xB10E_CAFE_1234_5678);
+    let first = if run_rng.gen_range(0u32..4) < 3 {
+        if run_rng.gen_bool(0.5) {
+            BiomeKind::HighlandRuins
+        } else {
+            BiomeKind::AutumnSanctuary
+        }
+    } else if run_rng.gen_bool(0.5) {
+        BiomeKind::MidnightCrypt
+    } else {
+        BiomeKind::ObsidianCitadel
+    };
+
+    let all = [
+        BiomeKind::HighlandRuins,
+        BiomeKind::AutumnSanctuary,
+        BiomeKind::MidnightCrypt,
+        BiomeKind::ObsidianCitadel,
+    ];
+    let mut rest: Vec<BiomeKind> = all.into_iter().filter(|&b| b != first).collect();
+    for i in (1..rest.len()).rev() {
+        let j = run_rng.gen_range(0..=i);
+        rest.swap(i, j);
+    }
+    let cycle = [first, rest[0], rest[1], rest[2]];
+    let idx = (floor.saturating_sub(1) as usize) % cycle.len();
+    cycle[idx]
+}
+
 #[inline]
 fn cell_room_rect(cx: usize, cy: usize) -> (u16, u16, u16, u16) {
-    let rx = (cx as u16) * CELL_W + 1;
-    let ry = (cy as u16) * CELL_H + 1;
-    (rx, ry, CELL_W - 2, CELL_H - 2) // 14x10 interior inside 16x12 cell
+    // 18x12 open clearing centered inside 24x18 cell -> 3-tile margin per side = 6-tile trails!
+    let rx = (cx as u16) * CELL_W + 3;
+    let ry = (cy as u16) * CELL_H + 3;
+    (rx, ry, CELL_W - 6, CELL_H - 6)
+}
+
+#[inline]
+fn map_local(
+    rx: u16,
+    ry: u16,
+    rw: u16,
+    rh: u16,
+    lx: u16,
+    ly: u16,
+    flip_x: bool,
+    flip_y: bool,
+) -> (u16, u16) {
+    let tx = if flip_x { rx + rw - 1 - lx } else { rx + lx };
+    let ty = if flip_y { ry + rh - 1 - ly } else { ry + ly };
+    (tx, ty)
+}
+
+/// Applies subtle rounded/carved corners to a room (more organic on outdoor biomes)
+/// while leaving all 4 centered doorway sockets (`x = 7..11`, `y = 4..8`) 100% open.
+fn carve_organic_corners(map: &mut DungeonMap, rx: u16, ry: u16, rw: u16, rh: u16, outdoor: bool) {
+    let corners_basic = [(0, 0), (rw - 1, 0), (0, rh - 1), (rw - 1, rh - 1)];
+    for &(dx, dy) in &corners_basic {
+        map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+    }
+    if outdoor {
+        for &(dx, dy) in &[
+            (1, 0), (0, 1),
+            (rw - 2, 0), (rw - 1, 1),
+            (1, rh - 1), (0, rh - 2),
+            (rw - 2, rh - 1), (rw - 1, rh - 2),
+        ] {
+            map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+        }
+    }
 }
 
 /// Walks a non-intersecting 6-cell spine on the 5x5 coarse grid via randomized backtracking.
@@ -415,7 +495,6 @@ fn walk_spine_cells(rng: &mut ChaCha8Rng) -> Vec<(usize, usize)> {
             return true;
         }
         let mut dirs = Cardinal::ALL;
-        // Fisher-Yates shuffle
         for i in (1..dirs.len()).rev() {
             let j = rng.gen_range(0..=i);
             dirs.swap(i, j);
@@ -447,13 +526,12 @@ fn walk_spine_cells(rng: &mut ChaCha8Rng) -> Vec<(usize, usize)> {
             return path;
         }
     }
-    // Deterministic fallback snake across row 0->1
     vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1)]
 }
 
-/// Connects two adjacent cells `a` -> `b` across their shared 2-tile cell boundary.
-/// Returns `(exit_edge_tiles, entry_edge_tiles)` where `exit_edge_tiles` is on cell `a`'s side
-/// and `entry_edge_tiles` is on cell `b`'s side.
+/// Connects two adjacent cells `a` -> `b` across a spacious **6-tile long, 4-tile wide**
+/// connecting trail/corridor so adjacent rooms never abut across a thin wall!
+/// Places `exit_tile` on cell `a`'s threshold (step 0) and `entry_tile` on cell `b`'s threshold (step 5).
 fn carve_cell_corridor(
     map: &mut DungeonMap,
     a: (usize, usize),
@@ -463,51 +541,83 @@ fn carve_cell_corridor(
 ) -> (Vec<(u16, u16)>, Vec<(u16, u16)>) {
     let dir = Cardinal::between(a, b);
     let (ax, ay, aw, ah) = cell_room_rect(a.0, a.1);
-    let mut exit_tiles = Vec::with_capacity(3);
-    let mut entry_tiles = Vec::with_capacity(3);
+    let mut exit_tiles = Vec::with_capacity(4);
+    let mut entry_tiles = Vec::with_capacity(4);
     match dir {
         Cardinal::East => {
-            let x1 = ax + aw; // local 15 of cell a
-            let x2 = x1 + 1; // local 0 of cell b
-            for dy in 3..6 {
-                let y = ay + dy;
-                map.set_tile(x1, y, exit_tile);
-                map.set_tile(x2, y, entry_tile);
-                exit_tiles.push((x1, y));
-                entry_tiles.push((x2, y));
+            for step in 0..6u16 {
+                let x = ax + aw + step;
+                let tk = match step {
+                    0 => exit_tile,
+                    5 => entry_tile,
+                    _ => TileKind::Floor,
+                };
+                for dy in 4..8 {
+                    let y = ay + dy;
+                    map.set_tile(x, y, tk);
+                    if step == 0 {
+                        exit_tiles.push((x, y));
+                    } else if step == 5 {
+                        entry_tiles.push((x, y));
+                    }
+                }
             }
         }
         Cardinal::West => {
-            let x1 = ax - 1; // local 0 of cell a
-            let x2 = x1 - 1; // local 15 of cell b
-            for dy in 3..6 {
-                let y = ay + dy;
-                map.set_tile(x1, y, exit_tile);
-                map.set_tile(x2, y, entry_tile);
-                exit_tiles.push((x1, y));
-                entry_tiles.push((x2, y));
+            for step in 0..6u16 {
+                let x = ax - 1 - step;
+                let tk = match step {
+                    0 => exit_tile,
+                    5 => entry_tile,
+                    _ => TileKind::Floor,
+                };
+                for dy in 4..8 {
+                    let y = ay + dy;
+                    map.set_tile(x, y, tk);
+                    if step == 0 {
+                        exit_tiles.push((x, y));
+                    } else if step == 5 {
+                        entry_tiles.push((x, y));
+                    }
+                }
             }
         }
         Cardinal::South => {
-            let y1 = ay + ah; // local 11 of cell a
-            let y2 = y1 + 1; // local 0 of cell b
-            for dx in 5..8 {
-                let x = ax + dx;
-                map.set_tile(x, y1, exit_tile);
-                map.set_tile(x, y2, entry_tile);
-                exit_tiles.push((x, y1));
-                entry_tiles.push((x, y2));
+            for step in 0..6u16 {
+                let y = ay + ah + step;
+                let tk = match step {
+                    0 => exit_tile,
+                    5 => entry_tile,
+                    _ => TileKind::Floor,
+                };
+                for dx in 7..11 {
+                    let x = ax + dx;
+                    map.set_tile(x, y, tk);
+                    if step == 0 {
+                        exit_tiles.push((x, y));
+                    } else if step == 5 {
+                        entry_tiles.push((x, y));
+                    }
+                }
             }
         }
         Cardinal::North => {
-            let y1 = ay - 1; // local 0 of cell a
-            let y2 = y1 - 1; // local 11 of cell b
-            for dx in 5..8 {
-                let x = ax + dx;
-                map.set_tile(x, y1, exit_tile);
-                map.set_tile(x, y2, entry_tile);
-                exit_tiles.push((x, y1));
-                entry_tiles.push((x, y2));
+            for step in 0..6u16 {
+                let y = ay - 1 - step;
+                let tk = match step {
+                    0 => exit_tile,
+                    5 => entry_tile,
+                    _ => TileKind::Floor,
+                };
+                for dx in 7..11 {
+                    let x = ax + dx;
+                    map.set_tile(x, y, tk);
+                    if step == 0 {
+                        exit_tiles.push((x, y));
+                    } else if step == 5 {
+                        entry_tiles.push((x, y));
+                    }
+                }
             }
         }
     }
@@ -519,12 +629,11 @@ fn is_safe_room_spawn(map: &DungeonMap, x: u16, y: u16) -> bool {
     if t.is_solid() || t == TileKind::Pit {
         return false;
     }
-    // Avoid stacking directly on top of existing initial props
     let cx = x as f32 + 0.5;
     let cy = y as f32 + 0.5;
     !map.initial_props
         .iter()
-        .any(|p| (p.x - cx).abs() < 0.85 && (p.y - cy).abs() < 0.85)
+        .any(|p| (p.x - cx).abs() < 0.9 && (p.y - cy).abs() < 0.9)
 }
 
 fn pick_safe_floor_in_room(
@@ -537,33 +646,33 @@ fn pick_safe_floor_in_room(
     prefer_y: u16,
     rng: &mut ChaCha8Rng,
 ) -> (f32, f32) {
-    // First try preferred spot if safe & not on outer doorway ring
-    if prefer_x >= rx + 1
-        && prefer_x + 1 < rx + rw
-        && prefer_y >= ry + 1
-        && prefer_y + 1 < ry + rh
+    if prefer_x >= rx + 2
+        && prefer_x + 2 < rx + rw
+        && prefer_y >= ry + 2
+        && prefer_y + 2 < ry + rh
         && is_safe_room_spawn(map, prefer_x, prefer_y)
     {
         return (prefer_x as f32 + 0.5, prefer_y as f32 + 0.5);
     }
     for _ in 0..48 {
-        let tx = rx + 1 + rng.gen_range(0..(rw - 2));
-        let ty = ry + 1 + rng.gen_range(0..(rh - 2));
+        let tx = rx + 2 + rng.gen_range(0..(rw - 4));
+        let ty = ry + 2 + rng.gen_range(0..(rh - 4));
         if is_safe_room_spawn(map, tx, ty) {
             return (tx as f32 + 0.5, ty as f32 + 0.5);
         }
     }
-    for ty in ry..(ry + rh) {
-        for tx in rx..(rx + rw) {
+    for ty in (ry + 1)..(ry + rh - 1) {
+        for tx in (rx + 1)..(rx + rw - 1) {
             let t = map.tile(tx as i32, ty as i32);
             if !t.is_solid() && t != TileKind::Pit {
                 return (tx as f32 + 0.5, ty as f32 + 0.5);
             }
         }
     }
-    (rx as f32 + 2.5, ry as f32 + 2.5)
+    (rx as f32 + 3.5, ry as f32 + 3.5)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dress_combat_room(
     map: &mut DungeonMap,
     room_id: u8,
@@ -572,99 +681,101 @@ fn dress_combat_room(
     rw: u16,
     rh: u16,
     floor: u8,
+    biome: BiomeKind,
     is_second_combat: bool,
     template: CombatTemplate,
     hazard: HazardDressing,
+    flip_x: bool,
+    flip_y: bool,
     rng: &mut ChaCha8Rng,
 ) -> String {
-    // 1. Architectural room template (all keep N/E/S/W door sockets 100% open!)
-    // Door sockets touch: W(0, 3..6), E(13, 3..6), N(5..8, 0), S(5..8, 9)
+    let put = |m: &mut DungeonMap, lx: u16, ly: u16, tk: TileKind| {
+        let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+        m.set_tile(tx, ty, tk);
+    };
+
+    carve_organic_corners(map, rx, ry, rw, rh, biome.is_outdoor());
+
+    // 1. Spacious 18x12 architectural templates (keep W(0,4..8), E(17,4..8), N(7..11,0), S(7..11,11) open!)
     match template {
         CombatTemplate::PillarNave => {
-            for &(dx, dy) in &[
-                (0, 0), (13, 0), (0, 9), (13, 9),
-                (3, 2), (10, 2), (3, 7), (10, 7),
-            ] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+            for &(dx, dy) in &[(4, 3), (13, 3), (4, 8), (13, 8)] {
+                put(map, dx, dy, TileKind::Wall);
             }
         }
         CombatTemplate::TwinBridgeCistern => {
-            for &(dx, dy) in &[(0, 0), (13, 0), (0, 9), (13, 9)] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+            // North-south stream crossed by a broad central 4-tile stone bridge
+            for ly in 1..11 {
+                for lx in 7..11 {
+                    put(map, lx, ly, TileKind::Water);
+                }
             }
-            // Sunken north-south water channel crossed by a central 3-tile stone aqueduct bridge
-            map.carve_rect(rx + 5, ry + 1, 4, 8, TileKind::Water);
-            map.carve_rect(rx + 5, ry + 3, 4, 3, TileKind::Floor);
-            for &(dx, dy) in &[(3, 2), (3, 7), (10, 2), (10, 7)] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+            for ly in 4..8 {
+                for lx in 7..11 {
+                    put(map, lx, ly, TileKind::Floor);
+                }
+            }
+            for &(dx, dy) in &[(4, 3), (4, 8), (13, 3), (13, 8)] {
+                put(map, dx, dy, TileKind::Wall);
             }
         }
         CombatTemplate::ChasmPitRing => {
-            for &(dx, dy) in &[(0, 0), (13, 0), (0, 9), (13, 9)] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Wall);
-            }
-            // Four tactical 2x1 chasm pits framing the central combat arena (great for pit shoves!)
             for &(dx, dy) in &[
-                (2, 2), (3, 2),
-                (10, 2), (11, 2),
-                (2, 7), (3, 7),
-                (10, 7), (11, 7),
+                (3, 2), (4, 2),
+                (13, 2), (14, 2),
+                (3, 9), (4, 9),
+                (13, 9), (14, 9),
             ] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Pit);
+                put(map, dx, dy, TileKind::Pit);
             }
-            map.set_tile(rx + 6, ry + 4, TileKind::Wall);
-            map.set_tile(rx + 7, ry + 5, TileKind::Wall);
+            put(map, 8, 5, TileKind::Wall);
+            put(map, 9, 6, TileKind::Wall);
         }
         CombatTemplate::CruciformButtresses => {
-            for &(dx, dy) in &[
-                (0, 0), (1, 0), (0, 1),
-                (13, 0), (12, 0), (13, 1),
-                (0, 9), (1, 9), (0, 8),
-                (13, 9), (12, 9), (13, 8),
-                (4, 3), (9, 6),
-            ] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+            for &(dx, dy) in &[(5, 3), (12, 8), (5, 8), (12, 3)] {
+                put(map, dx, dy, TileKind::Wall);
             }
         }
         CombatTemplate::CornerAlcoves => {
-            for &(dx, dy) in &[
-                (0, 0), (13, 0), (0, 9), (13, 9),
-                (3, 0), (10, 0), (3, 9), (10, 9),
-                (4, 4), (9, 4),
-            ] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+            for &(dx, dy) in &[(4, 0), (13, 0), (4, 11), (13, 11), (6, 5), (11, 6)] {
+                put(map, dx, dy, TileKind::Wall);
             }
         }
         CombatTemplate::CentralDais => {
-            for &(dx, dy) in &[
-                (0, 0), (13, 0), (0, 9), (13, 9),
-                (4, 3), (9, 3), (4, 6), (9, 6),
-            ] {
-                map.set_tile(rx + dx, ry + dy, TileKind::Wall);
+            for &(dx, dy) in &[(6, 4), (11, 4), (6, 7), (11, 7)] {
+                put(map, dx, dy, TileKind::Wall);
             }
         }
     }
 
-    // Standard corner torches (on safe interior tiles)
-    for &(dx, dy) in &[(1, 1), (12, 1), (1, 8), (12, 8)] {
-        if !map.tile((rx + dx) as i32, (ry + dy) as i32).is_solid() {
+    // Perimeter torches/braziers tucked cleanly out of doorways
+    for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
+        let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
+        if !map.tile(tx as i32, ty as i32).is_solid() && map.tile(tx as i32, ty as i32) != TileKind::Pit {
             map.initial_props.push(PropSpawn {
                 kind: PropKind::Torch,
-                x: (rx + dx) as f32 + 0.5,
-                y: (ry + dy) as f32 + 0.5,
+                x: tx as f32 + 0.5,
+                y: ty as f32 + 0.5,
                 relic_kind: None,
                 pedestal_tile: None,
             });
         }
     }
 
-    // 2. Separate Hazard Dressing Pass
+    // 2. Permanent Hazard Dressing Pass (TTL = PERMANENT_OVERLAY_TTL so overlays never expire before arrival!)
     match hazard {
         HazardDressing::WaterBasin => {
             if template != CombatTemplate::TwinBridgeCistern {
-                map.carve_rect(rx + 5, ry + 3, 4, 3, TileKind::Water);
+                for ly in 4..8 {
+                    for lx in 7..11 {
+                        let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                        if !map.tile(tx as i32, ty as i32).is_solid() {
+                            map.set_tile(tx, ty, TileKind::Water);
+                        }
+                    }
+                }
             }
-            for &(dx, dy) in &[(4, 6), (9, 2)] {
+            for &(dx, dy) in &[(5, 7), (12, 4)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
                 map.initial_props.push(PropSpawn {
                     kind: PropKind::OilCask,
@@ -676,7 +787,16 @@ fn dress_combat_room(
             }
         }
         HazardDressing::OilField => {
-            for &(dx, dy) in &[(5, 4), (8, 5), (6, 2)] {
+            for ly in 3..9 {
+                for lx in 5..13 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                    let t = map.tile(tx as i32, ty as i32);
+                    if !t.is_solid() && t != TileKind::Pit && rng.gen_bool(0.55) {
+                        map.set_overlay(tx, ty, TileOverlayKind::Oil, PERMANENT_OVERLAY_TTL);
+                    }
+                }
+            }
+            for &(dx, dy) in &[(6, 5), (11, 6), (8, 8)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
                 map.initial_props.push(PropSpawn {
                     kind: PropKind::OilCask,
@@ -685,22 +805,18 @@ fn dress_combat_room(
                     relic_kind: None,
                     pedestal_tile: None,
                 });
-                let tx = px.floor() as u16;
-                let ty = py.floor() as u16;
-                if !map.tile(tx as i32, ty as i32).is_solid() {
-                    map.set_overlay(tx, ty, TileOverlayKind::Oil, 45.0);
-                }
             }
         }
         HazardDressing::PitChasms => {
             if template != CombatTemplate::ChasmPitRing {
-                for &(dx, dy) in &[(2, 2), (11, 2), (2, 7), (11, 7)] {
-                    if !map.tile((rx + dx) as i32, (ry + dy) as i32).is_solid() {
-                        map.set_tile(rx + dx, ry + dy, TileKind::Pit);
+                for &(dx, dy) in &[(5, 4), (5, 7), (12, 4), (12, 7)] {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
+                    if !map.tile(tx as i32, ty as i32).is_solid() {
+                        map.set_tile(tx, ty, TileKind::Pit);
                     }
                 }
             }
-            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 7, ry + 4, rng);
+            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 9, ry + 5, rng);
             map.initial_props.push(PropSpawn {
                 kind: PropKind::OilCask,
                 x: px,
@@ -710,7 +826,7 @@ fn dress_combat_room(
             });
         }
         HazardDressing::BoneYard => {
-            for &(dx, dy) in &[(4, 4), (9, 5), (6, 7)] {
+            for &(dx, dy) in &[(6, 4), (11, 5), (7, 8), (12, 8)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
                 map.initial_props.push(PropSpawn {
                     kind: PropKind::BonePile,
@@ -720,7 +836,7 @@ fn dress_combat_room(
                     pedestal_tile: None,
                 });
             }
-            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 7, ry + 2, rng);
+            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 9, ry + 4, rng);
             map.initial_props.push(PropSpawn {
                 kind: PropKind::OilCask,
                 x: px,
@@ -730,7 +846,7 @@ fn dress_combat_room(
             });
         }
         HazardDressing::BrazierHall => {
-            for &(dx, dy) in &[(6, 2), (7, 7)] {
+            for &(dx, dy) in &[(6, 5), (11, 5), (8, 8)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
                 map.initial_props.push(PropSpawn {
                     kind: PropKind::Torch,
@@ -740,27 +856,30 @@ fn dress_combat_room(
                     pedestal_tile: None,
                 });
             }
-            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 5, ry + 5, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::OilCask,
-                x: px,
-                y: py,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            for &(dx, dy) in &[(8, 4), (10, 7)] {
+                let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
+                map.initial_props.push(PropSpawn {
+                    kind: PropKind::OilCask,
+                    x: px,
+                    y: py,
+                    relic_kind: None,
+                    pedestal_tile: None,
+                });
+            }
         }
         HazardDressing::FrostRink => {
-            for dy in 3..7 {
-                for dx in 5..9 {
-                    let t = map.tile((rx + dx) as i32, (ry + dy) as i32);
+            for ly in 3..9 {
+                for lx in 4..14 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                    let t = map.tile(tx as i32, ty as i32);
                     if !t.is_solid() && t != TileKind::Pit {
-                        map.set_overlay(rx + dx, ry + dy, TileOverlayKind::Ice, 45.0);
+                        map.set_overlay(tx, ty, TileOverlayKind::Ice, PERMANENT_OVERLAY_TTL);
                     }
                 }
             }
-            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 10, ry + 5, rng);
+            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 6, ry + 6, rng);
             map.initial_props.push(PropSpawn {
-                kind: PropKind::OilCask,
+                kind: PropKind::StoneBoulder,
                 x: px,
                 y: py,
                 relic_kind: None,
@@ -769,62 +888,80 @@ fn dress_combat_room(
         }
     }
 
-    // 3. Budgeted Mob Wave with Hazard Affinity
-    let mut budget: i32 = 4 + (floor as i32) * 2 + if is_second_combat { 2 } else { 0 };
-    let mut spawned = 0usize;
-
-    // Guaranteed signature hazard-affinity enemies first
-    let signature: &[EnemyKind] = match hazard {
-        HazardDressing::OilField => &[EnemyKind::OilGoblin, EnemyKind::OilGoblin],
-        HazardDressing::BoneYard => &[EnemyKind::Necromancer],
-        HazardDressing::FrostRink | HazardDressing::WaterBasin => &[EnemyKind::FrostWraith],
-        HazardDressing::PitChasms => &[EnemyKind::DreadKnight],
-        HazardDressing::BrazierHall => &[EnemyKind::OilGoblin],
-    };
-
-    for &kind in signature {
-        let cost = enemy_budget_cost(kind);
-        if budget >= cost && spawned < 7 {
-            let (ex, ey) = pick_safe_floor_in_room(
-                map,
-                rx,
-                ry,
-                rw,
-                rh,
-                rx + 3 + rng.gen_range(0..8),
-                ry + 2 + rng.gen_range(0..6),
-                rng,
-            );
-            map.initial_enemies.push(EnemySpawn {
-                kind,
-                x: ex,
-                y: ey,
-                room_id,
+    // Biome-flavored bonus tactical prop (boulders in HighlandRuins, prisms in ObsidianCitadel, etc.)
+    match biome {
+        BiomeKind::HighlandRuins => {
+            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 5, ry + 6, rng);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::StoneBoulder,
+                x: px,
+                y: py,
+                relic_kind: None,
+                pedestal_tile: None,
             });
-            budget -= cost;
-            spawned += 1;
         }
+        BiomeKind::AutumnSanctuary => {
+            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 12, ry + 6, rng);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::Torch,
+                x: px,
+                y: py,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+        }
+        BiomeKind::ObsidianCitadel => {
+            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 9, ry + 6, rng);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::GlassPrism,
+                x: px,
+                y: py,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+        }
+        BiomeKind::MidnightCrypt => {}
     }
 
-    // Combat II gets a guaranteed DreadKnight or Necromancer anchor if budget allows
-    if is_second_combat && spawned < 7 {
-        let anchor = if hazard == HazardDressing::BoneYard {
+    // 3. Budgeted Mob Waves with Hazard Affinity (stored in initial_enemies; spawned on room entry!)
+    let mut budget: i32 = (if is_second_combat { 8 } else { 6 }) + (floor.saturating_sub(1) as i32) * 2;
+    let mut spawned = 0usize;
+
+    let affinity_mob = match hazard {
+        HazardDressing::OilField => EnemyKind::OilGoblin,
+        HazardDressing::BoneYard => EnemyKind::Necromancer,
+        HazardDressing::FrostRink => EnemyKind::FrostWraith,
+        HazardDressing::WaterBasin => {
+            if rng.gen_bool(0.5) {
+                EnemyKind::FrostWraith
+            } else {
+                EnemyKind::OilGoblin
+            }
+        }
+        HazardDressing::PitChasms | HazardDressing::BrazierHall => EnemyKind::DreadKnight,
+    };
+    let aff_cost = enemy_budget_cost(affinity_mob);
+    if budget >= aff_cost {
+        let (ex, ey) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 12, ry + 6, rng);
+        map.initial_enemies.push(EnemySpawn {
+            kind: affinity_mob,
+            x: ex,
+            y: ey,
+            room_id,
+        });
+        budget -= aff_cost;
+        spawned += 1;
+    }
+
+    if is_second_combat && budget >= 3 {
+        let anchor = if affinity_mob != EnemyKind::DreadKnight && rng.gen_bool(0.6) {
             EnemyKind::DreadKnight
         } else {
             EnemyKind::Necromancer
         };
         let cost = enemy_budget_cost(anchor);
         if budget >= cost {
-            let (ex, ey) = pick_safe_floor_in_room(
-                map,
-                rx,
-                ry,
-                rw,
-                rh,
-                rx + 7,
-                ry + 5,
-                rng,
-            );
+            let (ex, ey) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 9, ry + 6, rng);
             map.initial_enemies.push(EnemySpawn {
                 kind: anchor,
                 x: ex,
@@ -836,7 +973,6 @@ fn dress_combat_room(
         }
     }
 
-    // Fill remaining budget with Skeleton packs & occasional specialists
     while budget > 0 && spawned < 7 {
         let kind = if budget >= 3 && rng.gen_bool(0.28) {
             match rng.gen_range(0..4) {
@@ -861,8 +997,8 @@ fn dress_combat_room(
             ry,
             rw,
             rh,
-            rx + 2 + rng.gen_range(0..10),
-            ry + 2 + rng.gen_range(0..6),
+            rx + 3 + rng.gen_range(0..12),
+            ry + 2 + rng.gen_range(0..8),
             rng,
         );
         map.initial_enemies.push(EnemySpawn {
@@ -875,17 +1011,22 @@ fn dress_combat_room(
         spawned += 1;
     }
 
-    match (template, hazard) {
-        (CombatTemplate::TwinBridgeCistern, _) | (_, HazardDressing::WaterBasin) => {
+    match (biome, template, hazard) {
+        (BiomeKind::HighlandRuins, CombatTemplate::TwinBridgeCistern, _)
+        | (BiomeKind::HighlandRuins, _, HazardDressing::WaterBasin) => "Highland Ford".to_string(),
+        (BiomeKind::HighlandRuins, _, _) => "Mossy Ruins".to_string(),
+        (BiomeKind::AutumnSanctuary, _, HazardDressing::OilField) => "Amber Grove".to_string(),
+        (BiomeKind::AutumnSanctuary, _, _) => "Sunlit Courtyard".to_string(),
+        (_, CombatTemplate::TwinBridgeCistern, _) | (_, _, HazardDressing::WaterBasin) => {
             "Flooded Cistern".to_string()
         }
-        (CombatTemplate::ChasmPitRing, _) | (_, HazardDressing::PitChasms) => {
+        (_, CombatTemplate::ChasmPitRing, _) | (_, _, HazardDressing::PitChasms) => {
             "Abyssal Crossing".to_string()
         }
-        (_, HazardDressing::BoneYard) => "Charnel Nave".to_string(),
-        (_, HazardDressing::FrostRink) => "Frostbite Gallery".to_string(),
-        (_, HazardDressing::OilField) => "Oilslick Vault".to_string(),
-        (CombatTemplate::CruciformButtresses, _) => "Cruciform Crypt".to_string(),
+        (_, _, HazardDressing::BoneYard) => "Charnel Nave".to_string(),
+        (_, _, HazardDressing::FrostRink) => "Frostbite Gallery".to_string(),
+        (_, _, HazardDressing::OilField) => "Oilslick Vault".to_string(),
+        (_, CombatTemplate::CruciformButtresses, _) => "Cruciform Crypt".to_string(),
         _ => "Ossuary Hall".to_string(),
     }
 }
@@ -900,22 +1041,31 @@ fn enemy_budget_cost(kind: EnemyKind) -> i32 {
     }
 }
 
-/// Dresses one of the 3 self-contained Puzzle Gates inside a 14x10 cell room,
-/// leaving all 4 cardinal doorway sockets (W, E, N, S) 100% open & connected.
+/// Dresses one of the 3 bypass-hardened Puzzle Gates inside a spacious `18x12` clearing
+/// with optional `flip_x` / `flip_y` mirroring, leaving all 4 doorway sockets 100% open.
+#[allow(clippy::too_many_arguments)]
 fn dress_puzzle_room(
     map: &mut DungeonMap,
     puzzle_id: u8,
     variant: PuzzleVariant,
     rx: u16,
     ry: u16,
+    rw: u16,
+    rh: u16,
+    biome: BiomeKind,
+    flip_x: bool,
+    flip_y: bool,
     gate_tiles: Vec<(u16, u16)>,
 ) -> String {
-    // Decorative torches tucked cleanly in outer corners
-    for &(dx, dy) in &[(1, 1), (12, 1), (1, 8), (12, 8)] {
+    carve_organic_corners(map, rx, ry, rw, rh, biome.is_outdoor());
+
+    // Outer corner braziers well clear of doorway sockets & puzzle lanes
+    for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
+        let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
         map.initial_props.push(PropSpawn {
             kind: PropKind::Torch,
-            x: (rx + dx) as f32 + 0.5,
-            y: (ry + dy) as f32 + 0.5,
+            x: tx as f32 + 0.5,
+            y: ty as f32 + 0.5,
             relic_kind: None,
             pedestal_tile: None,
         });
@@ -923,14 +1073,25 @@ fn dress_puzzle_room(
 
     match variant {
         PuzzleVariant::IceBoulder => {
-            // Self-contained horizontal Ice-Boulder PressurePlate lane at ly = 5:
-            // Boulder at lx=3, Water stretch lx=5..10 (ly=4..7), PressurePlate at lx=10, Bumper wall at lx=11.
-            // Outer walkway rows (ly=0..3, ly=7..9) & side columns (lx=0..2, lx=12..13) stay 100% open!
-            let boulder_tile = (rx + 3, ry + 5);
-            let plate_tile = (rx + 10, ry + 5);
-            map.carve_rect(rx + 5, ry + 4, 5, 3, TileKind::Water);
+            // Hardened Frostweight Gate inside 18x12:
+            // - Boulder on dry stone at lx=4, ly=6
+            // - Deep liquid Water moat lx=6..=13, ly=4..=8 completely surrounding PressurePlate at (12, 6)!
+            // - Stone bumper walls at (13, 5..=7) behind the plate.
+            // - Liquid Water halts/sinks boulders unless frozen with Ice, so freezing an Ice bridge is REQUIRED!
+            for ly in 4..=8 {
+                for lx in 6..=13 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                    map.set_tile(tx, ty, TileKind::Water);
+                }
+            }
+            for ly in 5..=7 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, 13, ly, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
+            let boulder_tile = map_local(rx, ry, rw, rh, 4, 6, flip_x, flip_y);
+            let plate_tile = map_local(rx, ry, rw, rh, 12, 6, flip_x, flip_y);
             map.set_tile(plate_tile.0, plate_tile.1, TileKind::PressurePlate);
-            map.set_tile(rx + 11, ry + 5, TileKind::Wall);
+
             map.initial_props.push(PropSpawn {
                 kind: PropKind::StoneBoulder,
                 x: boulder_tile.0 as f32 + 0.5,
@@ -949,22 +1110,25 @@ fn dress_puzzle_room(
         }
 
         PuzzleVariant::GlassPrism => {
-            // Self-contained interior refraction box at lx=6..12, ly=5..8:
-            // - GlassPrism + PrismPedestal at (rx+6, ry+6)
-            // - Pit moat at (rx+7..rx+10, ry+6)
-            // - BeamSensor recessed at (rx+10, ry+6), shielded by Walls on N/S/E!
-            // - Aiming Shock/Cryo beam south from (rx+6.5, ry+2.5) into GlassPrism refracts east
-            //   across the pit into BeamSensor; direct unrefracted beams are rejected by sim!
-            for wx in 7..=11 {
-                map.set_tile(rx + wx, ry + 5, TileKind::Wall);
-                map.set_tile(rx + wx, ry + 7, TileKind::Wall);
+            // Hardened Prism Cloister inside 18x12:
+            // - GlassPrism + PrismPedestal at (8, 7)
+            // - Pit moat at (9..=11, 7)
+            // - BeamSensor recessed at (12, 7), sealed on N/S/E by walls (9..=13, 6), (9..=13, 8), (13, 7)
+            // - Sim strictly rejects direct unrefracted beams (requires depth >= 1 through GlassPrism!).
+            for wx in 9..=13 {
+                let (nx, ny) = map_local(rx, ry, rw, rh, wx, 6, flip_x, flip_y);
+                let (sx, sy) = map_local(rx, ry, rw, rh, wx, 8, flip_x, flip_y);
+                map.set_tile(nx, ny, TileKind::Wall);
+                map.set_tile(sx, sy, TileKind::Wall);
             }
-            map.set_tile(rx + 11, ry + 6, TileKind::Wall);
-            for px in 7..=9 {
-                map.set_tile(rx + px, ry + 6, TileKind::Pit);
+            let (ex, ey) = map_local(rx, ry, rw, rh, 13, 7, flip_x, flip_y);
+            map.set_tile(ex, ey, TileKind::Wall);
+            for px in 9..=11 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, px, 7, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Pit);
             }
-            let prism_tile = (rx + 6, ry + 6);
-            let sensor_tile = (rx + 10, ry + 6);
+            let prism_tile = map_local(rx, ry, rw, rh, 8, 7, flip_x, flip_y);
+            let sensor_tile = map_local(rx, ry, rw, rh, 12, 7, flip_x, flip_y);
             map.set_tile(prism_tile.0, prism_tile.1, TileKind::PrismPedestal);
             map.set_tile(sensor_tile.0, sensor_tile.1, TileKind::BeamSensor);
             map.prism_pedestals.push(PrismPedestalState {
@@ -989,49 +1153,62 @@ fn dress_puzzle_room(
         }
 
         PuzzleVariant::VoltSluice => {
-            // Self-contained baffled L-bend Volt Sluice conductive puzzle at lx=3..12, ly=2..7:
-            // - Player-side Water pool at (rx+3, ry+3..=6) + (rx+4, ry+5..=6)
-            // - Dry Floor conduit bend at (rx+5, ry+5) -> (rx+6, ry+5) -> (rx+6, ry+4) -> (rx+6, ry+3)
-            //   with a Torch bollard at (rx+6.5, ry+5.5) so wizards cannot walk past the baffle!
-            // - Far-side Water vault sealed by stone walls at (rx+7..=9, ry+3) touching BeamSensor at (rx+10, ry+3)
-            //   (ZERO direct line-of-sight from any walkable tile to far-side water!)
-            // - Spray Steam (Fire+Ice AoE or SteamOrb) into the dry bend and zap the west pool with Shock!
-            for wy in 3..=6 {
-                map.set_tile(rx + 3, ry + wy, TileKind::Water);
+            // Hardened 3-tile-thick baffled L-bend Volt Sluice inside 18x12:
+            // - Player-side Water pool at (4, 4..=7) + (5, 6..=7)
+            // - Dry Floor conduit bend: (6, 6) -> (7, 6) [Torch bollard] -> (8, 6) -> (8, 5) -> (8, 4)
+            // - Far-side Water vault sealed by 3-tile inner baffle (5..=7, 4..=5) + outer walls:
+            //   (9..=12, 4) Water touching BeamSensor at (13, 4).
+            // - ZERO straight or diagonal ray angle from ANY reachable tile can hit far-side water!
+            // - Torch bollard at (7, 6) + full-path Blink collision stops walking or blinking into vault!
+            for wy in 4..=7 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, 4, wy, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Water);
             }
-            for wy in 5..=6 {
-                map.set_tile(rx + 4, ry + wy, TileKind::Water);
+            for wy in 6..=7 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, 5, wy, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Water);
             }
-            for wx in 7..=9 {
-                map.set_tile(rx + wx, ry + 3, TileKind::Water);
+            for wx in 9..=12 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, wx, 4, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Water);
             }
-            // Stone baffle & capacitor vault housing (blocks all direct ShockBeams to far-side water!)
-            for wx in 4..=11 {
-                map.set_tile(rx + wx, ry + 2, TileKind::Wall);
+            // Top vault wall (5..=14, 3)
+            for wx in 5..=14 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, wx, 3, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
             }
-            for wx in 4..=5 {
-                map.set_tile(rx + wx, ry + 3, TileKind::Wall);
-                map.set_tile(rx + wx, ry + 4, TileKind::Wall);
-            }
-            for wx in 7..=11 {
-                map.set_tile(rx + wx, ry + 4, TileKind::Wall);
-            }
-            map.set_tile(rx + 7, ry + 5, TileKind::Wall);
+            // Thick 3x2 inner baffle (5..=7, 4..=5) — mathematically eliminates every diagonal angle!
             for wx in 5..=7 {
-                map.set_tile(rx + wx, ry + 6, TileKind::Wall);
+                for wy in 4..=5 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, wx, wy, flip_x, flip_y);
+                    map.set_tile(tx, ty, TileKind::Wall);
+                }
             }
-            map.set_tile(rx + 11, ry + 3, TileKind::Wall);
+            // Lower capacitor wall (9..=14, 5), east cap (14, 4), elbow cap (9, 6), south wall (6..=9, 7)
+            for wx in 9..=14 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, wx, 5, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
+            let (ec_x, ec_y) = map_local(rx, ry, rw, rh, 14, 4, flip_x, flip_y);
+            map.set_tile(ec_x, ec_y, TileKind::Wall);
+            let (eb_x, eb_y) = map_local(rx, ry, rw, rh, 9, 6, flip_x, flip_y);
+            map.set_tile(eb_x, eb_y, TileKind::Wall);
+            for wx in 6..=9 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, wx, 7, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
 
-            // Torch bollard at the bend mouth (rx+6, ry+5) stops walking into the vault while Steam flows around it
+            // Torch bollard at (7, 6) blocks walking/blinking into the conduit while Steam flows cleanly around it
+            let bollard = map_local(rx, ry, rw, rh, 7, 6, flip_x, flip_y);
             map.initial_props.push(PropSpawn {
                 kind: PropKind::Torch,
-                x: (rx + 6) as f32 + 0.5,
-                y: (ry + 5) as f32 + 0.5,
+                x: bollard.0 as f32 + 0.5,
+                y: bollard.1 as f32 + 0.5,
                 relic_kind: None,
                 pedestal_tile: None,
             });
 
-            let sensor_tile = (rx + 10, ry + 3);
+            let sensor_tile = map_local(rx, ry, rw, rh, 13, 4, flip_x, flip_y);
             map.set_tile(sensor_tile.0, sensor_tile.1, TileKind::BeamSensor);
             map.puzzle_links.push(PuzzleLink {
                 id: puzzle_id,
@@ -1045,11 +1222,57 @@ fn dress_puzzle_room(
     }
 }
 
-fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
+fn pick_biome_hazards(biome: BiomeKind, rng: &mut ChaCha8Rng) -> [HazardDressing; 2] {
+    let preferred: &[HazardDressing] = match biome {
+        BiomeKind::HighlandRuins => &[
+            HazardDressing::WaterBasin,
+            HazardDressing::BrazierHall,
+            HazardDressing::FrostRink,
+        ],
+        BiomeKind::AutumnSanctuary => &[
+            HazardDressing::OilField,
+            HazardDressing::BrazierHall,
+            HazardDressing::WaterBasin,
+        ],
+        BiomeKind::MidnightCrypt => &[
+            HazardDressing::BoneYard,
+            HazardDressing::OilField,
+            HazardDressing::PitChasms,
+        ],
+        BiomeKind::ObsidianCitadel => &[
+            HazardDressing::PitChasms,
+            HazardDressing::BrazierHall,
+            HazardDressing::FrostRink,
+        ],
+    };
+    let h0 = preferred[rng.gen_range(0..preferred.len())];
+    let mut others: Vec<HazardDressing> = [
+        HazardDressing::WaterBasin,
+        HazardDressing::OilField,
+        HazardDressing::PitChasms,
+        HazardDressing::BoneYard,
+        HazardDressing::BrazierHall,
+        HazardDressing::FrostRink,
+    ]
+    .into_iter()
+    .filter(|&h| h != h0)
+    .collect();
+    let h1 = if rng.gen_bool(0.65) {
+        let pref_alt: Vec<HazardDressing> = preferred.iter().copied().filter(|&h| h != h0).collect();
+        pref_alt[rng.gen_range(0..pref_alt.len())]
+    } else {
+        others.swap_remove(rng.gen_range(0..others.len()))
+    };
+    [h0, h1]
+}
+
+fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_seed: u32) -> DungeonMap {
     let mixed = seed ^ ((floor as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut rng = ChaCha8Rng::seed_from_u64(mixed);
 
     let mut map = DungeonMap::new_solid(MAP_W, MAP_H);
+    map.biome = biome;
+    map.biome_seed = biome_seed;
 
     // 1. Walk 6-cell non-intersecting spine:
     //    0: Vestibule -> 1: Combat I -> 2: Puzzle I -> 3: Combat II -> 4: Puzzle II -> 5: Boss Sanctum
@@ -1059,9 +1282,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         occupied[cy][cx] = true;
     }
 
-    // 2. Attach 2 dead-end branches to free grid cells adjacent to spine rooms:
-    //    - Relic/Altar Side Room (prefer Combat I or Combat II)
-    //    - Secret Room behind CrackedWall (prefer Combat II, Combat I, Puzzle I, Puzzle II)
+    // 2. Attach 2 dead-end branches to free grid cells adjacent to spine rooms
     let find_free_neighbor = |host_candidates: &[usize],
                               occ: &mut [[bool; GRID_COLS]; GRID_ROWS],
                               rng: &mut ChaCha8Rng|
@@ -1104,7 +1325,6 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         puzzle_bag.swap(i, j);
     }
 
-    // Distinct templates & hazard dressings for Combat I and Combat II
     let mut templates = [
         CombatTemplate::PillarNave,
         CombatTemplate::TwinBridgeCistern,
@@ -1113,24 +1333,13 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         CombatTemplate::CornerAlcoves,
         CombatTemplate::CentralDais,
     ];
-    let mut hazards = [
-        HazardDressing::WaterBasin,
-        HazardDressing::OilField,
-        HazardDressing::PitChasms,
-        HazardDressing::BoneYard,
-        HazardDressing::BrazierHall,
-        HazardDressing::FrostRink,
-    ];
     for i in (1..templates.len()).rev() {
         let j = rng.gen_range(0..=i);
         templates.swap(i, j);
     }
-    for i in (1..hazards.len()).rev() {
-        let j = rng.gen_range(0..=i);
-        hazards.swap(i, j);
-    }
+    let hazards = pick_biome_hazards(biome, &mut rng);
 
-    // 4. Carve all spine rooms & corridors first
+    // 4. Carve all spine + branch open clearings (18x12 inside 24x18 cells)
     for &(cx, cy) in &spine {
         let (rx, ry, rw, rh) = cell_room_rect(cx, cy);
         map.carve_rect(rx, ry, rw, rh, TileKind::Floor);
@@ -1144,12 +1353,9 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         map.carve_rect(rx, ry, rw, rh, TileKind::Floor);
     }
 
-    // Carve spine corridors:
-    // 0->1: DoorOpen
+    // Carve 6-tile long, 4-tile wide connecting trails
     let _ = carve_cell_corridor(&mut map, spine[0], spine[1], TileKind::Floor, TileKind::DoorOpen);
-    // 1->2: DoorOpen
     let _ = carve_cell_corridor(&mut map, spine[1], spine[2], TileKind::Floor, TileKind::DoorOpen);
-    // 2->3: Puzzle I PortcullisClosed!
     let (gate1_tiles, _) = carve_cell_corridor(
         &mut map,
         spine[2],
@@ -1157,9 +1363,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         TileKind::PortcullisClosed,
         TileKind::Floor,
     );
-    // 3->4: DoorOpen
     let _ = carve_cell_corridor(&mut map, spine[3], spine[4], TileKind::Floor, TileKind::DoorOpen);
-    // 4->5: Puzzle II PortcullisClosed on puzzle side + Boss seal tiles on boss side!
     let (gate2_tiles, boss_seal_tiles) = carve_cell_corridor(
         &mut map,
         spine[4],
@@ -1169,19 +1373,17 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     );
 
     // -------------------------------------------------------------------------
-    // Room 0: Start Vestibule
+    // Room 0: Start Vestibule / Trailhead Clearing
     // -------------------------------------------------------------------------
     let (r0x, r0y, r0w, r0h) = cell_room_rect(spine[0].0, spine[0].1);
-    for &(dx, dy) in &[(0, 0), (13, 0), (0, 9), (13, 9)] {
-        map.set_tile(r0x + dx, r0y + dy, TileKind::Wall);
-    }
+    carve_organic_corners(&mut map, r0x, r0y, r0w, r0h, biome.is_outdoor());
     map.spawn_points = vec![
-        (r0x as f32 + 5.5, r0y as f32 + 4.5),
-        (r0x as f32 + 5.5, r0y as f32 + 6.5),
-        (r0x as f32 + 7.5, r0y as f32 + 4.5),
-        (r0x as f32 + 7.5, r0y as f32 + 6.5),
+        (r0x as f32 + 7.5, r0y as f32 + 5.5),
+        (r0x as f32 + 7.5, r0y as f32 + 7.5),
+        (r0x as f32 + 9.5, r0y as f32 + 5.5),
+        (r0x as f32 + 9.5, r0y as f32 + 7.5),
     ];
-    for &(dx, dy) in &[(2, 2), (11, 2), (2, 7), (11, 7)] {
+    for &(dx, dy) in &[(3, 2), (14, 2), (3, 9), (14, 9)] {
         map.initial_props.push(PropSpawn {
             kind: PropKind::Torch,
             x: (r0x + dx) as f32 + 0.5,
@@ -1199,13 +1401,15 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         h: r0h,
         discovered: true,
         cleared: true,
-        label: format!("Floor {} Vestibule", floor),
+        label: format!("Floor {} — {}", floor, biome.display_name()),
     };
 
     // -------------------------------------------------------------------------
-    // Room 1: Combat Chamber I
+    // Room 1: Combat Zone I
     // -------------------------------------------------------------------------
     let (r1x, r1y, r1w, r1h) = cell_room_rect(spine[1].0, spine[1].1);
+    let c1_fx = rng.gen_bool(0.5);
+    let c1_fy = rng.gen_bool(0.5);
     let r1_label = dress_combat_room(
         &mut map,
         1,
@@ -1214,9 +1418,12 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         r1w,
         r1h,
         floor,
+        biome,
         false,
         templates[0],
         hazards[0],
+        c1_fx,
+        c1_fy,
         &mut rng,
     );
     let r1 = RoomInfo {
@@ -1232,10 +1439,24 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     };
 
     // -------------------------------------------------------------------------
-    // Room 2: Calm Puzzle Gate I (from shuffle-bag slot 0)
+    // Room 2: Calm Puzzle Gate I (mirrored for per-seed variety!)
     // -------------------------------------------------------------------------
     let (r2x, r2y, r2w, r2h) = cell_room_rect(spine[2].0, spine[2].1);
-    let r2_label = dress_puzzle_room(&mut map, 0, puzzle_bag[0], r2x, r2y, gate1_tiles);
+    let p1_fx = rng.gen_bool(0.5);
+    let p1_fy = rng.gen_bool(0.5);
+    let r2_label = dress_puzzle_room(
+        &mut map,
+        0,
+        puzzle_bag[0],
+        r2x,
+        r2y,
+        r2w,
+        r2h,
+        biome,
+        p1_fx,
+        p1_fy,
+        gate1_tiles,
+    );
     let r2 = RoomInfo {
         id: 2,
         kind: RoomKind::Puzzle,
@@ -1249,9 +1470,11 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     };
 
     // -------------------------------------------------------------------------
-    // Room 3: Combat Chamber II
+    // Room 3: Combat Zone II
     // -------------------------------------------------------------------------
     let (r3x, r3y, r3w, r3h) = cell_room_rect(spine[3].0, spine[3].1);
+    let c2_fx = rng.gen_bool(0.5);
+    let c2_fy = rng.gen_bool(0.5);
     let r3_label = dress_combat_room(
         &mut map,
         3,
@@ -1260,9 +1483,12 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         r3w,
         r3h,
         floor,
+        biome,
         true,
         templates[1],
         hazards[1],
+        c2_fx,
+        c2_fy,
         &mut rng,
     );
     let r3 = RoomInfo {
@@ -1278,10 +1504,24 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     };
 
     // -------------------------------------------------------------------------
-    // Room 4: Calm Puzzle Gate II (from shuffle-bag slot 1 — distinct from Gate I!)
+    // Room 4: Calm Puzzle Gate II (distinct from Gate I, mirrored per seed!)
     // -------------------------------------------------------------------------
     let (r4x, r4y, r4w, r4h) = cell_room_rect(spine[4].0, spine[4].1);
-    let r4_label = dress_puzzle_room(&mut map, 1, puzzle_bag[1], r4x, r4y, gate2_tiles);
+    let p2_fx = rng.gen_bool(0.5);
+    let p2_fy = rng.gen_bool(0.5);
+    let r4_label = dress_puzzle_room(
+        &mut map,
+        1,
+        puzzle_bag[1],
+        r4x,
+        r4y,
+        r4w,
+        r4h,
+        biome,
+        p2_fx,
+        p2_fy,
+        gate2_tiles,
+    );
     let r4 = RoomInfo {
         id: 4,
         kind: RoomKind::Puzzle,
@@ -1295,20 +1535,18 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     };
 
     // -------------------------------------------------------------------------
-    // Room 5: Boss Sanctum — The Reliquary Lich
+    // Room 5: Boss Sanctum — The Reliquary Lich (spacious 18x12 arena!)
     // -------------------------------------------------------------------------
     let (r5x, r5y, r5w, r5h) = cell_room_rect(spine[5].0, spine[5].1);
-    for &(dx, dy) in &[(0, 0), (13, 0), (0, 9), (13, 9)] {
-        map.set_tile(r5x + dx, r5y + dy, TileKind::Wall);
-    }
-    // 2 Water reflection pools + 2 tactical pillars + 2 prisms + 2 boulders + 2 oil casks (all clear of N/E/S/W doors!)
-    map.carve_rect(r5x + 1, r5y + 1, 3, 2, TileKind::Water);
-    map.carve_rect(r5x + 1, r5y + 7, 3, 2, TileKind::Water);
-    map.set_tile(r5x + 4, r5y + 2, TileKind::Wall);
-    map.set_tile(r5x + 4, r5y + 7, TileKind::Wall);
+    carve_organic_corners(&mut map, r5x, r5y, r5w, r5h, biome.is_outdoor());
+    // 2 reflection pools + 2 tactical pillars + 2 prisms + 2 boulders + 2 oil casks (all clear of doorways!)
+    map.carve_rect(r5x + 2, r5y + 1, 3, 2, TileKind::Water);
+    map.carve_rect(r5x + 2, r5y + 9, 3, 2, TileKind::Water);
+    map.set_tile(r5x + 5, r5y + 3, TileKind::Wall);
+    map.set_tile(r5x + 5, r5y + 8, TileKind::Wall);
 
-    let boss_prism_1 = (r5x + 9, r5y + 2);
-    let boss_prism_2 = (r5x + 9, r5y + 7);
+    let boss_prism_1 = (r5x + 12, r5y + 3);
+    let boss_prism_2 = (r5x + 12, r5y + 8);
     for ptile in [boss_prism_1, boss_prism_2] {
         map.set_tile(ptile.0, ptile.1, TileKind::PrismPedestal);
         map.prism_pedestals.push(PrismPedestalState {
@@ -1323,7 +1561,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
             pedestal_tile: Some(ptile),
         });
     }
-    for &(dx, dy) in &[(4, 4), (9, 5)] {
+    for &(dx, dy) in &[(5, 5), (12, 6)] {
         map.initial_props.push(PropSpawn {
             kind: PropKind::StoneBoulder,
             x: (r5x + dx) as f32 + 0.5,
@@ -1332,7 +1570,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
             pedestal_tile: None,
         });
     }
-    for &(dx, dy) in &[(11, 2), (11, 7)] {
+    for &(dx, dy) in &[(14, 3), (14, 8)] {
         map.initial_props.push(PropSpawn {
             kind: PropKind::OilCask,
             x: (r5x + dx) as f32 + 0.5,
@@ -1341,7 +1579,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
             pedestal_tile: None,
         });
     }
-    for &(dx, dy) in &[(2, 3), (12, 1), (2, 6), (12, 8)] {
+    for &(dx, dy) in &[(3, 3), (15, 2), (3, 8), (15, 9)] {
         map.initial_props.push(PropSpawn {
             kind: PropKind::Torch,
             x: (r5x + dx) as f32 + 0.5,
@@ -1351,13 +1589,12 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         });
     }
 
-    // Compute boss_entry_pull 2 tiles inside the Boss Sanctum from the entry corridor!
     let boss_enter_from = Cardinal::between(spine[4], spine[5]).opposite();
     let boss_entry_pull = match boss_enter_from {
-        Cardinal::West => (r5x as f32 + 2.5, r5y as f32 + 4.5),
-        Cardinal::East => (r5x as f32 + 11.5, r5y as f32 + 4.5),
-        Cardinal::North => (r5x as f32 + 6.5, r5y as f32 + 2.5),
-        Cardinal::South => (r5x as f32 + 6.5, r5y as f32 + 7.5),
+        Cardinal::West => (r5x as f32 + 2.5, r5y as f32 + 6.0),
+        Cardinal::East => (r5x as f32 + 15.5, r5y as f32 + 6.0),
+        Cardinal::North => (r5x as f32 + 9.0, r5y as f32 + 2.5),
+        Cardinal::South => (r5x as f32 + 9.0, r5y as f32 + 9.5),
     };
     map.boss_room_id = Some(5);
     map.boss_gate_tiles = boss_seal_tiles;
@@ -1365,8 +1602,8 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
 
     map.initial_enemies.push(EnemySpawn {
         kind: EnemyKind::ReliquaryLich,
-        x: r5x as f32 + 6.5,
-        y: r5y as f32 + 4.5,
+        x: r5x as f32 + 9.0,
+        y: r5y as f32 + 6.0,
         room_id: 5,
     });
     let r5 = RoomInfo {
@@ -1388,9 +1625,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     // -------------------------------------------------------------------------
     if let Some((host_idx, scell)) = secret_branch {
         let (sx, sy, sw, sh) = cell_room_rect(scell.0, scell.1);
-        for &(dx, dy) in &[(0, 0), (13, 0), (0, 9), (13, 9)] {
-            map.set_tile(sx + dx, sy + dy, TileKind::Wall);
-        }
+        carve_organic_corners(&mut map, sx, sy, sw, sh, biome.is_outdoor());
         let (cracked_tiles, _) = carve_cell_corridor(
             &mut map,
             spine[host_idx],
@@ -1402,23 +1637,23 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         map.secret_room_id = Some(6);
 
         let secret_relic = RelicKind::ALL[rng.gen_range(0..RelicKind::ALL.len())];
-        map.set_tile(sx + 4, sy + 4, TileKind::RelicPedestal);
-        map.set_tile(sx + 9, sy + 4, TileKind::CursedAltar);
+        map.set_tile(sx + 6, sy + 6, TileKind::RelicPedestal);
+        map.set_tile(sx + 11, sy + 6, TileKind::CursedAltar);
         map.initial_props.push(PropSpawn {
             kind: PropKind::RelicPickup,
-            x: (sx + 4) as f32 + 0.5,
-            y: (sy + 4) as f32 + 0.5,
+            x: (sx + 6) as f32 + 0.5,
+            y: (sy + 6) as f32 + 0.5,
             relic_kind: Some(secret_relic),
             pedestal_tile: None,
         });
         map.initial_props.push(PropSpawn {
             kind: PropKind::CursedAltarProp,
-            x: (sx + 9) as f32 + 0.5,
-            y: (sy + 4) as f32 + 0.5,
+            x: (sx + 11) as f32 + 0.5,
+            y: (sy + 6) as f32 + 0.5,
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
         });
-        for &(dx, dy) in &[(2, 2), (11, 7)] {
+        for &(dx, dy) in &[(3, 3), (14, 8)] {
             map.initial_props.push(PropSpawn {
                 kind: PropKind::Torch,
                 x: (sx + dx) as f32 + 0.5,
@@ -1445,9 +1680,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     // -------------------------------------------------------------------------
     if let Some((host_idx, bcell)) = relic_branch {
         let (bx, by, bw, bh) = cell_room_rect(bcell.0, bcell.1);
-        for &(dx, dy) in &[(0, 0), (13, 0), (0, 9), (13, 9)] {
-            map.set_tile(bx + dx, by + dy, TileKind::Wall);
-        }
+        carve_organic_corners(&mut map, bx, by, bw, bh, biome.is_outdoor());
         let _ = carve_cell_corridor(
             &mut map,
             spine[host_idx],
@@ -1457,23 +1690,23 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
         );
 
         let side_relic = RelicKind::ALL[rng.gen_range(0..RelicKind::ALL.len())];
-        map.set_tile(bx + 4, by + 4, TileKind::RelicPedestal);
-        map.set_tile(bx + 9, by + 4, TileKind::CursedAltar);
+        map.set_tile(bx + 6, by + 6, TileKind::RelicPedestal);
+        map.set_tile(bx + 11, by + 6, TileKind::CursedAltar);
         map.initial_props.push(PropSpawn {
             kind: PropKind::RelicPickup,
-            x: (bx + 4) as f32 + 0.5,
-            y: (by + 4) as f32 + 0.5,
+            x: (bx + 6) as f32 + 0.5,
+            y: (by + 6) as f32 + 0.5,
             relic_kind: Some(side_relic),
             pedestal_tile: None,
         });
         map.initial_props.push(PropSpawn {
             kind: PropKind::CursedAltarProp,
-            x: (bx + 9) as f32 + 0.5,
-            y: (by + 4) as f32 + 0.5,
+            x: (bx + 11) as f32 + 0.5,
+            y: (by + 6) as f32 + 0.5,
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
         });
-        for &(dx, dy) in &[(2, 2), (11, 7)] {
+        for &(dx, dy) in &[(3, 3), (14, 8)] {
             map.initial_props.push(PropSpawn {
                 kind: PropKind::Torch,
                 x: (bx + dx) as f32 + 0.5,
@@ -1499,18 +1732,19 @@ fn generate_procedural_floor_once(seed: u64, floor: u8) -> DungeonMap {
     map
 }
 
-/// Deterministic seeded procedural 5x5 spine-with-branches dungeon floor (80x60 tiles)
+/// Deterministic seeded procedural multi-biome 5x5 spine-with-branches floor (120x90 tiles)
 /// with built-in generate-and-verify solvability guarantee.
 pub fn generate_procedural_floor(seed: u64, floor: u8) -> DungeonMap {
+    let biome = pick_biome_for_floor(seed, floor);
+    let biome_seed = ((seed ^ (seed >> 32)) as u32).wrapping_add((floor as u32).wrapping_mul(0x9E37_79B9));
     for attempt in 0u64..16 {
         let trial_seed = seed.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let candidate = generate_procedural_floor_once(trial_seed, floor);
+        let candidate = generate_procedural_floor_once(trial_seed, floor, biome, biome_seed);
         if verify_floor_solvable(&candidate).is_ok() {
             return candidate;
         }
     }
-    // Final deterministic fallback
-    generate_procedural_floor_once(seed ^ 0x55AA_33CC_1122_7788, floor)
+    generate_procedural_floor_once(seed ^ 0x55AA_33CC_1122_7788, floor, biome, biome_seed)
 }
 
 fn bfs_reachable(
@@ -1540,14 +1774,14 @@ fn bfs_reachable(
             if visited[idx] {
                 continue;
             }
-            let tile = map.tiles[idx];
-            let walkable = match tile {
-                TileKind::Void | TileKind::Wall | TileKind::Pit => false,
+            let t = map.tile(nx, ny);
+            let passable = match t {
+                TileKind::Wall | TileKind::Void | TileKind::Pit => false,
                 TileKind::PortcullisClosed => pass_gates,
                 TileKind::CrackedWall => pass_cracked,
                 _ => true,
             };
-            if walkable {
+            if passable {
                 visited[idx] = true;
                 q.push_back((ux, uy));
             }
@@ -1556,25 +1790,22 @@ fn bfs_reachable(
     visited
 }
 
-/// Verifies that a procedurally generated dungeon floor is fully connected,
-/// non-overlapping, and solo-solvable from Vestibule through both puzzle gates to the Lich.
+/// Validates solvability of a generated floor:
+/// 1. Every spawn point, initial enemy, and initial prop sits on a non-solid, non-pit tile.
+/// 2. All rooms (including Boss Sanctum, Secret Room, and Relic Side Room) are reachable.
+/// 3. Both puzzle gates have distinct mechanisms and valid reachable triggers (mirror-aware!).
+/// 4. Secret Room has CrackedWall + RelicPickup; Boss Sanctum has ReliquaryLich + tactical props.
 pub fn verify_floor_solvable(map: &DungeonMap) -> Result<(), String> {
-    if map.spawn_points.is_empty() {
-        return Err("No spawn points defined".into());
-    }
-    let start = (
-        map.spawn_points[0].0.floor() as u16,
-        map.spawn_points[0].1.floor() as u16,
-    );
-    if map.tile(start.0 as i32, start.1 as i32).is_solid() {
-        return Err("Primary spawn point is on a solid tile".into());
-    }
+    let &(sx, sy) = map
+        .spawn_points
+        .first()
+        .ok_or_else(|| "Missing spawn_points".to_string())?;
+    let start = (sx.floor() as u16, sy.floor() as u16);
 
-    // 0. Check every spawn point, initial enemy, and initial prop sits on a non-solid, non-pit tile.
-    for &(sx, sy) in &map.spawn_points {
-        let t = map.tile(sx.floor() as i32, sy.floor() as i32);
+    for &(px, py) in &map.spawn_points {
+        let t = map.tile(px.floor() as i32, py.floor() as i32);
         if t.is_solid() || t == TileKind::Pit {
-            return Err(format!("Spawn point ({}, {}) sits on {:?} tile", sx, sy, t));
+            return Err(format!("Spawn point ({}, {}) sits on {:?} tile", px, py, t));
         }
     }
     for e in &map.initial_enemies {
@@ -1616,7 +1847,7 @@ pub fn verify_floor_solvable(map: &DungeonMap) -> Result<(), String> {
         }
     }
 
-    // 2. Verify we have 2 distinct puzzle gates and every puzzle link is valid & solvable!
+    // 2. Verify we have 2 distinct puzzle gates and every puzzle link is valid & solvable (mirror-aware!).
     if map.puzzle_links.len() < 2 {
         return Err(format!(
             "Expected at least 2 puzzle links, got {}",
@@ -1630,7 +1861,6 @@ pub fn verify_floor_solvable(map: &DungeonMap) -> Result<(), String> {
         ));
     }
 
-    // Check Gate I puzzle is reachable BEFORE any gate opens
     let pre_gate = bfs_reachable(map, start, false, false);
     for (idx, link) in map.puzzle_links.iter().enumerate() {
         let reach = if idx == 0 { &pre_gate } else { &all_reach };
@@ -1659,12 +1889,17 @@ pub fn verify_floor_solvable(map: &DungeonMap) -> Result<(), String> {
                 let ped = map
                     .prism_pedestals
                     .iter()
-                    .find(|ped| ped.tile.1 == sy && ped.tile.0 < sx)
+                    .find(|ped| ped.tile.1 == sy && ped.tile.0 != sx && ped.tile.0.abs_diff(sx) <= 6)
                     .ok_or_else(|| "Missing PrismPedestal aligned with BeamSensor".to_string())?;
                 if !reach[map.idx(ped.tile.0, ped.tile.1)] {
                     return Err("GlassPrism pedestal is not reachable".into());
                 }
-                for x in (ped.tile.0 + 1)..sx {
+                let (lo, hi) = if ped.tile.0 < sx {
+                    (ped.tile.0 + 1, sx)
+                } else {
+                    (sx + 1, ped.tile.0)
+                };
+                for x in lo..hi {
                     if map.tile(x as i32, sy as i32).is_solid() {
                         return Err(format!(
                             "Solid tile at ({}, {}) blocks prism->sensor beam",
@@ -1675,11 +1910,16 @@ pub fn verify_floor_solvable(map: &DungeonMap) -> Result<(), String> {
             }
             PuzzleTriggerKind::ConductiveChannel => {
                 let (sx, sy) = link.trigger_tile;
-                // Must have water directly west of sensor (sx-1, sy) and reachable player-side water
-                if map.tile(sx as i32 - 1, sy as i32) != TileKind::Water {
+                // Mirror-aware: water adjacent to sensor on either east or west side!
+                let dir_to_pool: i32 = if map.tile(sx as i32 - 1, sy as i32) == TileKind::Water {
+                    -1
+                } else if map.tile(sx as i32 + 1, sy as i32) == TileKind::Water {
+                    1
+                } else {
                     return Err("VoltSluice sensor missing adjacent far-side Water".into());
-                }
-                if !reach[map.idx(sx.saturating_sub(7), sy)] {
+                };
+                let player_pool_x = (sx as i32 + dir_to_pool * 9) as u16;
+                if !reach[map.idx(player_pool_x, sy)] {
                     return Err("VoltSluice player-side water channel is not reachable".into());
                 }
             }

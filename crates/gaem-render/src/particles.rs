@@ -1077,6 +1077,48 @@ impl ParticleSystem {
             }
         }
 
+        // Swirling rising summoning sparks from active SpawnTelegraph portals!
+        for tg in &snap.spawn_telegraphs {
+            if !Self::in_range(tg.x, tg.y, focus_xz, amb_rad + 4.0) {
+                continue;
+            }
+            let count = if tg.is_boss { 3 } else { 2 };
+            let (col, end_col) = if tg.is_boss {
+                ([1.0, 0.86, 0.32], [1.0, 0.24, 0.18])
+            } else {
+                ([1.0, 0.58, 1.0], [0.58, 0.18, 1.0])
+            };
+            let spread = if tg.is_boss { 1.15 } else { 0.65 };
+            for _ in 0..count {
+                self.spawn_with(|rng| {
+                    let ang = rng.range(0.0, std::f32::consts::TAU);
+                    let rad = rng.range(0.15, spread);
+                    Particle {
+                        pos: Vec3::new(
+                            tg.x + ang.cos() * rad,
+                            rng.range(0.06, 0.45),
+                            tg.y + ang.sin() * rad,
+                        ),
+                        vel: Vec3::new(
+                            -ang.sin() * rng.range(0.6, 1.5),
+                            rng.range(1.8, 3.6),
+                            ang.cos() * rng.range(0.6, 1.5),
+                        ),
+                        drag: 1.6,
+                        gravity_y: 1.4,
+                        size: rng.range(0.10, 0.17),
+                        color: col,
+                        end_color: end_col,
+                        age: 0.0,
+                        lifetime: rng.range(0.24, 0.52),
+                        shape: ParticleShape::Spark,
+                        emissive: true,
+                        bounce: false,
+                    }
+                });
+            }
+        }
+
         for beam in &snap.beams {
             if !Self::in_range(beam.x1, beam.y1, focus_xz, amb_rad + 6.0)
                 && !Self::in_range(beam.x2, beam.y2, focus_xz, amb_rad + 6.0)

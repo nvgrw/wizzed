@@ -97,6 +97,17 @@ fn fs_main(in: WaterOut) -> @location(0) vec4<f32> {
     var spec_accum = vec3<f32>(0.0);
     let spec_thresh = select(0.84, 0.89, mode > 1.5);
 
+    // Directional sun/moon reflection & crisp water sparkles in outdoor biomes!
+    let sun_strength = u_scene.sun_dir_strength.w;
+    if (sun_strength > 0.01) {
+        let sun_dir = normalize(u_scene.sun_dir_strength.xyz);
+        let sun_col = u_scene.sun_color_mist.rgb * sun_strength;
+        accum = accum + sun_col * (max(dot(n_water, sun_dir), 0.35) * 0.78);
+        let h_sun = normalize(sun_dir + v_dir);
+        let sp_sun = smoothstep(spec_thresh, spec_thresh + 0.04, max(dot(n_water, h_sun), 0.0));
+        spec_accum = spec_accum + sun_col * (sp_sun * 0.90);
+    }
+
     for (var i: u32 = 0u; i < MAX_LIGHTS; i = i + 1u) {
         if (i >= light_count) {
             break;

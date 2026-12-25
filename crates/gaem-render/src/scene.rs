@@ -386,6 +386,78 @@ impl FrameLists {
             ));
         }
 
+        // 6b. Arcane Encounter-on-Entry Spawn Telegraph Portals (`snap.spawn_telegraphs`)!
+        for tg in &snap.spawn_telegraphs {
+            if (tg.x - focus_xz.x).abs() > 21.0 || (tg.y - focus_xz.y).abs() > 21.0 {
+                continue;
+            }
+            let prog = tg.progress.clamp(0.0, 1.0);
+            let pulse = 0.80 + 0.20 * (t * (14.0 + prog * 18.0)).sin();
+            let (ring_col, core_col, base_d, pillar_h) = if tg.is_boss {
+                ([1.0, 0.26, 0.20], [1.0, 0.88, 0.34], 2.85_f32, 2.8 + prog * 4.4)
+            } else {
+                ([0.86, 0.28, 1.0], [1.0, 0.64, 1.0], 1.65_f32, 1.6 + prog * 2.5)
+            };
+
+            // Outer expanding rune ring
+            let outer_d = base_d * (0.45 + 0.68 * prog);
+            self.bb_blend.push(make_flat_xz(
+                tg.x,
+                0.044,
+                tg.y,
+                outer_d,
+                outer_d,
+                t * 2.6,
+                SpriteId::RingCircle,
+                [ring_col[0], ring_col[1], ring_col[2], (0.48 + 0.50 * prog) * pulse],
+                true,
+            ));
+            // Inner converging counter-rotating rune ring (snaps tight as enemy materializes!)
+            let inner_d = (base_d * (1.22 - 0.82 * prog)).max(0.32);
+            self.bb_blend.push(make_flat_xz(
+                tg.x,
+                0.048,
+                tg.y,
+                inner_d,
+                inner_d,
+                -t * 4.2,
+                SpriteId::RingCircle,
+                [core_col[0], core_col[1], core_col[2], (0.42 + 0.56 * prog) * pulse],
+                true,
+            ));
+            // Rising vertical summoning portal pillar
+            let beam_w = base_d * (0.18 + 0.28 * prog);
+            self.bb_blend.push(make_upright(
+                tg.x,
+                0.06,
+                tg.y,
+                beam_w,
+                pillar_h,
+                SpriteId::SoftCircle,
+                [core_col[0], core_col[1], core_col[2], (0.28 + 0.54 * prog) * pulse],
+                true,
+                true,
+                0.04,
+            ));
+            self.glow_insts.push(make_glow_pool(
+                tg.x,
+                0.042,
+                tg.y,
+                base_d * (1.15 + 0.55 * prog),
+                [ring_col[0], ring_col[1], ring_col[2], (0.26 + 0.40 * prog) * pulse],
+                0.85,
+            ));
+            self.glow_insts.push(make_glow_halo(
+                tg.x,
+                0.42 + prog * (if tg.is_boss { 1.8 } else { 1.1 }),
+                tg.y,
+                base_d * (0.95 + 0.55 * prog),
+                [core_col[0], core_col[1], core_col[2], (0.34 + 0.52 * prog) * pulse],
+                0.86,
+                0.45,
+            ));
+        }
+
         // 7. Raised 3D Channeled Beams (`Y = 0.56`)
         for beam in &snap.beams {
             self.push_beam_3d(beam, focus_xz, t);

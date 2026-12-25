@@ -69,42 +69,43 @@ fn solve_puzzle(
 
     match kind {
         PuzzleTriggerKind::PressurePlate => {
-            let snap = world.snapshot_readonly();
-            if let Some(boulder) = snap.props.iter().find(|p| {
+            if let Some(boulder) = world.map().initial_props.iter().find(|p| {
                 p.kind == PropKind::StoneBoulder
                     && p.x >= rx
                     && p.x < rx + room.w as f32
                     && p.y >= ry
                     && p.y < ry + room.h as f32
-            }) {
+            }).cloned() {
                 let (bx, by) = (boulder.x, boulder.y);
-                world.debug_teleport_player(p2, bx + 0.8, by);
-                queue_and_cast(world, p2, &[Element::Ice, Element::Ice], (1.0, 0.0), CastMode::Forward);
-                step_and_collect(world, 55, all_events);
+                let dx = ((trigger_tile.0 as f32 + 0.5) - bx).signum();
+                world.debug_teleport_player(p2, bx + dx * 0.8, by);
+                queue_and_cast(world, p2, &[Element::Ice, Element::Ice], (dx, 0.0), CastMode::Forward);
+                step_and_collect(world, 65, all_events);
 
-                world.debug_teleport_player(p1, bx - 1.1, by);
-                queue_and_cast(world, p1, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::AoE);
+                world.debug_teleport_player(p1, bx - dx * 1.1, by);
+                queue_and_cast(world, p1, &[Element::Shield, Element::Shield], (dx, 0.0), CastMode::AoE);
                 step_and_collect(world, 120, all_events);
             }
         }
         PuzzleTriggerKind::BeamSensor => {
-            let snap = world.snapshot_readonly();
-            if let Some(prism) = snap.props.iter().find(|p| {
+            if let Some(prism) = world.map().initial_props.iter().find(|p| {
                 p.kind == PropKind::GlassPrism
                     && p.x >= rx
                     && p.x < rx + room.w as f32
                     && p.y >= ry
                     && p.y < ry + room.h as f32
-            }) {
+            }).cloned() {
                 let (px, py) = (prism.x, prism.y);
-                world.debug_teleport_player(p2, px, py - 3.5);
-                queue_and_cast(world, p2, &[Element::Shock], (0.0, 1.0), CastMode::Forward);
+                let stand_dy = if (py - ry) >= room.h as f32 * 0.5 { -1.0 } else { 1.0 };
+                let aim_y = -stand_dy;
+                world.debug_teleport_player(p2, px, py + stand_dy * 3.5);
+                queue_and_cast(world, p2, &[Element::Shock], (0.0, aim_y), CastMode::Forward);
                 for _ in 0..15 {
                     world.apply_input(
                         p2,
                         PlayerInput {
                             aim_x: 0.0,
-                            aim_y: 1.0,
+                            aim_y,
                             cast_forward_down: true,
                             ..Default::default()
                         },
@@ -115,7 +116,7 @@ fn solve_puzzle(
                     p2,
                     PlayerInput {
                         aim_x: 0.0,
-                        aim_y: 1.0,
+                        aim_y,
                         cast_forward_down: false,
                         ..Default::default()
                     },
@@ -124,34 +125,56 @@ fn solve_puzzle(
             }
         }
         PuzzleTriggerKind::ConductiveChannel => {
-            world.debug_teleport_player(p1, rx + 5.5, ry + 5.5);
-            queue_and_cast(world, p1, &[Element::Fire, Element::Ice], (1.0, 0.0), CastMode::AoE);
-            step_and_collect(world, 3, all_events);
+            let rcx = rx + room.w as f32 * 0.5;
+            let rcy = ry + room.h as f32 * 0.5;
+            if let Some(bollard) = world
+                .map()
+                .initial_props
+                .iter()
+                .filter(|p| {
+                    p.kind == PropKind::Torch
+                        && p.x >= rx
+                        && p.x < rx + room.w as f32
+                        && p.y >= ry
+                        && p.y < ry + room.h as f32
+                })
+                .min_by(|a, b| {
+                    let da = (a.x - rcx).powi(2) + (a.y - rcy).powi(2);
+                    let db = (b.x - rcx).powi(2) + (b.y - rcy).powi(2);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .cloned()
+            {
+                let dir_x = ((trigger_tile.0 as f32 + 0.5) - bollard.x).signum();
+                world.debug_teleport_player(p1, bollard.x - dir_x * 1.0, bollard.y);
+                queue_and_cast(world, p1, &[Element::Fire, Element::Ice], (dir_x, 0.0), CastMode::AoE);
+                step_and_collect(world, 3, all_events);
 
-            world.debug_teleport_player(p2, rx + 2.0, ry + 5.5);
-            queue_and_cast(world, p2, &[Element::Shock], (1.0, 0.0), CastMode::Forward);
-            for _ in 0..15 {
+                world.debug_teleport_player(p2, bollard.x - dir_x * 4.5, bollard.y);
+                queue_and_cast(world, p2, &[Element::Shock], (dir_x, 0.0), CastMode::Forward);
+                for _ in 0..15 {
+                    world.apply_input(
+                        p2,
+                        PlayerInput {
+                            aim_x: dir_x,
+                            aim_y: 0.0,
+                            cast_forward_down: true,
+                            ..Default::default()
+                        },
+                    );
+                    step_and_collect(world, 1, all_events);
+                }
                 world.apply_input(
                     p2,
                     PlayerInput {
-                        aim_x: 1.0,
+                        aim_x: dir_x,
                         aim_y: 0.0,
-                        cast_forward_down: true,
+                        cast_forward_down: false,
                         ..Default::default()
                     },
                 );
-                step_and_collect(world, 1, all_events);
+                step_and_collect(world, 5, all_events);
             }
-            world.apply_input(
-                p2,
-                PlayerInput {
-                    aim_x: 1.0,
-                    aim_y: 0.0,
-                    cast_forward_down: false,
-                    ..Default::default()
-                },
-            );
-            step_and_collect(world, 5, all_events);
         }
     }
 }
@@ -240,7 +263,7 @@ fn main() {
         solve_puzzle(&mut world, p1, p2, link1.trigger_kind, link1.trigger_tile, &mut all_events);
     }
 
-    // 4. Enter Boss Sanctum dynamically and defeat the Reliquary Lich!
+    // 4. Enter Boss Sanctum dynamically, wait for 0.9s summon telegraph, and defeat the Reliquary Lich!
     let boss_room = world
         .map()
         .rooms
@@ -249,12 +272,12 @@ fn main() {
         .expect("Boss Sanctum missing")
         .clone();
     let (bx0, by0) = (boss_room.x as f32, boss_room.y as f32);
-    world.debug_teleport_player(p1, bx0 + 12.2, by0 + 4.5);
-    world.debug_teleport_player(p2, bx0 + 12.2, by0 + 5.5);
-    // Raise personal Fire/Arcane wards before engaging the Reliquary Lich!
+    world.debug_teleport_player(p1, bx0 + 15.8, by0 + 5.0);
+    world.debug_teleport_player(p2, bx0 + 15.8, by0 + 6.8);
+    // Raise personal Fire/Arcane wards while the Reliquary Lich materializes (0.9s telegraph)!
     queue_and_cast(&mut world, p1, &[Element::Shield, Element::Fire], (-1.0, 0.0), CastMode::SelfCast);
     queue_and_cast(&mut world, p2, &[Element::Shield, Element::Fire], (-1.0, 0.0), CastMode::SelfCast);
-    step_and_collect(&mut world, 5, &mut all_events);
+    step_and_collect(&mut world, 62, &mut all_events);
 
     for cycle in 0..24 {
         let s = world.snapshot();
@@ -267,12 +290,12 @@ fn main() {
         };
         let was_warded = lich.ward_active;
         // Strafe between safe corners of the Boss Sanctum so Lich orbs & fire trails miss!
-        let p1_y = if cycle % 2 == 0 { by0 + 3.5 } else { by0 + 6.2 };
-        let p2_y = if cycle % 2 == 0 { by0 + 6.2 } else { by0 + 3.5 };
-        let p1_pos = if (bx0 + 12.4 - lich.x).abs() >= (lich.x - (bx0 + 1.6)).abs() {
-            (bx0 + 12.4, p1_y)
+        let p1_y = if cycle % 2 == 0 { by0 + 4.2 } else { by0 + 7.5 };
+        let p2_y = if cycle % 2 == 0 { by0 + 7.5 } else { by0 + 4.2 };
+        let p1_pos = if (bx0 + 15.8 - lich.x).abs() >= (lich.x - (bx0 + 2.2)).abs() {
+            (bx0 + 15.8, p1_y)
         } else {
-            (bx0 + 1.6, p1_y)
+            (bx0 + 2.2, p1_y)
         };
         let p2_pos = (p1_pos.0, p2_y);
         world.debug_teleport_player(p1, p1_pos.0, p1_pos.1);

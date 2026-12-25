@@ -389,18 +389,22 @@ impl World {
             }
 
             SpellAction::Blink => {
-                // Phase-dash up to 5.5 tiles along aim without stopping on hazards/pits
+                // Phase-dash up to 5.5 tiles along aim, validating full wall-LOS and solid-prop
+                // clearance so players can cross chasm pits but NEVER bypass walls or puzzle bollards!
                 let mut best = p_pos;
                 for step in 1..=22 {
                     let dist = step as f32 * 0.25;
                     let cand = p_pos + aim * dist;
                     let tile = self.map.tile(cand.x.floor() as i32, cand.y.floor() as i32);
-                    if tile.is_solid() {
+                    if tile.is_solid()
+                        || self.collides_solid_tile(cand, PLAYER_RADIUS, false)
+                        || !self.has_line_of_sight(p_pos, cand)
+                        || self.collides_solid_prop(cand, PLAYER_RADIUS)
+                    {
                         break;
                     }
                     if tile != TileKind::Pit
                         && !self.collides_solid_tile(cand, PLAYER_RADIUS, true)
-                        && !self.collides_solid_prop(cand, PLAYER_RADIUS)
                     {
                         best = cand;
                     }
