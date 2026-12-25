@@ -5,7 +5,7 @@
 //! cutout & translucent billboards, raised 3D beams, and additive volumetric glow halos).
 
 use crate::atlas::SpriteId;
-use crate::lighting::{torch_flicker, wizard_magic_glow};
+use crate::lighting::{fow_visible, torch_flicker, wizard_magic_glow};
 use crate::mesh::WATER_Y;
 use crate::particles::{ParticleShape, ParticleSystem};
 use crate::pipelines::{
@@ -29,6 +29,7 @@ pub struct FrameLists {
     pub prism_insts: Vec<PropInstance>,
     pub dome_insts: Vec<PropInstance>,
     pub ice_cube_insts: Vec<PropInstance>,
+    pub steam_puff_insts: Vec<PropInstance>,
     pub char_insts: [Vec<PropInstance>; CHAR_MODEL_COUNT],
     pub water_tiles: Vec<Water3DInstance>,
     pub has_visible_water: bool,
@@ -55,6 +56,7 @@ impl FrameLists {
     pub fn new() -> Self {
         let char_caps: [usize; CHAR_MODEL_COUNT] = [
             8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96, 24, 16, 64, 48, 32, 8,
+            24, 96, 16, 48, 32, 48,
         ];
         let char_insts = std::array::from_fn(|i| Vec::with_capacity(char_caps[i]));
         Self {
@@ -66,6 +68,7 @@ impl FrameLists {
             prism_insts: Vec::with_capacity(32),
             dome_insts: Vec::with_capacity(16),
             ice_cube_insts: Vec::with_capacity(16),
+            steam_puff_insts: Vec::with_capacity(96),
             char_insts,
             water_tiles: Vec::with_capacity(256),
             has_visible_water: false,
@@ -90,6 +93,7 @@ impl FrameLists {
         self.prism_insts.clear();
         self.dome_insts.clear();
         self.ice_cube_insts.clear();
+        self.steam_puff_insts.clear();
         for insts in &mut self.char_insts {
             insts.clear();
         }
@@ -132,6 +136,7 @@ impl FrameLists {
         &mut self,
         snap: &WorldSnapshot,
         particles: &ParticleSystem,
+        fow_mask: &[u8],
         cam_pos: Vec3,
         cam_fwd: Vec3,
         focus_xz: Vec2,
@@ -142,6 +147,8 @@ impl FrameLists {
 
         let map_w = snap.map.width as i32;
         let map_h = snap.map.height as i32;
+        let map_w_u16 = snap.map.width;
+        let map_h_u16 = snap.map.height;
         let cull_r = 17.0_f32;
         let min_tx = ((focus_xz.x - cull_r).floor() as i32).max(0);
         let max_tx = ((focus_xz.x + cull_r).ceil() as i32).min(map_w - 1);
@@ -149,7 +156,6 @@ impl FrameLists {
         let max_ty = ((focus_xz.y + cull_r).ceil() as i32).min(map_h - 1);
 
         let anim_fast = ((t * 7.0) as u32) & 1;
-        let anim_med = ((t * 4.5) as u32) & 1;
 
         let is_plate_pressed = |tx: i32, ty: i32| -> bool {
             let cx = tx as f32 + 0.5;
@@ -177,6 +183,11 @@ impl FrameLists {
                     if tile == TileKind::Void {
                         continue;
                     }
+                    // Airtight Fog-of-War culling: NEVER emit water, ice, oil, fire, steam, or ground
+                    // decals on undiscovered tiles (`fow_mask[idx] == 0`)!
+                    if !fow_visible(fow_mask, map_w_u16, map_h_u16, tx, ty) {
+                        continue;
+                    }
                     let overlay = snap
                         .map
                         .overlays
@@ -201,7 +212,7 @@ impl FrameLists {
                             uv_rect: SpriteId::Water.uv_rect(),
                             state: [mode, elec, oil, refl_str],
                         });
-                        self.push_tile_overlay_3d(cx, cz, WATER_Y + 0.02, tx, ty, overlay, anim_fast, anim_med, true);
+                        self.push_tile_overlay_3d(cx, cz, WATER_Y + 0.02, tx, ty, overlay, anim_fast, t, true);
                         continue;
                     }
 
@@ -277,24 +288,27 @@ impl FrameLists {
                                 uv_rect: SpriteId::Floor0.uv_rect(),
                                 state: [1.0, 1.0, 0.0, 0.48],
                             });
-                            self.push_tile_overlay_3d(cx, cz, 0.028, tx, ty, overlay, anim_fast, anim_med, false);
+                            self.push_tile_overlay_3d(cx, cz, 0.028, tx, ty, overlay, anim_fast, t, false);
                         }
                         _ => {
-                            self.push_tile_overlay_3d(cx, cz, 0.025, tx, ty, overlay, anim_fast, anim_med, false);
+                            self.push_tile_overlay_3d(cx, cz, 0.025, tx, ty, overlay, anim_fast, t, false);
                         }
                     }
                 }
             }
         }
 
-        // 1b. Sculpted 3D Outdoor Scenery (trees & standing stones along discovered outdoor perimeter walls!)
+        // 1b. Sculpted 3D Outdoor Scenery (trees, oasis palms, ice spires & standing stones strictly in FoW-visible areas!)
         if snap.map.biome.is_outdoor() {
-            self.emit_outdoor_scenery(snap, focus_xz, t);
+            self.emit_outdoor_scenery(snap, fow_mask, focus_xz, t);
         }
 
-        // 2. 3D Props & interactive relics/altars
+        // 2. 3D Props & interactive relics/altars (belt-and-suspenders FoW gate)
         for prop in &snap.props {
-            self.push_prop_3d(prop, snap.map.biome, focus_xz, t, anim_fast);
+            if !fow_visible(fow_mask, map_w_u16, map_h_u16, prop.x.floor() as i32, prop.y.floor() as i32) {
+                continue;
+            }
+            self.push_prop_3d(prop, snap.map.biome, focus_xz, t);
         }
 
         // 3. True 3D Wizards + All 5 3D Hats + Articulated Boots/Staff + Self-Frozen 3D Ice Cubes
@@ -838,6 +852,7 @@ impl FrameLists {
         sort_props_b2f(&mut self.pillar_alpha_insts);
         sort_props_b2f(&mut self.ice_cube_insts);
         sort_props_b2f(&mut self.dome_insts);
+        sort_props_b2f(&mut self.steam_puff_insts);
         if self.bb_blend.len() > 1 {
             let bb_layer = |b: &BillboardInstance| -> u8 {
                 let flags = (b.size_flip[3] + 0.5) as u32;
@@ -871,7 +886,7 @@ impl FrameLists {
         ty: i32,
         overlay: TileOverlayKind,
         anim_fast: u32,
-        anim_med: u32,
+        t: f32,
         on_water: bool,
     ) {
         match overlay {
@@ -924,53 +939,49 @@ impl FrameLists {
                 ));
             }
             TileOverlayKind::Fire => {
-                let fsp = if (anim_fast ^ ((tx + ty) as u32 & 1)) == 0 {
-                    SpriteId::OverlayFire0
-                } else {
-                    SpriteId::OverlayFire1
-                };
-                self.bb_blend.push(make_flat_xz(
+                // Sculpted 3D twisting Flame Plumes (replaces flat 2D OverlayFire billboards!)
+                let seed = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 255) as f32;
+                let flick = (t * 11.5 + seed * 0.37).sin();
+                let twist = t * 2.6 + seed * 0.13;
+                let sy = 0.88 + 0.24 * flick;
+                let sxz = 1.05 - 0.10 * flick;
+                self.char_insts[CharModel::FlamePlume as usize].push(PropInstance {
+                    pos_scale: [cx, y, cz, 0.96],
+                    rot_emissive: [0.06 * flick, twist, -0.05 * flick, 0.96],
+                    tint: [1.0, 0.94, 0.84, 1.0],
+                    scale_xyz: [sxz, sy, sxz, 0.0],
+                });
+                // Secondary smaller corner flame tongue for lush roaring tile fire
+                let ox = (seed * 0.71).cos() * 0.22;
+                let oz = (seed * 0.71).sin() * 0.22;
+                let flick2 = (t * 14.2 + seed * 0.83).cos();
+                self.char_insts[CharModel::FlamePlume as usize].push(PropInstance {
+                    pos_scale: [cx + ox, y, cz + oz, 0.64],
+                    rot_emissive: [-0.06 * flick2, -twist * 1.3, 0.05 * flick2, 0.94],
+                    tint: [1.0, 0.82, 0.56, 1.0],
+                    scale_xyz: [0.92, 0.84 + 0.22 * flick2, 0.92, 0.0],
+                });
+                self.glow_insts.push(make_glow_pool(
                     cx,
-                    y,
+                    y + 0.015,
                     cz,
-                    1.0,
-                    1.0,
+                    1.75,
+                    [1.0, 0.44, 0.12, 0.28 + 0.06 * flick],
                     0.0,
-                    fsp,
-                    [1.0, 1.0, 1.0, 0.88],
-                    true,
-                ));
-                self.bb_blend.push(make_upright(
-                    cx,
-                    y,
-                    cz,
-                    0.82,
-                    0.72,
-                    fsp,
-                    [1.0, 0.92, 0.78, 0.82],
-                    true,
-                    true,
-                    0.08,
                 ));
             }
             TileOverlayKind::Steam => {
-                let ssp = if anim_med == 0 {
-                    SpriteId::OverlaySteam0
-                } else {
-                    SpriteId::OverlaySteam1
-                };
-                self.bb_blend.push(make_upright(
-                    cx,
-                    y + 0.08,
-                    cz,
-                    1.05,
-                    0.95,
-                    ssp,
-                    [0.92, 0.96, 1.0, 0.65],
-                    false,
-                    false,
-                    0.06,
-                ));
+                // Sculpted multi-lobe translucent 3D billowing Steam Puff (sorted back-to-front!)
+                let seed = ((tx.wrapping_mul(53) ^ ty.wrapping_mul(97)) & 255) as f32;
+                let billow = 0.5 + 0.5 * (t * 2.4 + seed * 0.19).sin();
+                let bob = 0.08 + billow * 0.24;
+                let s = 0.84 + billow * 0.28;
+                self.steam_puff_insts.push(PropInstance {
+                    pos_scale: [cx, y + bob, cz, s],
+                    rot_emissive: [0.08 * (t + seed).sin(), t * 0.65 + seed, 0.0, 0.12],
+                    tint: [0.92, 0.96, 1.0, 0.58 + 0.10 * (1.0 - billow)],
+                    scale_xyz: [1.12, 0.92 + 0.16 * billow, 1.12, 0.0],
+                });
             }
             TileOverlayKind::GlassShards => {
                 self.bb_blend.push(make_flat_xz(
@@ -989,13 +1000,13 @@ impl FrameLists {
         }
     }
 
-    /// Deterministically populate 3D `OutdoorTree`s and weathered `StandingStone`s along
-    /// perimeter walls of **discovered** rooms in outdoor biomes (`HighlandRuins`, `AutumnSanctuary`).
-    /// Strictly non-blocking (seated on solid perimeter wall parapets, never on walkable floor or near doors)
-    /// and strictly gated to discovered rooms so undiscovered zones never leak scenery!
-    fn emit_outdoor_scenery(&mut self, snap: &WorldSnapshot, focus_xz: Vec2, t: f32) {
+    /// Deterministically populate sculpted 3D outdoor scenery (`OutdoorTree`, `DesertPalm`,
+    /// `IceSpire`, `StandingStone`) along perimeter walls strictly inside FoW-visible zones.
+    fn emit_outdoor_scenery(&mut self, snap: &WorldSnapshot, fow_mask: &[u8], focus_xz: Vec2, t: f32) {
         let map_w = snap.map.width as i32;
         let map_h = snap.map.height as i32;
+        let map_w_u16 = snap.map.width;
+        let map_h_u16 = snap.map.height;
         if map_w <= 0 || map_h <= 0 || snap.map.tiles.len() != (map_w * map_h) as usize {
             return;
         }
@@ -1015,29 +1026,6 @@ impl FrameLists {
                 TileKind::Wall | TileKind::CrackedWall | TileKind::PortcullisClosed | TileKind::Void
             )
         };
-        let in_discovered_forest_rim = |tx: i32, ty: i32| -> bool {
-            if snap.map.rooms.is_empty() {
-                return true;
-            }
-            // Never place trees inside or touching an undiscovered room!
-            let touches_undiscovered = snap.map.rooms.iter().any(|r| {
-                !r.discovered
-                    && tx >= r.x as i32 - 1
-                    && tx <= (r.x + r.w) as i32
-                    && ty >= r.y as i32 - 1
-                    && ty <= (r.y + r.h) as i32
-            });
-            if touches_undiscovered {
-                return false;
-            }
-            snap.map.rooms.iter().any(|r| {
-                r.discovered
-                    && tx >= r.x as i32 - 3
-                    && tx <= (r.x + r.w) as i32 + 2
-                    && ty >= r.y as i32 - 3
-                    && ty <= (r.y + r.h) as i32 + 2
-            })
-        };
 
         let cull_r = 18.0_f32;
         let min_tx = ((focus_xz.x - cull_r).floor() as i32).max(0);
@@ -1045,17 +1033,17 @@ impl FrameLists {
         let min_ty = ((focus_xz.y - cull_r).floor() as i32).max(0);
         let max_ty = ((focus_xz.y + cull_r).ceil() as i32).min(map_h - 1);
         let seed = snap.map.biome_seed;
-        let is_autumn = snap.map.biome == BiomeKind::AutumnSanctuary;
+        let biome = snap.map.biome;
 
         for ty in min_ty..=max_ty {
             for tx in min_tx..=max_tx {
                 if tile_at(tx, ty) != TileKind::Wall {
                     continue;
                 }
-                if !in_discovered_forest_rim(tx, ty) {
+                // Strictly gated on per-tile Fog-of-War mask so zero scenery leaks from undiscovered rooms!
+                if !fow_visible(fow_mask, map_w_u16, map_h_u16, tx, ty) {
                     continue;
                 }
-                // Skip doorway/archway neighbors and isolated interior cover pillars
                 if is_door_or_open(tile_at(tx - 1, ty))
                     || is_door_or_open(tile_at(tx + 1, ty))
                     || is_door_or_open(tile_at(tx, ty - 1))
@@ -1069,10 +1057,8 @@ impl FrameLists {
                 let open_e = is_open_ground(tile_at(tx + 1, ty));
                 let open_count = (open_n as u8) + (open_s as u8) + (open_w as u8) + (open_e as u8);
                 if open_count >= 3 {
-                    // Isolated interior pillar/baffle: keep clean for combat sightlines
                     continue;
                 }
-                // Avoid placing tall trees directly on the south foreground lip blocking the floor
                 if open_n && !open_s && !open_w && !open_e {
                     continue;
                 }
@@ -1087,57 +1073,95 @@ impl FrameLists {
                 let yaw = ((h & 0xFF) as f32 / 255.0) * std::f32::consts::TAU;
 
                 if bucket < 7 {
-                    // Sculpted 3D Outdoor Tree framing every outdoor clearing & forest trail!
                     let ox = if open_e { -0.14 } else if open_w { 0.14 } else { 0.0 };
                     let oz = if open_s { -0.14 } else { 0.0 };
                     let s = 0.92 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.45;
                     let sway = (t * 1.45 + fx * 0.7 + fz * 0.5).sin() * 0.028;
-                    let tint = if is_autumn {
-                        match (h >> 24) % 3 {
-                            0 => [1.0, 0.62, 0.20, 1.0],  // golden amber autumn canopy
-                            1 => [0.96, 0.34, 0.18, 1.0], // warm crimson maple
-                            _ => [1.0, 0.80, 0.28, 1.0],  // sunlit honey ochre
+                    match biome {
+                        BiomeKind::DesertOasis => {
+                            // Sculpted 3D Oasis Palm Trees swaying gently in the desert breeze!
+                            self.char_insts[CharModel::DesertPalm as usize].push(PropInstance {
+                                pos_scale: [fx + ox, 0.46, fz + oz, s],
+                                rot_emissive: [sway * 1.1, yaw, sway * 0.7, 0.0],
+                                tint: [1.0, 0.99, 0.96, 1.0],
+                                scale_xyz: [1.0, 1.05, 1.0, 0.0],
+                            });
                         }
-                    } else {
-                        match (h >> 24) % 3 {
-                            0 => [0.34, 0.88, 0.44, 1.0], // sunlit highland emerald pine
-                            1 => [0.24, 0.78, 0.48, 1.0], // rich forest spruce
-                            _ => [0.46, 0.92, 0.42, 1.0], // bright meadow cedar
+                        BiomeKind::FrostTundra => {
+                            if (h >> 24) % 2 == 0 {
+                                // Snow-frosted 3D alpine evergreen pine
+                                self.char_insts[CharModel::OutdoorTree as usize].push(PropInstance {
+                                    pos_scale: [fx + ox, 0.42, fz + oz, s],
+                                    rot_emissive: [sway * 0.6, yaw, sway * 0.4, 0.0],
+                                    tint: [0.76, 0.92, 1.0, 1.0],
+                                    scale_xyz: [1.0, 1.08, 1.0, 0.0],
+                                });
+                            } else {
+                                // Sculpted faceted 3D Glacial Ice Spire cluster!
+                                self.char_insts[CharModel::IceSpire as usize].push(PropInstance {
+                                    pos_scale: [fx + ox, 0.44, fz + oz, s * 0.92],
+                                    rot_emissive: [0.0, yaw, 0.0, 0.04],
+                                    tint: [0.96, 0.99, 1.0, 1.0],
+                                    scale_xyz: [1.0, 1.04, 1.0, 0.0],
+                                });
+                            }
                         }
-                    };
-                    self.char_insts[CharModel::OutdoorTree as usize].push(PropInstance {
-                        pos_scale: [fx + ox, 0.42, fz + oz, s],
-                        rot_emissive: [sway, yaw, sway * 0.6, 0.0],
-                        tint,
-                        scale_xyz: [1.0, 1.08, 1.0, 0.0],
-                    });
+                        BiomeKind::AutumnSanctuary => {
+                            let tint = match (h >> 24) % 3 {
+                                0 => [1.0, 0.62, 0.20, 1.0],
+                                1 => [0.96, 0.34, 0.18, 1.0],
+                                _ => [1.0, 0.80, 0.28, 1.0],
+                            };
+                            self.char_insts[CharModel::OutdoorTree as usize].push(PropInstance {
+                                pos_scale: [fx + ox, 0.42, fz + oz, s],
+                                rot_emissive: [sway, yaw, sway * 0.6, 0.0],
+                                tint,
+                                scale_xyz: [1.0, 1.08, 1.0, 0.0],
+                            });
+                        }
+                        _ => {
+                            // Sunlit Meadow: lush bright emerald-pine evergreens
+                            let tint = match (h >> 24) % 3 {
+                                0 => [0.34, 0.88, 0.44, 1.0],
+                                1 => [0.24, 0.78, 0.48, 1.0],
+                                _ => [0.46, 0.92, 0.42, 1.0],
+                            };
+                            self.char_insts[CharModel::OutdoorTree as usize].push(PropInstance {
+                                pos_scale: [fx + ox, 0.42, fz + oz, s],
+                                rot_emissive: [sway, yaw, sway * 0.6, 0.0],
+                                tint,
+                                scale_xyz: [1.0, 1.08, 1.0, 0.0],
+                            });
+                        }
+                    }
                 } else if bucket == 11 && open_count > 0 {
-                    // Weathered ancient Standing Stone monolith accent along clearing rim
                     let s = 0.84 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.30;
-                    let tint = if is_autumn {
-                        [1.06, 0.88, 0.68, 1.0]
+                    if biome == BiomeKind::FrostTundra {
+                        self.char_insts[CharModel::IceSpire as usize].push(PropInstance {
+                            pos_scale: [fx, 0.50, fz, s * 0.85],
+                            rot_emissive: [0.0, yaw, 0.0, 0.05],
+                            tint: [0.92, 0.98, 1.0, 1.0],
+                            scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                        });
                     } else {
-                        [0.82, 0.96, 0.88, 1.0]
-                    };
-                    self.char_insts[CharModel::StandingStone as usize].push(PropInstance {
-                        pos_scale: [fx, 0.48, fz, s],
-                        rot_emissive: [0.0, yaw, 0.0, 0.0],
-                        tint,
-                        scale_xyz: [1.0, 1.0, 1.0, 0.0],
-                    });
+                        let tint = match biome {
+                            BiomeKind::AutumnSanctuary => [1.06, 0.88, 0.68, 1.0],
+                            BiomeKind::DesertOasis => [1.14, 0.96, 0.70, 1.0],
+                            _ => [0.88, 0.98, 0.90, 1.0],
+                        };
+                        self.char_insts[CharModel::StandingStone as usize].push(PropInstance {
+                            pos_scale: [fx, 0.48, fz, s],
+                            rot_emissive: [0.0, yaw, 0.0, 0.0],
+                            tint,
+                            scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                        });
+                    }
                 }
             }
         }
     }
 
-    fn push_prop_3d(
-        &mut self,
-        prop: &PropSnapshot,
-        biome: BiomeKind,
-        focus_xz: Vec2,
-        t: f32,
-        anim_fast: u32,
-    ) {
+    fn push_prop_3d(&mut self, prop: &PropSnapshot, biome: BiomeKind, focus_xz: Vec2, t: f32) {
         let cull = 18.0 + prop.radius;
         if (prop.x - focus_xz.x).abs() > cull || (prop.y - focus_xz.y).abs() > cull {
             return;
@@ -1147,6 +1171,13 @@ impl FrameLists {
             PropKind::StoneBoulder => {
                 let rot = self.boulder_rot.get(&prop.id).copied().unwrap_or(Vec3::ZERO);
                 let rad_scale = (prop.radius / 0.45).clamp(0.75, 1.5);
+                let boulder_tint = match biome {
+                    BiomeKind::HighlandRuins => [0.82, 1.08, 0.84, 1.0],
+                    BiomeKind::AutumnSanctuary | BiomeKind::DesertOasis => [1.24, 1.04, 0.72, 1.0],
+                    BiomeKind::FrostTundra => [0.92, 1.08, 1.24, 1.0],
+                    BiomeKind::MidnightCrypt => [0.76, 0.74, 0.86, 1.0],
+                    BiomeKind::ObsidianCitadel => [0.66, 0.60, 0.68, 1.0],
+                };
                 self.bb_blend.push(make_shadow(
                     prop.x,
                     prop.y,
@@ -1157,16 +1188,22 @@ impl FrameLists {
                 self.boulder_insts.push(PropInstance {
                     pos_scale: [prop.x, 0.45 * rad_scale, prop.y, rad_scale],
                     rot_emissive: [rot.x, rot.y, rot.z, 0.0],
-                    tint: [1.0, 1.0, 1.0, 1.0],
+                    tint: boulder_tint,
                     scale_xyz: [1.0, 1.0, 1.0, 0.0],
                 });
             }
             PropKind::OilCask => {
+                let cask_tint = match biome {
+                    BiomeKind::HighlandRuins | BiomeKind::AutumnSanctuary => [1.08, 0.92, 0.72, 1.0],
+                    BiomeKind::DesertOasis => [1.26, 0.78, 0.54, 1.0],
+                    BiomeKind::FrostTundra => [0.78, 0.92, 1.12, 1.0],
+                    BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel => [0.84, 0.82, 0.90, 1.0],
+                };
                 self.bb_blend.push(make_shadow(prop.x, prop.y, 0.88, 0.78, 0.78));
                 self.cask_insts.push(PropInstance {
                     pos_scale: [prop.x, 0.0, prop.y, 1.0],
                     rot_emissive: [0.0, (prop.id as f32) * 0.7, 0.0, 0.0],
-                    tint: [1.0, 1.0, 1.0, 1.0],
+                    tint: cask_tint,
                     scale_xyz: [1.0, 1.0, 1.0, 0.0],
                 });
             }
@@ -1178,11 +1215,20 @@ impl FrameLists {
                 } else {
                     0.35
                 };
+                let (prism_tint, halo_rgb) = match biome {
+                    BiomeKind::HighlandRuins => ([0.76, 1.04, 0.92, 0.84], [0.40, 0.96, 0.84]),
+                    BiomeKind::AutumnSanctuary => ([1.04, 0.94, 0.74, 0.84], [0.96, 0.84, 0.44]),
+                    BiomeKind::DesertOasis => ([1.02, 0.98, 0.78, 0.84], [0.94, 0.90, 0.48]),
+                    BiomeKind::FrostTundra => ([0.76, 0.96, 1.12, 0.84], [0.46, 0.92, 1.0]),
+                    BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel => {
+                        ([0.82, 0.98, 1.0, 0.84], [0.42, 0.94, 1.0])
+                    }
+                };
                 self.bb_blend.push(make_shadow(prop.x, prop.y, 0.72, 0.62, 0.62));
                 self.prism_insts.push(PropInstance {
                     pos_scale: [prop.x, 0.62 + bob, prop.y, 1.05],
                     rot_emissive: [0.14, spin, 0.0, glow],
-                    tint: [0.82, 0.98, 1.0, 0.84],
+                    tint: prism_tint,
                     scale_xyz: [1.0, 1.15, 1.0, 0.0],
                 });
                 self.glow_insts.push(make_glow_halo(
@@ -1190,7 +1236,12 @@ impl FrameLists {
                     0.66 + bob,
                     prop.y,
                     1.65 + prop.charge.clamp(0.0, 1.5) * 0.75,
-                    [0.42, 0.94, 1.0, 0.28 + prop.charge.clamp(0.0, 1.5) * 0.26],
+                    [
+                        halo_rgb[0],
+                        halo_rgb[1],
+                        halo_rgb[2],
+                        0.28 + prop.charge.clamp(0.0, 1.5) * 0.26,
+                    ],
                     0.60,
                     0.45,
                 ));
@@ -1317,74 +1368,130 @@ impl FrameLists {
             PropKind::Torch => {
                 let flicker = torch_flicker(t, prop.id);
                 let pulse = 0.92 + 0.14 * flicker;
-                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.68, 0.58, 0.76));
-                if biome.is_outdoor() {
-                    // Outdoors: carved mossy/sandstone Stone Lantern post with warm glowing core!
-                    let st_tint = if biome == BiomeKind::AutumnSanctuary {
-                        [1.08, 0.90, 0.72, 1.0]
-                    } else {
-                        [0.82, 0.96, 0.88, 1.0]
-                    };
-                    self.char_insts[CharModel::StoneLantern as usize].push(PropInstance {
-                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
-                        rot_emissive: [0.0, (prop.id as f32) * 0.785, 0.0, 0.0],
-                        tint: st_tint,
-                        scale_xyz: [1.0, 1.0, 1.0, 0.0],
-                    });
-                    self.glow_insts.push(make_glow_torch(
-                        prop.x,
-                        0.92,
-                        prop.y,
-                        2.25 * (0.94 + 0.08 * flicker),
-                        [1.0, 0.68, 0.24, 0.52 + 0.08 * flicker],
-                    ));
-                    self.glow_insts.push(make_glow_pool(
-                        prop.x,
-                        0.028,
-                        prop.y,
-                        3.8 * (0.95 + 0.06 * flicker),
-                        [1.0, 0.58, 0.18, 0.24 + 0.04 * flicker],
-                        0.0,
-                    ));
-                } else {
-                    self.brazier_insts.push(PropInstance {
-                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
-                        rot_emissive: [0.0, 0.0, 0.0, 0.15],
-                        tint: [1.0, 1.0, 1.0, 1.0],
-                        scale_xyz: [1.0, 1.0, 1.0, 0.0],
-                    });
-                    let fsp = if (anim_fast ^ (prop.id & 1)) == 0 {
-                        SpriteId::OverlayFire0
-                    } else {
-                        SpriteId::OverlayFire1
-                    };
-                    self.bb_blend.push(make_upright(
-                        prop.x,
-                        0.60,
-                        prop.y,
-                        0.50 * pulse,
-                        0.58 * pulse,
-                        fsp,
-                        [1.0, 0.88, 0.56, 0.96],
-                        true,
-                        true,
-                        0.08,
-                    ));
-                    self.glow_insts.push(make_glow_torch(
-                        prop.x,
-                        0.92,
-                        prop.y,
-                        2.15 * (0.94 + 0.08 * flicker),
-                        [1.0, 0.56, 0.16, 0.46 + 0.08 * flicker],
-                    ));
-                    self.glow_insts.push(make_glow_pool(
-                        prop.x,
-                        0.028,
-                        prop.y,
-                        3.6 * (0.95 + 0.06 * flicker),
-                        [1.0, 0.48, 0.14, 0.22 + 0.04 * flicker],
-                        0.0,
-                    ));
+                match biome {
+                    BiomeKind::HighlandRuins | BiomeKind::FrostTundra => {
+                        // Meadow & Tundra: natural stone-ringed 3D Campfire hearth + crackling 3D FlamePlume!
+                        let (stone_tint, flame_scale, glow_a) = if biome == BiomeKind::FrostTundra {
+                            ([0.88, 0.96, 1.06, 1.0], 0.94 * pulse, 0.56)
+                        } else {
+                            ([0.94, 1.02, 0.90, 1.0], 0.84 * pulse, 0.48)
+                        };
+                        self.bb_blend.push(make_shadow(prop.x, prop.y, 1.02, 0.88, 0.72));
+                        self.char_insts[CharModel::Campfire as usize].push(PropInstance {
+                            pos_scale: [prop.x, 0.0, prop.y, 1.05],
+                            rot_emissive: [0.0, (prop.id as f32) * 0.91, 0.0, 0.08],
+                            tint: stone_tint,
+                            scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                        });
+                        self.char_insts[CharModel::FlamePlume as usize].push(PropInstance {
+                            pos_scale: [prop.x, 0.20, prop.y, flame_scale],
+                            rot_emissive: [0.06 * flicker, t * 3.1 + prop.id as f32, -0.04 * flicker, 0.98],
+                            tint: [1.0, 0.94, 0.82, 1.0],
+                            scale_xyz: [1.02, 1.12 + 0.20 * flicker, 1.02, 0.0],
+                        });
+                        self.glow_insts.push(make_glow_torch(
+                            prop.x,
+                            0.62,
+                            prop.y,
+                            2.30 * (0.94 + 0.08 * flicker),
+                            [1.0, 0.62, 0.20, glow_a + 0.08 * flicker],
+                        ));
+                        self.glow_insts.push(make_glow_pool(
+                            prop.x,
+                            0.028,
+                            prop.y,
+                            3.9 * (0.95 + 0.06 * flicker),
+                            [1.0, 0.52, 0.16, 0.25 + 0.04 * flicker],
+                            0.0,
+                        ));
+                    }
+                    BiomeKind::AutumnSanctuary => {
+                        // Autumn Glade: carved stone pagoda Lantern post with warm golden lantern glow!
+                        self.bb_blend.push(make_shadow(prop.x, prop.y, 0.68, 0.58, 0.76));
+                        self.char_insts[CharModel::StoneLantern as usize].push(PropInstance {
+                            pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                            rot_emissive: [0.0, (prop.id as f32) * 0.785, 0.0, 0.0],
+                            tint: [1.08, 0.90, 0.72, 1.0],
+                            scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                        });
+                        self.glow_insts.push(make_glow_torch(
+                            prop.x,
+                            0.92,
+                            prop.y,
+                            2.25 * (0.94 + 0.08 * flicker),
+                            [1.0, 0.68, 0.24, 0.52 + 0.08 * flicker],
+                        ));
+                        self.glow_insts.push(make_glow_pool(
+                            prop.x,
+                            0.028,
+                            prop.y,
+                            3.8 * (0.95 + 0.06 * flicker),
+                            [1.0, 0.58, 0.18, 0.24 + 0.04 * flicker],
+                            0.0,
+                        ));
+                    }
+                    BiomeKind::DesertOasis => {
+                        // Sunlit Oasis: gilded sandstone Sun Fire-Bowl + blazing 3D FlamePlume!
+                        self.bb_blend.push(make_shadow(prop.x, prop.y, 0.74, 0.64, 0.76));
+                        self.brazier_insts.push(PropInstance {
+                            pos_scale: [prop.x, 0.0, prop.y, 1.04],
+                            rot_emissive: [0.0, (prop.id as f32) * 0.6, 0.0, 0.14],
+                            tint: [1.25, 0.96, 0.56, 1.0],
+                            scale_xyz: [1.06, 0.96, 1.06, 0.0],
+                        });
+                        self.char_insts[CharModel::FlamePlume as usize].push(PropInstance {
+                            pos_scale: [prop.x, 0.54, prop.y, 0.78 * pulse],
+                            rot_emissive: [0.05 * flicker, t * 3.4 + prop.id as f32, 0.0, 0.98],
+                            tint: [1.0, 0.96, 0.78, 1.0],
+                            scale_xyz: [1.0, 1.10 + 0.18 * flicker, 1.0, 0.0],
+                        });
+                        self.glow_insts.push(make_glow_torch(
+                            prop.x,
+                            0.92,
+                            prop.y,
+                            2.25 * (0.94 + 0.08 * flicker),
+                            [1.0, 0.64, 0.18, 0.48 + 0.08 * flicker],
+                        ));
+                        self.glow_insts.push(make_glow_pool(
+                            prop.x,
+                            0.028,
+                            prop.y,
+                            3.7 * (0.95 + 0.06 * flicker),
+                            [1.0, 0.54, 0.14, 0.22 + 0.04 * flicker],
+                            0.0,
+                        ));
+                    }
+                    BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel => {
+                        // Indoor Crypt / Citadel: classic dark iron Gothic brazier + sculpted 3D FlamePlume!
+                        self.bb_blend.push(make_shadow(prop.x, prop.y, 0.68, 0.58, 0.76));
+                        self.brazier_insts.push(PropInstance {
+                            pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                            rot_emissive: [0.0, 0.0, 0.0, 0.15],
+                            tint: [1.0, 1.0, 1.0, 1.0],
+                            scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                        });
+                        self.char_insts[CharModel::FlamePlume as usize].push(PropInstance {
+                            pos_scale: [prop.x, 0.56, prop.y, 0.72 * pulse],
+                            rot_emissive: [0.05 * flicker, t * 3.2 + prop.id as f32, 0.0, 0.98],
+                            tint: [1.0, 0.94, 0.82, 1.0],
+                            scale_xyz: [0.95, 1.08 + 0.18 * flicker, 0.95, 0.0],
+                        });
+                        self.glow_insts.push(make_glow_torch(
+                            prop.x,
+                            0.92,
+                            prop.y,
+                            2.15 * (0.94 + 0.08 * flicker),
+                            [1.0, 0.56, 0.16, 0.46 + 0.08 * flicker],
+                        ));
+                        self.glow_insts.push(make_glow_pool(
+                            prop.x,
+                            0.028,
+                            prop.y,
+                            3.6 * (0.95 + 0.06 * flicker),
+                            [1.0, 0.48, 0.14, 0.22 + 0.04 * flicker],
+                            0.0,
+                        ));
+                    }
                 }
             }
             PropKind::ShieldDome => {
@@ -1503,21 +1610,18 @@ impl FrameLists {
                 ));
             }
             PropKind::BonePile => {
-                self.bb_cutout.push(make_upright(
-                    prop.x,
-                    0.0,
-                    prop.y,
-                    0.95,
-                    0.95,
-                    SpriteId::PropBonePile,
-                    [1.0; 4],
-                    false,
-                    false,
-                    0.25,
-                ));
+                // Sculpted low-poly 3D skull + crossed femurs (replaces flat 2D PropBonePile!)
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.78, 0.64, 0.72));
+                self.char_insts[CharModel::BonePile as usize].push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.05],
+                    rot_emissive: [0.0, (prop.id as f32) * 1.13, 0.0, 0.0],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                });
             }
             PropKind::RelicPickup => {
-                let bob = 0.16 + (t * 4.0 + prop.id as f32).sin() * 0.10;
+                // Sculpted spinning 3D gilded RelicOrb crystal (replaces flat 2D PropRelicPickup!)
+                let bob = 0.24 + (t * 4.0 + prop.id as f32).sin() * 0.10;
                 self.bb_blend.push(make_shadow(prop.x, prop.y, 0.70, 0.56, 0.65));
                 self.bb_blend.push(make_flat_xz(
                     prop.x,
@@ -1530,18 +1634,12 @@ impl FrameLists {
                     [1.0, 0.84, 0.36, 0.45],
                     true,
                 ));
-                self.bb_cutout.push(make_upright(
-                    prop.x,
-                    bob,
-                    prop.y,
-                    0.95,
-                    0.95,
-                    SpriteId::PropRelicPickup,
-                    [1.0; 4],
-                    true,
-                    false,
-                    0.25,
-                ));
+                self.char_insts[CharModel::RelicOrb as usize].push(PropInstance {
+                    pos_scale: [prop.x, bob, prop.y, 1.08],
+                    rot_emissive: [0.0, t * 2.2 + prop.id as f32, 0.0, 0.35],
+                    tint: [1.0, 0.98, 0.92, 1.0],
+                    scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                });
                 self.glow_insts.push(make_glow_halo(
                     prop.x,
                     bob + 0.45,
@@ -1553,13 +1651,20 @@ impl FrameLists {
                 ));
             }
             PropKind::CursedAltarProp => {
-                // Sculpted 3D Relic Altar pedestal with hovering blood-ruby crystal (replaces old 2D sprite!)
+                // Sculpted 3D Relic Altar pedestal with hovering blood-ruby crystal, biome-harmonized stone!
+                let altar_tint = match biome {
+                    BiomeKind::HighlandRuins => [0.92, 1.04, 0.92, 1.0],
+                    BiomeKind::AutumnSanctuary => [1.08, 0.96, 0.86, 1.0],
+                    BiomeKind::DesertOasis => [1.16, 0.98, 0.80, 1.0],
+                    BiomeKind::FrostTundra => [0.88, 0.98, 1.12, 1.0],
+                    BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel => [1.0, 1.0, 1.0, 1.0],
+                };
                 self.bb_blend.push(make_shadow(prop.x, prop.y, 1.15, 0.96, 0.82));
                 let pulse = 0.78 + 0.22 * (t * 4.2 + prop.id as f32).sin();
                 self.char_insts[CharModel::CursedAltar as usize].push(PropInstance {
                     pos_scale: [prop.x, 0.0, prop.y, 1.0],
                     rot_emissive: [0.0, t * 0.45 + prop.id as f32, 0.0, 0.12 * pulse],
-                    tint: [1.0, 1.0, 1.0, 1.0],
+                    tint: altar_tint,
                     scale_xyz: [1.0, 1.0, 1.0, 0.0],
                 });
                 self.glow_insts.push(make_glow_halo(

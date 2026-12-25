@@ -198,7 +198,7 @@ impl gaem_proto::movement::TileQuery for DungeonMap {
     }
 }
 
-/// Builds the outdoor Moonlit Camp Hub (`BiomeKind::HighlandRuins`) where wizards practice
+/// Builds the outdoor Meadow Camp Hub (`BiomeKind::HighlandRuins`) where wizards practice
 /// alchemy combos beside a sparkling highland stream, stone bridge, and Summon Circle.
 pub fn build_hub_map() -> DungeonMap {
     let mut map = DungeonMap::new_solid(28, 20);
@@ -321,7 +321,7 @@ pub fn build_hub_map() -> DungeonMap {
         h: 18,
         discovered: true,
         cleared: true,
-        label: "Moonlit Camp".to_string(),
+        label: "Meadow Camp".to_string(),
     });
 
     map
@@ -406,30 +406,30 @@ impl Cardinal {
     }
 }
 
-/// Picks a run-shuffled biome rotation where Floor 1 is always a fresh outdoor biome
-/// (`HighlandRuins` or `AutumnSanctuary`, non-deterministic per seed) and Floors 2–4 rotate
-/// cleanly across the remaining biomes without back-to-back repeats.
+/// Picks a run-shuffled 6-biome rotation where Floor 1 ALWAYS randomly selects from all
+/// 4 outdoor biomes (`HighlandRuins`, `AutumnSanctuary`, `DesertOasis`, `FrostTundra`, 25% each,
+/// non-deterministic per seed) and Floors 2..=6 rotate through all remaining biomes in shuffled
+/// order across `BiomeKind::ALL` with zero back-to-back repeats.
 pub fn pick_biome_for_floor(seed: u64, floor: u8) -> BiomeKind {
-    // Derive run-stable shuffle order from `seed` alone so floor 1..4 rotate cleanly without repeats!
+    // Derive run-stable shuffle order from `seed` alone so floors 1..=6 rotate cleanly without repeats!
     let mut run_rng = ChaCha8Rng::seed_from_u64(seed ^ 0xB10E_CAFE_1234_5678);
-    let first = if run_rng.gen_bool(0.5) {
-        BiomeKind::HighlandRuins
-    } else {
-        BiomeKind::AutumnSanctuary
-    };
-
-    let all = [
+    let outdoor = [
         BiomeKind::HighlandRuins,
         BiomeKind::AutumnSanctuary,
-        BiomeKind::MidnightCrypt,
-        BiomeKind::ObsidianCitadel,
+        BiomeKind::DesertOasis,
+        BiomeKind::FrostTundra,
     ];
-    let mut rest: Vec<BiomeKind> = all.into_iter().filter(|&b| b != first).collect();
+    let first = outdoor[run_rng.gen_range(0..outdoor.len())];
+
+    let mut rest: Vec<BiomeKind> = BiomeKind::ALL
+        .into_iter()
+        .filter(|&b| b != first)
+        .collect();
     for i in (1..rest.len()).rev() {
         let j = run_rng.gen_range(0..=i);
         rest.swap(i, j);
     }
-    let cycle = [first, rest[0], rest[1], rest[2]];
+    let cycle = [first, rest[0], rest[1], rest[2], rest[3], rest[4]];
     let idx = (floor.saturating_sub(1) as usize) % cycle.len();
     cycle[idx]
 }
@@ -883,7 +883,7 @@ fn dress_combat_room(
         }
     }
 
-    // Biome-flavored bonus tactical prop (boulders in HighlandRuins, prisms in ObsidianCitadel, etc.)
+    // Biome-flavored bonus tactical prop (boulders in Highland/Tundra, oil jars & braziers in Oasis, etc.)
     match biome {
         BiomeKind::HighlandRuins => {
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 5, ry + 6, rng);
@@ -899,6 +899,44 @@ fn dress_combat_room(
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 12, ry + 6, rng);
             map.initial_props.push(PropSpawn {
                 kind: PropKind::Torch,
+                x: px,
+                y: py,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+        }
+        BiomeKind::DesertOasis => {
+            // Sunlit Oasis: sandstone oil jar + warm sun brazier for explosive oasis ambushes
+            let (ox, oy) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 6, ry + 5, rng);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::OilCask,
+                x: ox,
+                y: oy,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+            let (tx, ty) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 11, ry + 6, rng);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::Torch,
+                x: tx,
+                y: ty,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+        }
+        BiomeKind::FrostTundra => {
+            // Glacial Tundra: curling boulder + refracting ice-crystal prism
+            let (bx, by) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 5, ry + 6, rng);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::StoneBoulder,
+                x: bx,
+                y: by,
+                relic_kind: None,
+                pedestal_tile: None,
+            });
+            let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 12, ry + 6, rng);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::GlassPrism,
                 x: px,
                 y: py,
                 relic_kind: None,
@@ -1012,6 +1050,18 @@ fn dress_combat_room(
         (BiomeKind::HighlandRuins, _, _) => "Mossy Ruins".to_string(),
         (BiomeKind::AutumnSanctuary, _, HazardDressing::OilField) => "Amber Grove".to_string(),
         (BiomeKind::AutumnSanctuary, _, _) => "Sunlit Courtyard".to_string(),
+        (BiomeKind::DesertOasis, CombatTemplate::TwinBridgeCistern, _)
+        | (BiomeKind::DesertOasis, _, HazardDressing::WaterBasin) => "Oasis Basin".to_string(),
+        (BiomeKind::DesertOasis, CombatTemplate::PillarNave | CombatTemplate::CruciformButtresses | CombatTemplate::CentralDais, _) => {
+            "Mirage Steps".to_string()
+        }
+        (BiomeKind::DesertOasis, _, _) => "Sunscorch Plaza".to_string(),
+        (BiomeKind::FrostTundra, CombatTemplate::ChasmPitRing, _)
+        | (BiomeKind::FrostTundra, _, HazardDressing::PitChasms) => "Frostbite Crossing".to_string(),
+        (BiomeKind::FrostTundra, _, HazardDressing::FrostRink | HazardDressing::WaterBasin) => {
+            "Glacier Shelf".to_string()
+        }
+        (BiomeKind::FrostTundra, _, _) => "Rime Hollow".to_string(),
         (_, CombatTemplate::TwinBridgeCistern, _) | (_, _, HazardDressing::WaterBasin) => {
             "Flooded Cistern".to_string()
         }
@@ -1228,6 +1278,16 @@ fn pick_biome_hazards(biome: BiomeKind, rng: &mut ChaCha8Rng) -> [HazardDressing
             HazardDressing::OilField,
             HazardDressing::BrazierHall,
             HazardDressing::WaterBasin,
+        ],
+        BiomeKind::DesertOasis => &[
+            HazardDressing::WaterBasin,
+            HazardDressing::OilField,
+            HazardDressing::BrazierHall,
+        ],
+        BiomeKind::FrostTundra => &[
+            HazardDressing::FrostRink,
+            HazardDressing::WaterBasin,
+            HazardDressing::PitChasms,
         ],
         BiomeKind::MidnightCrypt => &[
             HazardDressing::BoneYard,

@@ -6,11 +6,13 @@
 //! - Triangle: 4-bit quantized walking/driving bassline (centered)
 //! - Noise + Tri: LFSR hi-hat / snare / kick percussion with 4th-bar drum fills (kick centered)
 //!
-//! 4 distinct biome tonalities:
-//! - `0 = HighlandRuins`: D Dorian (108 BPM calm / 146 BPM combat) — open-air Celtic/baroque
-//! - `1 = AutumnSanctuary`: F Lydian / G Mixolydian (112 BPM calm / 150 BPM combat) — warm sunlit
-//! - `2 = MidnightCrypt`: D Harmonic Minor (104 BPM calm / 146 BPM combat) — gothic harpsichord
-//! - `3 = ObsidianCitadel`: E Phrygian Dominant (110 BPM calm / 154 BPM combat) — volcanic pulse
+//! 6 distinct biome tonalities (matching `BiomeKind::index()` `0..=5`):
+//! - `0 = HighlandRuins` ("Sunlit Meadow"): G Major / D Dorian (112 BPM calm / 148 BPM combat)
+//! - `1 = AutumnSanctuary` ("Autumn Glade"): F Lydian / G Mixolydian (110 BPM calm / 150 BPM combat)
+//! - `2 = DesertOasis` ("Sunlit Oasis"): E Hijaz Kar caravan groove (116 BPM calm / 152 BPM combat)
+//! - `3 = FrostTundra` ("Glacial Tundra"): A Aeolian / crystalline winter chimes (106 BPM calm / 144 BPM combat)
+//! - `4 = MidnightCrypt` ("Midnight Crypt"): D Harmonic Minor gothic harpsichord (104 BPM calm / 146 BPM combat)
+//! - `5 = ObsidianCitadel` ("Obsidian Citadel"): E Phrygian Dominant volcanic pulse (110 BPM calm / 156 BPM combat)
 //!
 //! Musical transitions driven by an exact integer `u64` Q16.16 sample clock (44.1kHz & 48kHz exact):
 //! - `CryptCalm -> Combat`: beat-quantized (next quarter-note beat) + crisp combat stinger
@@ -78,32 +80,33 @@ struct BiomeSpec {
     motif_b: [i8; 8],
 }
 
+pub const BIOME_COUNT: usize = 6;
 const M_REST: i8 = i8::MIN;
 
-const BIOME_SPECS: [BiomeSpec; 4] = [
-    // 0: HighlandRuins — D Dorian (D E F G A B C), bright open-air Celtic/baroque adventure
+const BIOME_SPECS: [BiomeSpec; BIOME_COUNT] = [
+    // 0: HighlandRuins ("Sunlit Meadow") — G Major / D Dorian sunlit open-air highland adventure
     BiomeSpec {
-        root_midi: 62, // D4
-        scale: [0, 2, 3, 5, 7, 9, 10],
-        boss_scale: [0, 2, 3, 6, 7, 8, 11], // Hungarian/harmonic tension in D
-        calm_bpm: 108.0,
-        combat_bpm: 146.0,
+        root_midi: 67, // G4
+        scale: [0, 2, 4, 5, 7, 9, 11], // G A B C D E F#
+        boss_scale: [0, 2, 3, 6, 7, 8, 11], // Dramatic G harmonic/Hungarian boss tension
+        calm_bpm: 112.0,
+        combat_bpm: 148.0,
         boss_bpm: 170.0,
         calm_lead_duty: DutyCycle::D50,
         calm_arp_duty: DutyCycle::D25,
         combat_lead_duty: DutyCycle::D25,
         combat_arp_duty: DutyCycle::D12_5,
         calm_progs: [
-            [0, 6, 3, 0], // i - VII - IV - i
-            [0, 3, 6, 4], // i - IV - VII - v
-            [2, 6, 3, 0], // III - VII - IV - i
-            [0, 2, 3, 6], // i - III - IV - VII
+            [0, 4, 5, 3], // I - V - vi - IV (cheerful sunlit meadow!)
+            [0, 3, 4, 0], // I - IV - V - I
+            [5, 3, 0, 4], // vi - IV - I - V
+            [0, 2, 3, 4], // I - iii - IV - V
         ],
         combat_progs: [
-            [0, 6, 3, 4],
-            [0, 3, 5, 6],
-            [0, 6, 2, 4],
-            [3, 6, 0, 4],
+            [0, 4, 5, 4],
+            [0, 3, 5, 4],
+            [5, 3, 4, 0],
+            [0, 5, 3, 4],
         ],
         boss_progs: [
             [0, 5, 6, 4],
@@ -111,16 +114,16 @@ const BIOME_SPECS: [BiomeSpec; 4] = [
             [0, 5, 3, 6],
             [0, 6, 5, 4],
         ],
-        // Rising Celtic fifth & Dorian 6th turn
+        // Joyful leaping fifth & bright sunlit melody
         motif_a: [0, M_REST, 4, 5, 4, M_REST, 2, 0],
         motif_b: [4, 5, 7, M_REST, 5, 4, 2, M_REST],
     },
-    // 1: AutumnSanctuary — F Lydian / G Mixolydian (F G A B C D E), warm sunlit golden adventure
+    // 1: AutumnSanctuary ("Autumn Glade") — F Lydian / G Mixolydian warm sunlit golden adventure
     BiomeSpec {
         root_midi: 65, // F4
-        scale: [0, 2, 4, 6, 7, 9, 11],
+        scale: [0, 2, 4, 6, 7, 9, 11], // F G A B C D E
         boss_scale: [0, 1, 4, 5, 7, 8, 10], // F Phrygian Dominant dramatic boss shift
-        calm_bpm: 112.0,
+        calm_bpm: 110.0,
         combat_bpm: 150.0,
         boss_bpm: 174.0,
         calm_lead_duty: DutyCycle::D50,
@@ -149,7 +152,75 @@ const BIOME_SPECS: [BiomeSpec; 4] = [
         motif_a: [0, 2, 4, M_REST, 3, 4, 2, M_REST],
         motif_b: [4, M_REST, 6, 7, 4, 3, 2, 0],
     },
-    // 2: MidnightCrypt — D Harmonic Minor (D E F G A Bb C#), gothic harpsichord-NES
+    // 2: DesertOasis ("Sunlit Oasis") — E Hijaz Kar sunlit caravan groove with darbuka syncopation
+    BiomeSpec {
+        root_midi: 64, // E4
+        scale: [0, 1, 4, 5, 7, 8, 11], // E F G# A B C D# (sparkling Hijaz Kar / double harmonic)
+        boss_scale: [0, 1, 4, 6, 7, 8, 11], // Intense desert storm tension
+        calm_bpm: 116.0,
+        combat_bpm: 152.0,
+        boss_bpm: 176.0,
+        calm_lead_duty: DutyCycle::D25,
+        calm_arp_duty: DutyCycle::D12_5,
+        combat_lead_duty: DutyCycle::D25,
+        combat_arp_duty: DutyCycle::D12_5,
+        calm_progs: [
+            [0, 1, 0, 6], // I - bII - I - vii (sunlit caravan sway)
+            [0, 1, 3, 0], // I - bII - iv - I
+            [0, 5, 1, 0], // I - bVI - bII - I
+            [3, 1, 0, 6], // iv - bII - I - vii
+        ],
+        combat_progs: [
+            [0, 1, 4, 1],
+            [0, 5, 1, 6],
+            [0, 3, 1, 0],
+            [0, 1, 5, 6],
+        ],
+        boss_progs: [
+            [0, 1, 6, 1],
+            [0, 5, 1, 6],
+            [3, 1, 6, 0],
+            [0, 1, 3, 6],
+        ],
+        // Exotic augmented-2nd desert caravan hook (F -> G# -> A -> B)
+        motif_a: [0, 1, 2, 3, 2, 1, 0, M_REST],
+        motif_b: [4, 5, 6, M_REST, 5, 4, 2, 1],
+    },
+    // 3: FrostTundra ("Glacial Tundra") — A Aeolian / C Lydian crystalline high-chime alpine adventure
+    BiomeSpec {
+        root_midi: 69, // A4
+        scale: [0, 2, 3, 5, 7, 8, 10], // A B C D E F G
+        boss_scale: [0, 2, 3, 6, 7, 8, 11], // Glacial frost-lich tension
+        calm_bpm: 106.0,
+        combat_bpm: 144.0,
+        boss_bpm: 168.0,
+        calm_lead_duty: DutyCycle::D12_5, // crystalline bell chime timbre
+        calm_arp_duty: DutyCycle::D50,
+        combat_lead_duty: DutyCycle::D12_5,
+        combat_arp_duty: DutyCycle::D25,
+        calm_progs: [
+            [0, 2, 5, 6], // i - III(C) - VI(F) - VII(G) (shimmering alpine expanse)
+            [2, 5, 6, 0], // III - VI - VII - i
+            [0, 3, 2, 6], // i - iv - III - VII
+            [5, 6, 2, 0], // VI - VII - III - i
+        ],
+        combat_progs: [
+            [0, 5, 6, 2],
+            [0, 3, 5, 6],
+            [0, 6, 5, 4],
+            [2, 6, 5, 0],
+        ],
+        boss_progs: [
+            [0, 5, 6, 4],
+            [0, 3, 6, 4],
+            [5, 3, 6, 4],
+            [0, 6, 5, 4],
+        ],
+        // Shimmering crystalline falling/rising icicle chime motif
+        motif_a: [0, M_REST, 4, M_REST, 7, 6, 4, 2],
+        motif_b: [2, 4, 6, M_REST, 4, 2, 0, M_REST],
+    },
+    // 4: MidnightCrypt ("Midnight Crypt") — D Harmonic Minor (D E F G A Bb C#), gothic harpsichord-NES
     BiomeSpec {
         root_midi: 62, // D4
         scale: [0, 2, 3, 5, 7, 8, 11],
@@ -183,14 +254,14 @@ const BIOME_SPECS: [BiomeSpec; 4] = [
         motif_a: [0, M_REST, 2, 1, 0, M_REST, -1, 0],
         motif_b: [4, 5, 4, 2, 1, M_REST, -1, 0],
     },
-    // 3: ObsidianCitadel — E Phrygian Dominant (E F G# A B C D), volcanic intense pulse
+    // 5: ObsidianCitadel ("Obsidian Citadel") — E Phrygian Dominant (E F G# A B C D), volcanic pulse
     BiomeSpec {
         root_midi: 64, // E4
         scale: [0, 1, 4, 5, 7, 8, 10],
-        boss_scale: [0, 1, 4, 6, 7, 8, 11], // Double-harmonic volcanic boss tension
+        boss_scale: [0, 1, 4, 6, 7, 8, 10], // Heavy volcanic boss tension
         calm_bpm: 110.0,
-        combat_bpm: 154.0,
-        boss_bpm: 176.0,
+        combat_bpm: 156.0,
+        boss_bpm: 178.0,
         calm_lead_duty: DutyCycle::D25,
         calm_arp_duty: DutyCycle::D12_5,
         combat_lead_duty: DutyCycle::D12_5,
@@ -213,7 +284,7 @@ const BIOME_SPECS: [BiomeSpec; 4] = [
             [1, 0, 5, 6],
             [0, 1, 3, 1],
         ],
-        // Urgent volcanic b2 -> 3 augmented-second hook
+        // Heavy volcanic rhythmic riff
         motif_a: [0, 1, 2, M_REST, 1, 0, -1, M_REST],
         motif_b: [4, 5, 4, 2, 1, 2, 1, 0],
     },
@@ -442,10 +513,10 @@ impl BgmSequencer {
         self.calm_hysteresis_remaining = (prev_hyst_secs * sr as f64).round() as u64;
     }
 
-    /// Select active biome (`0=HighlandRuins, 1=AutumnSanctuary, 2=MidnightCrypt, 3=ObsidianCitadel`)
-    /// and deterministic composer seed. Zero heap allocations.
+    /// Select active biome (`0..=5`, matching `BiomeKind::index()`) and deterministic composer seed.
+    /// Zero heap allocations.
     pub fn set_biome(&mut self, biome: u8, seed: u32) {
-        let clamped = biome % 4;
+        let clamped = biome % (BIOME_COUNT as u8);
         if self.biome == clamped && self.biome_seed == seed {
             return;
         }
@@ -895,7 +966,18 @@ impl BgmSequencer {
             let is_fill_bar = bar == 3;
             match mode {
                 BgmMode::CryptCalm => {
-                    if sec != SectionKind::Intro || bar >= 2 {
+                    if self.biome == 2 && (sec != SectionKind::Intro || bar >= 1) {
+                        // DesertOasis: rhythmic darbuka-style caravan groove (dum - tak - dum - tak!)
+                        self.perc_pat[bar_start] = PercHit::Kick;
+                        self.perc_pat[bar_start + 3] = PercHit::Snare;
+                        self.perc_pat[bar_start + 6] = PercHit::Kick;
+                        self.perc_pat[bar_start + 8] = PercHit::Hat;
+                        if sec != SectionKind::Breakdown {
+                            self.perc_pat[bar_start + 10] = PercHit::Snare;
+                            self.perc_pat[bar_start + 12] = PercHit::Kick;
+                            self.perc_pat[bar_start + 14] = PercHit::Hat;
+                        }
+                    } else if sec != SectionKind::Intro || bar >= 2 {
                         self.perc_pat[bar_start] = PercHit::Kick;
                         self.perc_pat[bar_start + 4] = PercHit::Hat;
                         self.perc_pat[bar_start + 10] = PercHit::Hat;

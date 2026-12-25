@@ -4,7 +4,7 @@ pub mod movement;
 
 /// Wire protocol version checked during WebSocket `Welcome` handshake so stale
 /// browser tabs detect breaking protocol deployments and cleanly auto-reload.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 pub type PlayerId = u32;
 pub type EntityId = u32;
@@ -334,22 +334,49 @@ pub enum BiomeKind {
     #[default]
     HighlandRuins,
     AutumnSanctuary,
+    DesertOasis,
+    FrostTundra,
     MidnightCrypt,
     ObsidianCitadel,
 }
 
 impl BiomeKind {
+    pub const ALL: [BiomeKind; 6] = [
+        Self::HighlandRuins,
+        Self::AutumnSanctuary,
+        Self::DesertOasis,
+        Self::FrostTundra,
+        Self::MidnightCrypt,
+        Self::ObsidianCitadel,
+    ];
+
+    pub fn index(self) -> u8 {
+        match self {
+            Self::HighlandRuins => 0,
+            Self::AutumnSanctuary => 1,
+            Self::DesertOasis => 2,
+            Self::FrostTundra => 3,
+            Self::MidnightCrypt => 4,
+            Self::ObsidianCitadel => 5,
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::HighlandRuins => "Highland Ruins",
-            Self::AutumnSanctuary => "Autumn Sanctuary",
+            Self::HighlandRuins => "Sunlit Meadow",
+            Self::AutumnSanctuary => "Autumn Glade",
+            Self::DesertOasis => "Sunlit Oasis",
+            Self::FrostTundra => "Glacial Tundra",
             Self::MidnightCrypt => "Midnight Crypt",
             Self::ObsidianCitadel => "Obsidian Citadel",
         }
     }
 
     pub fn is_outdoor(self) -> bool {
-        matches!(self, Self::HighlandRuins | Self::AutumnSanctuary)
+        matches!(
+            self,
+            Self::HighlandRuins | Self::AutumnSanctuary | Self::DesertOasis | Self::FrostTundra
+        )
     }
 }
 
@@ -1225,12 +1252,19 @@ mod tests {
             hitstop_secs: 0.0,
             shake_intensity: 0.0,
         };
-        assert_eq!(BiomeKind::HighlandRuins.display_name(), "Highland Ruins");
-        assert_eq!(BiomeKind::AutumnSanctuary.display_name(), "Autumn Sanctuary");
+        assert_eq!(BiomeKind::HighlandRuins.display_name(), "Sunlit Meadow");
+        assert_eq!(BiomeKind::AutumnSanctuary.display_name(), "Autumn Glade");
+        assert_eq!(BiomeKind::DesertOasis.display_name(), "Sunlit Oasis");
+        assert_eq!(BiomeKind::FrostTundra.display_name(), "Glacial Tundra");
         assert_eq!(BiomeKind::MidnightCrypt.display_name(), "Midnight Crypt");
         assert_eq!(BiomeKind::ObsidianCitadel.display_name(), "Obsidian Citadel");
+        for (i, &b) in BiomeKind::ALL.iter().enumerate() {
+            assert_eq!(b.index() as usize, i);
+        }
         assert!(BiomeKind::HighlandRuins.is_outdoor());
         assert!(BiomeKind::AutumnSanctuary.is_outdoor());
+        assert!(BiomeKind::DesertOasis.is_outdoor());
+        assert!(BiomeKind::FrostTundra.is_outdoor());
         assert!(!BiomeKind::MidnightCrypt.is_outdoor());
         assert!(!BiomeKind::ObsidianCitadel.is_outdoor());
 
@@ -1249,7 +1283,7 @@ mod tests {
         // Second delta snapshot without tiles_rle should preserve tiles, update biome/seed & telegraphs, and clear old overlays.
         let mut second = initial;
         second.tick = 2;
-        second.map.biome = BiomeKind::ObsidianCitadel;
+        second.map.biome = BiomeKind::DesertOasis;
         second.map.biome_seed = 99;
         second.map.overlays = vec![TileOverlayKind::None; 4];
         second.map.overlays[2] = TileOverlayKind::Oil;
@@ -1265,7 +1299,7 @@ mod tests {
         compact2_rt.into_world_in_place(&mut dst);
         assert_eq!(dst.tick, 2);
         assert_eq!(dst.map.tiles_rev, 3);
-        assert_eq!(dst.map.biome, BiomeKind::ObsidianCitadel);
+        assert_eq!(dst.map.biome, BiomeKind::DesertOasis);
         assert_eq!(dst.map.biome_seed, 99);
         assert_eq!(dst.map.tiles[0], TileKind::Wall);
         assert_eq!(dst.map.overlays[1], TileOverlayKind::None);

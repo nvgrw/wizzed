@@ -114,6 +114,7 @@ pub struct Renderer {
     mesh_brazier: GpuMesh,
     mesh_dome: GpuMesh,
     mesh_ice_cube: GpuMesh,
+    mesh_steam_puff: GpuMesh,
     char_batches: [CharMeshBatch; CHAR_MODEL_COUNT],
 
     // Dynamic GPU instance buffers
@@ -125,6 +126,7 @@ pub struct Renderer {
     inst_prism_buf: DynamicBuffer<PropInstance>,
     inst_dome_buf: DynamicBuffer<PropInstance>,
     inst_ice_cube_buf: DynamicBuffer<PropInstance>,
+    inst_steam_puff_buf: DynamicBuffer<PropInstance>,
     water_buf: DynamicBuffer<Water3DInstance>,
     bb_cutout_buf: DynamicBuffer<BillboardInstance>,
     bb_blend_buf: DynamicBuffer<BillboardInstance>,
@@ -495,6 +497,8 @@ impl Renderer {
         let mesh_dome = GpuMesh::from_cpu(&device, "gaem-mesh-dome", &mesh::build_dome_mesh());
         let mesh_ice_cube =
             GpuMesh::from_cpu(&device, "gaem-mesh-ice-cube", &mesh::build_ice_cube_mesh());
+        let mesh_steam_puff =
+            GpuMesh::from_cpu(&device, "gaem-mesh-steam-puff", &models::build_steam_puff_mesh());
 
         let char_batches = [
             CharMeshBatch::new(&device, "gaem-char-wiz-robe", &models::build_wizard_robe_mesh(), 8),
@@ -521,6 +525,12 @@ impl Renderer {
             CharMeshBatch::new(&device, "gaem-char-stone-lantern", &models::build_stone_lantern_mesh(), 48),
             CharMeshBatch::new(&device, "gaem-char-standing-stone", &models::build_standing_stone_mesh(), 32),
             CharMeshBatch::new(&device, "gaem-char-cursed-altar", &models::build_cursed_altar_mesh(), 8),
+            CharMeshBatch::new(&device, "gaem-char-bone-pile", &models::build_bone_pile_mesh(), 24),
+            CharMeshBatch::new(&device, "gaem-char-flame-plume", &models::build_flame_plume_mesh(), 96),
+            CharMeshBatch::new(&device, "gaem-char-relic-orb", &models::build_relic_orb_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-desert-palm", &models::build_desert_palm_mesh(), 48),
+            CharMeshBatch::new(&device, "gaem-char-ice-spire", &models::build_ice_spire_mesh(), 32),
+            CharMeshBatch::new(&device, "gaem-char-campfire", &models::build_campfire_mesh(), 48),
         ];
 
         let dungeon_vb = DynamicBuffer::new(
@@ -544,6 +554,7 @@ impl Renderer {
         let inst_prism_buf = DynamicBuffer::new(&device, "gaem-inst-prism", wgpu::BufferUsages::VERTEX, 32);
         let inst_dome_buf = DynamicBuffer::new(&device, "gaem-inst-dome", wgpu::BufferUsages::VERTEX, 16);
         let inst_ice_cube_buf = DynamicBuffer::new(&device, "gaem-inst-ice-cube", wgpu::BufferUsages::VERTEX, 16);
+        let inst_steam_puff_buf = DynamicBuffer::new(&device, "gaem-inst-steam-puff", wgpu::BufferUsages::VERTEX, 96);
         let water_buf = DynamicBuffer::new(&device, "gaem-water-ibuf", wgpu::BufferUsages::VERTEX, 256);
         let bb_cutout_buf = DynamicBuffer::new(&device, "gaem-bb-cutout-ibuf", wgpu::BufferUsages::VERTEX, 512);
         let bb_blend_buf = DynamicBuffer::new(&device, "gaem-bb-blend-ibuf", wgpu::BufferUsages::VERTEX, 2048);
@@ -599,6 +610,7 @@ impl Renderer {
             mesh_brazier,
             mesh_dome,
             mesh_ice_cube,
+            mesh_steam_puff,
             char_batches,
             inst_boulder_buf,
             inst_cask_buf,
@@ -608,6 +620,7 @@ impl Renderer {
             inst_prism_buf,
             inst_dome_buf,
             inst_ice_cube_buf,
+            inst_steam_puff_buf,
             water_buf,
             bb_cutout_buf,
             bb_blend_buf,
@@ -739,8 +752,12 @@ impl Renderer {
             hdr_h,
         );
 
+        // 1b. Refresh cached Fog-of-War discovery mask BEFORE particles/scene/lighting so
+        // water, ice, oil, fire, steam, props & lights are 100% airtightly gated on `fow_cpu`!
+        self.ensure_fow_cached(snap);
+
         // Update 3D particles & rolling boulder spin
-        self.particles.update(snap, cam.focus_xz, clamped_dt);
+        self.particles.update(snap, &self.fow_cpu, cam.focus_xz, clamped_dt);
         self.frame_lists.update_boulder_spins(snap, clamped_dt);
 
         // 2. Acquire swapchain texture BEFORE uploading uniforms/instance buffers!
@@ -749,9 +766,8 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 3. Rebuild static 16×16-chunked 3D dungeon mesh, wall occluders & Fog-of-War mask ONLY on change!
+        // 3. Rebuild static 16×16-chunked 3D dungeon mesh & wall occluders ONLY on change!
         self.ensure_dungeon_cached(snap);
-        self.ensure_fow_cached(snap);
 
         let native_1to1 =
             self.targets.hdr_w == self.config.width && self.targets.hdr_h == self.config.height;
@@ -764,6 +780,7 @@ impl Renderer {
         self.frame_lists.build_scene_3d(
             snap,
             &self.particles,
+            &self.fow_cpu,
             active_cam_pos,
             cam.cam_fwd,
             cam.focus_xz,
@@ -787,6 +804,7 @@ impl Renderer {
 
         let (main_scene_uni, refl_scene_uni) = self.lighting.build_scene_uniforms(
             snap,
+            &self.fow_cpu,
             active_cam_pos,
             cam.cam_fwd,
             cam.focus_xz,
@@ -852,6 +870,9 @@ impl Renderer {
         let n_ice_cube = self
             .inst_ice_cube_buf
             .upload(&self.device, &self.queue, &fl.ice_cube_insts);
+        let n_steam_puff = self
+            .inst_steam_puff_buf
+            .upload(&self.device, &self.queue, &fl.steam_puff_insts);
         for (i, batch) in self.char_batches.iter_mut().enumerate() {
             batch.uploaded = batch.buf.upload(&self.device, &self.queue, &fl.char_insts[i]);
         }
@@ -929,7 +950,7 @@ impl Renderer {
                 rpass.draw_indexed(0..6, 0, 0..n_bb_cutout);
             }
 
-            if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 {
+            if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 || n_steam_puff > 0 {
                 rpass.set_pipeline(&self.pipelines.prop_alpha_refl);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
                 rpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
@@ -937,6 +958,7 @@ impl Renderer {
                 draw_instanced_mesh(&mut rpass, &self.mesh_pillar, &self.inst_pillar_alpha_buf.buffer, n_pillar_al);
                 draw_instanced_mesh(&mut rpass, &self.mesh_ice_cube, &self.inst_ice_cube_buf.buffer, n_ice_cube);
                 draw_instanced_mesh(&mut rpass, &self.mesh_dome, &self.inst_dome_buf.buffer, n_dome);
+                draw_instanced_mesh(&mut rpass, &self.mesh_steam_puff, &self.inst_steam_puff_buf.buffer, n_steam_puff);
             }
 
             if n_bb_blend > 0 {
@@ -1037,7 +1059,7 @@ impl Renderer {
                 mpass.draw_indexed(0..6, 0, 0..n_bb_cutout);
             }
 
-            if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 {
+            if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 || n_steam_puff > 0 {
                 mpass.set_pipeline(&self.pipelines.prop_alpha_main);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
                 mpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
@@ -1045,6 +1067,7 @@ impl Renderer {
                 draw_instanced_mesh(&mut mpass, &self.mesh_pillar, &self.inst_pillar_alpha_buf.buffer, n_pillar_al);
                 draw_instanced_mesh(&mut mpass, &self.mesh_ice_cube, &self.inst_ice_cube_buf.buffer, n_ice_cube);
                 draw_instanced_mesh(&mut mpass, &self.mesh_dome, &self.inst_dome_buf.buffer, n_dome);
+                draw_instanced_mesh(&mut mpass, &self.mesh_steam_puff, &self.inst_steam_puff_buf.buffer, n_steam_puff);
             }
 
             if n_bb_blend > 0 {
@@ -1632,6 +1655,16 @@ mod tests {
             SpriteId::BannerViolet,
             SpriteId::PillarStone,
             SpriteId::SarcophagusTop,
+            SpriteId::FloorMeadow,
+            SpriteId::FloorMeadowFlower,
+            SpriteId::FloorAutumn,
+            SpriteId::FloorAutumnLeaves,
+            SpriteId::FloorDesert,
+            SpriteId::FloorDesertDune,
+            SpriteId::FloorTundra,
+            SpriteId::FloorTundraSnow,
+            SpriteId::OutdoorWallTop,
+            SpriteId::OutdoorWallSide,
         ] {
             check_sprite(sp);
         }
@@ -1714,6 +1747,13 @@ mod tests {
             ("stone_lantern", models::build_stone_lantern_mesh()),
             ("standing_stone", models::build_standing_stone_mesh()),
             ("cursed_altar", models::build_cursed_altar_mesh()),
+            ("bone_pile", models::build_bone_pile_mesh()),
+            ("flame_plume", models::build_flame_plume_mesh()),
+            ("steam_puff", models::build_steam_puff_mesh()),
+            ("relic_orb", models::build_relic_orb_mesh()),
+            ("desert_palm", models::build_desert_palm_mesh()),
+            ("ice_spire", models::build_ice_spire_mesh()),
+            ("campfire", models::build_campfire_mesh()),
         ];
         for (name, m) in char_meshes {
             models::assert_mesh_valid(name, &m);
@@ -2064,7 +2104,7 @@ mod tests {
         let cam = camera.update_3d(&snap, Some(1), &particles, 1.5, 0.016, 16.0 / 9.0, 640.0, 360.0);
 
         let mut fl = FrameLists::new();
-        fl.build_scene_3d(&snap, &particles, cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.5, 0.016);
+        fl.build_scene_3d(&snap, &particles, &[], cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.5, 0.016);
 
         // No TileKind::Water visible -> reflection pass skipped & dry-floor oil refl_strength zeroed!
         assert!(!fl.has_visible_water);
@@ -2085,6 +2125,7 @@ mod tests {
         let mut lighting = crate::lighting::LightingState::new();
         let (scene_uni, _) = lighting.build_scene_uniforms(
             &snap,
+            &[],
             cam.cam_pos,
             cam.cam_fwd,
             cam.focus_xz,
@@ -2235,8 +2276,8 @@ mod tests {
 
         // Tick 1: 90° strafe + enemy windup + player invuln
         let cam = camera.update_3d(&snap, Some(1), &particles, 1.0, 0.016, 16.0 / 9.0, 640.0, 360.0);
-        particles.update(&snap, cam.focus_xz, 0.016);
-        fl.build_scene_3d(&snap, &particles, cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.0, 0.016);
+        particles.update(&snap, &[], cam.focus_xz, 0.016);
+        fl.build_scene_3d(&snap, &particles, &[], cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.0, 0.016);
 
         let robe = fl.char_insts[CharModel::WizardRobe as usize][0];
         let boot = fl.char_insts[CharModel::WizardBoot as usize][0];
@@ -2258,11 +2299,11 @@ mod tests {
         snap.players[0].vy = -4.5;
         snap.players[0].heal_cd = 4.5;
         let prev_parts = particles.particles.len();
-        particles.update(&snap, cam.focus_xz, 0.016);
+        particles.update(&snap, &[], cam.focus_xz, 0.016);
         assert!(particles.particles.len() > prev_parts + 10);
         assert!(!particles.shockwaves.is_empty());
 
-        fl.build_scene_3d(&snap, &particles, cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.05, 0.016);
+        fl.build_scene_3d(&snap, &particles, &[], cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.05, 0.016);
         let robe2 = fl.char_insts[CharModel::WizardRobe as usize][0];
         let boot2 = fl.char_insts[CharModel::WizardBoot as usize][0];
         let mut twist = (boot2.rot_emissive[1] - robe2.rot_emissive[1]).rem_euclid(std::f32::consts::TAU);
@@ -2331,12 +2372,7 @@ mod tests {
 
         let mut max_y_highland = 0.0_f32;
         let mut max_y_crypt = 0.0_f32;
-        for biome in [
-            BiomeKind::HighlandRuins,
-            BiomeKind::AutumnSanctuary,
-            BiomeKind::MidnightCrypt,
-            BiomeKind::ObsidianCitadel,
-        ] {
+        for biome in BiomeKind::ALL {
             let s = base_snap(biome);
             let mut m = CpuMesh::new();
             let mut chunks = Vec::new();
@@ -2426,15 +2462,16 @@ mod tests {
         let mut lighting = crate::lighting::LightingState::new();
         let cam = camera.update_3d(&big_snap, None, &particles, 1.0, 0.016, 16.0 / 9.0, 640.0, 360.0);
         // Step ambient particle timer past 0.033s so telegraph sparks emit
-        particles.update(&big_snap, Vec2::new(11.0, 8.0), 0.04);
+        particles.update(&big_snap, &fow_mask, Vec2::new(11.0, 8.0), 0.04);
         assert!(!particles.particles.is_empty());
 
-        fl.build_scene_3d(&big_snap, &particles, cam.cam_pos, cam.cam_fwd, Vec2::new(11.0, 8.0), 1.0, 0.016);
+        fl.build_scene_3d(&big_snap, &particles, &fow_mask, cam.cam_pos, cam.cam_fwd, Vec2::new(11.0, 8.0), 1.0, 0.016);
         assert!(fl.bb_blend.len() >= 6); // rings + vertical beams for 2 telegraphs
         assert!(fl.glow_insts.len() >= 4);
 
         let (uni, _) = lighting.build_scene_uniforms(
             &big_snap,
+            &fow_mask,
             cam.cam_pos,
             cam.cam_fwd,
             Vec2::new(11.0, 8.0),
@@ -2449,7 +2486,7 @@ mod tests {
         assert!(uni.counts_flags[0] as usize >= 2); // dynamic lights for both telegraphs
         assert_eq!(uni.mist_color_params[3], 1.0); // FoW mist enabled while undiscovered rooms exist
 
-        // 5. Outdoor biomes emit sculpted StoneLanterns (for Torch) & OutdoorTrees on discovered perimeter walls
+        // 5. Outdoor Meadow emits sculpted 3D Campfire + FlamePlume (for Torch) & OutdoorTrees on discovered perimeter walls
         let mut outdoor = base_snap(BiomeKind::HighlandRuins);
         outdoor.props.push(PropSnapshot {
             id: 99,
@@ -2468,13 +2505,232 @@ mod tests {
             owner: None,
             relic_kind: None,
         });
-        fl.build_scene_3d(&outdoor, &particles, cam.cam_pos, cam.cam_fwd, Vec2::new(6.0, 6.0), 1.0, 0.016);
-        assert_eq!(fl.char_insts[CharModel::StoneLantern as usize].len(), 1);
+        fl.build_scene_3d(&outdoor, &particles, &[], cam.cam_pos, cam.cam_fwd, Vec2::new(6.0, 6.0), 1.0, 0.016);
+        assert_eq!(fl.char_insts[CharModel::Campfire as usize].len(), 1);
+        assert_eq!(fl.char_insts[CharModel::FlamePlume as usize].len(), 1);
         assert!(fl.brazier_insts.is_empty());
         assert!(!fl.char_insts[CharModel::OutdoorTree as usize].is_empty());
 
         // Point-to-segment distance accurately ranks a long wall passing right next to focus!
         let d_long_wall = crate::lighting::point_to_seg_dist(Vec2::new(10.0, 5.0), [0.0, 4.0, 40.0, 4.0]);
         assert!((d_long_wall - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn v31_airtight_fow_culling_3d_overlays_and_six_biomes() {
+        // Two rooms separated by solid wall: Room 0 discovered (x=2..12), Room 1 UNDISCOVERED (x=16..26)
+        let w = 32usize;
+        let h = 16usize;
+        let mut tiles = vec![TileKind::Wall; w * h];
+        let mut overlays = vec![TileOverlayKind::None; w * h];
+        for y in 2..12 {
+            for x in 2..12 {
+                tiles[y * w + x] = TileKind::Floor;
+            }
+            for x in 16..26 {
+                tiles[y * w + x] = TileKind::Floor;
+            }
+        }
+        // Populate UNDISCOVERED Room 1 with Water, Ice, Oil, Fire, Steam & Electrified overlays!
+        tiles[5 * w + 20] = TileKind::Water;
+        overlays[5 * w + 21] = TileOverlayKind::Ice;
+        overlays[5 * w + 22] = TileOverlayKind::Oil;
+        overlays[6 * w + 20] = TileOverlayKind::Fire;
+        overlays[6 * w + 21] = TileOverlayKind::Steam;
+        overlays[6 * w + 22] = TileOverlayKind::Electrified;
+
+        let mut snap = WorldSnapshot {
+            tick: 1,
+            time: 1.0,
+            friendly_fire: true,
+            phase: GamePhase::ActiveRun {
+                floor: 1,
+                seed: 77,
+                elapsed_secs: 5.0,
+                rooms_cleared: 0,
+                total_combat_rooms: 1,
+            },
+            map: TileMapSnapshot {
+                width: w as u16,
+                height: h as u16,
+                tiles_rev: 1,
+                tiles,
+                overlays,
+                rooms: vec![
+                    RoomInfo {
+                        id: 0,
+                        kind: RoomKind::Hub,
+                        x: 2,
+                        y: 2,
+                        w: 10,
+                        h: 10,
+                        discovered: true,
+                        cleared: true,
+                        label: "Start".into(),
+                    },
+                    RoomInfo {
+                        id: 1,
+                        kind: RoomKind::Combat,
+                        x: 16,
+                        y: 2,
+                        w: 10,
+                        h: 10,
+                        discovered: false,
+                        cleared: false,
+                        label: "Hidden Basin".into(),
+                    },
+                ],
+                active_room_id: 0,
+                biome: BiomeKind::DesertOasis,
+                biome_seed: 99,
+            },
+            players: vec![],
+            enemies: vec![],
+            props: vec![
+                PropSnapshot {
+                    id: 1,
+                    kind: PropKind::BonePile,
+                    x: 6.0,
+                    y: 6.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.4,
+                    hp: 20.0,
+                    max_hp: 20.0,
+                    heat: 0.0,
+                    charge: 0.0,
+                    angle: 0.0,
+                    active: true,
+                    owner: None,
+                    relic_kind: None,
+                },
+                PropSnapshot {
+                    id: 2,
+                    kind: PropKind::RelicPickup,
+                    x: 8.0,
+                    y: 6.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.4,
+                    hp: 20.0,
+                    max_hp: 20.0,
+                    heat: 0.0,
+                    charge: 0.0,
+                    angle: 0.0,
+                    active: true,
+                    owner: None,
+                    relic_kind: None,
+                },
+            ],
+            projectiles: vec![],
+            beams: vec![],
+            singularities: vec![],
+            spawn_telegraphs: vec![],
+            floating_texts: vec![],
+            events: vec![],
+            summon_progress: 0.0,
+            players_on_summon: 0,
+            hitstop_secs: 0.0,
+            shake_intensity: 0.0,
+        };
+
+        let mut fow = Vec::new();
+        build_fow_mask(&snap, &mut fow);
+        let mut camera = CameraState::new();
+        let particles = ParticleSystem::new();
+        let mut fl = FrameLists::new();
+        let mut lighting = crate::lighting::LightingState::new();
+
+        // Focus right near the divider so Room 1 is well inside the 17-tile cull radius!
+        let focus = Vec2::new(14.0, 6.0);
+        let cam = camera.update_3d(&snap, None, &particles, 1.0, 0.016, 16.0 / 9.0, 640.0, 360.0);
+        fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
+
+        // ZERO water/ice/oil tiles, ZERO 3D flames, ZERO 3D steam puffs leak from undiscovered Room 1!
+        assert!(fl.water_tiles.is_empty(), "undiscovered water/ice/oil leaked!");
+        assert!(!fl.has_visible_water);
+        assert!(fl.char_insts[CharModel::FlamePlume as usize].is_empty(), "undiscovered Fire leaked!");
+        assert!(fl.steam_puff_insts.is_empty(), "undiscovered Steam leaked!");
+
+        // Discovered Room 0 emits sculpted 3D BonePile, RelicOrb, and DesertPalm scenery (zero 2D PropBonePile/PropRelicPickup)!
+        assert_eq!(fl.char_insts[CharModel::BonePile as usize].len(), 1);
+        assert_eq!(fl.char_insts[CharModel::RelicOrb as usize].len(), 1);
+        assert!(fl.bb_cutout.is_empty());
+        assert!(!fl.char_insts[CharModel::DesertPalm as usize].is_empty());
+
+        // ZERO overlay lights from undiscovered Room 1!
+        let (uni_hidden, _) = lighting.build_scene_uniforms(
+            &snap, &fow, cam.cam_pos, cam.cam_fwd, focus, cam.snapped_main_vp, cam.snapped_refl_vp,
+            0.0, 1.0, 1.0, 1.0, 0.016,
+        );
+        // Only the 1 discovered RelicPickup light in Room 0 should exist (0 Fire/Electric overlay lights from Room 1!)
+        assert_eq!(uni_hidden.counts_flags[0] as usize, 1);
+
+        // Now discover Room 1 -> water, ice, oil, 3D FlamePlume, translucent 3D SteamPuff & overlay lights appear!
+        snap.map.rooms[1].discovered = true;
+        build_fow_mask(&snap, &mut fow);
+        fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
+        assert!(fl.has_visible_water);
+        assert_eq!(fl.water_tiles.len(), 4); // Water + Ice + Oil + Electrified
+        assert!(!fl.char_insts[CharModel::FlamePlume as usize].is_empty());
+        assert_eq!(fl.steam_puff_insts.len(), 1);
+
+        let (uni_vis, _) = lighting.build_scene_uniforms(
+            &snap, &fow, cam.cam_pos, cam.cam_fwd, focus, cam.snapped_main_vp, cam.snapped_refl_vp,
+            0.0, 1.0, 1.0, 1.0, 0.016,
+        );
+        assert!(uni_vis.counts_flags[0] as usize >= 2);
+
+        // Switch biome to FrostTundra -> emits sculpted 3D IceSpires!
+        snap.map.biome = BiomeKind::FrostTundra;
+        fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
+        assert!(!fl.char_insts[CharModel::IceSpire as usize].is_empty());
+
+        // Thematic biome-matched PropKind::Torch verification across all 6 biomes:
+        // Meadow & Tundra -> Campfire + FlamePlume; Autumn -> StoneLantern; Desert -> Sun Fire-Bowl; Crypt -> Iron Brazier
+        snap.props.push(PropSnapshot {
+            id: 3,
+            kind: PropKind::Torch,
+            x: 7.0,
+            y: 6.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.35,
+            hp: 100.0,
+            max_hp: 100.0,
+            heat: 1.0,
+            charge: 0.0,
+            angle: 0.0,
+            active: true,
+            owner: None,
+            relic_kind: None,
+        });
+
+        for (biome, exp_camp, exp_lantern, exp_brazier) in [
+            (BiomeKind::HighlandRuins, 1, 0, 0),
+            (BiomeKind::FrostTundra, 1, 0, 0),
+            (BiomeKind::AutumnSanctuary, 0, 1, 0),
+            (BiomeKind::DesertOasis, 0, 0, 1),
+            (BiomeKind::MidnightCrypt, 0, 0, 1),
+            (BiomeKind::ObsidianCitadel, 0, 0, 1),
+        ] {
+            snap.map.biome = biome;
+            fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
+            assert_eq!(
+                fl.char_insts[CharModel::Campfire as usize].len(),
+                exp_camp,
+                "Campfire count mismatch for {biome:?}"
+            );
+            assert_eq!(
+                fl.char_insts[CharModel::StoneLantern as usize].len(),
+                exp_lantern,
+                "StoneLantern count mismatch for {biome:?}"
+            );
+            assert_eq!(
+                fl.brazier_insts.len(),
+                exp_brazier,
+                "Brazier count mismatch for {biome:?}"
+            );
+        }
     }
 }

@@ -81,11 +81,10 @@ pub extern "C" fn audio_set_bgm(mode: u32, intensity: u32) {
     });
 }
 
-/// Set active biome (`0=HighlandRuins, 1=AutumnSanctuary, 2=MidnightCrypt, 3=ObsidianCitadel`)
-/// and deterministic procedural composer seed.
+/// Set active biome (`0..=5`, matching `BiomeKind::index()`) and deterministic composer seed.
 #[no_mangle]
 pub extern "C" fn audio_set_biome(biome: u32, seed: u32) {
-    let biome_id = (biome % 4) as u8;
+    let biome_id = (biome % 6) as u8;
     with_state(|state| {
         let engine = ensure_engine(state);
         engine.set_biome(biome_id, seed);

@@ -81,6 +81,18 @@ pub enum SpriteId {
     BannerViolet,
     PillarStone,
     SarcophagusTop,
+
+    // Row 12 (y = 192): Bright, cheerful, un-dingy Outdoor Biome tiles (16x16)
+    FloorMeadow,
+    FloorMeadowFlower,
+    FloorAutumn,
+    FloorAutumnLeaves,
+    FloorDesert,
+    FloorDesertDune,
+    FloorTundra,
+    FloorTundraSnow,
+    OutdoorWallTop,
+    OutdoorWallSide,
 }
 
 impl SpriteId {
@@ -159,6 +171,18 @@ impl SpriteId {
             Self::BannerViolet => (112, 176, 16, 16),
             Self::PillarStone => (128, 176, 16, 16),
             Self::SarcophagusTop => (144, 176, 16, 16),
+
+            // Row 12 (y = 192): Bright Outdoor Biome tiles (completely free row!)
+            Self::FloorMeadow => (0, 192, 16, 16),
+            Self::FloorMeadowFlower => (16, 192, 16, 16),
+            Self::FloorAutumn => (32, 192, 16, 16),
+            Self::FloorAutumnLeaves => (48, 192, 16, 16),
+            Self::FloorDesert => (64, 192, 16, 16),
+            Self::FloorDesertDune => (80, 192, 16, 16),
+            Self::FloorTundra => (96, 192, 16, 16),
+            Self::FloorTundraSnow => (112, 192, 16, 16),
+            Self::OutdoorWallTop => (128, 192, 16, 16),
+            Self::OutdoorWallSide => (144, 192, 16, 16),
         }
     }
 
@@ -275,6 +299,7 @@ pub fn build_atlas() -> Vec<u8> {
     paint_props(&mut c);
     paint_pips_and_icons(&mut c);
     paint_architectural_tiles(&mut c);
+    paint_outdoor_tiles(&mut c);
     paint_bitmap_font(&mut c);
 
     c.pixels
@@ -1608,6 +1633,283 @@ fn paint_architectural_tiles(c: &mut Canvas) {
         "kddddddddddddddk",
         "kkkkkkkkkkkkkkkk",
     ], arch_pal);
+}
+
+/// Dedicated bright, cheerful, un-dingy 16x16 outdoor ground & cliff textures on Row 12 (`y = 192`).
+/// Zero charcoal dungeon brick grout — vibrant sunlit meadow grass, wildflowers, warm autumn
+/// meadow leaves, golden desert sand, crisp sunlit tundra snow, and bright limestone/earth walls!
+fn paint_outdoor_tiles(c: &mut Canvas) {
+    let meadow_pal = |ch: u8| -> [u8; 4] {
+        match ch {
+            b'd' => [78, 152, 62, 255],   // rich shaded grass tuft
+            b'm' => [98, 178, 74, 255],   // vibrant sunlit meadow grass
+            b'l' => [122, 198, 86, 255],  // bright lime grass highlight
+            b'h' => [150, 218, 108, 255], // sunny blade tip
+            b's' => [186, 190, 178, 255], // sunlit stepping stone
+            b'S' => [156, 162, 150, 255], // stepping stone edge
+            b'y' => [255, 232, 92, 255],  // sunny yellow wildflower
+            b'w' => [252, 252, 242, 255], // daisy white petal
+            b'b' => [130, 206, 255, 255], // tiny forget-me-not sky blossom
+            _ => [98, 178, 74, 255],
+        }
+    };
+
+    // FloorMeadow: lush sunny emerald-lime grass with subtle tufts & sunlit pebble
+    let (x, y, _, _) = SpriteId::FloorMeadow.pixel_rect();
+    c.blit_grid(x, y, &[
+        "mmlmmmmmmmlmmmmm",
+        "mdhmmmmmmmdhmmmm",
+        "mmmmmmmlmmmmmmmm",
+        "mmmmmmmdhmmmmmlm",
+        "mmmlmmmmmmmmmmdh",
+        "mmdhmmmmSSmmmmmm",
+        "mmmmmmmSssSmmmlm",
+        "mmlmmmmSssSmmmdh",
+        "mdhmmmmmSSmmmmmm",
+        "mmmmmmmmmmmmmmmm",
+        "mmmmmlmmmmmmlmmm",
+        "mmmmmdhmmmmmdhmm",
+        "mmlmmmmmmmmmmmmm",
+        "mdhmmmmmmlmmmmmm",
+        "mmmmmmmmmdhmmmld",
+        "mmmmmlmmmmmmmmlm",
+    ], meadow_pal);
+
+    // FloorMeadowFlower: bright sunlit meadow dotted with sunny yellow, daisy & sky wildflowers
+    let (x, y, _, _) = SpriteId::FloorMeadowFlower.pixel_rect();
+    c.blit_grid(x, y, &[
+        "mmmmmmlmmmmmmmmm",
+        "mmwmmmdhmmmmmmmm",
+        "mwywmmmmmmmmymmm",
+        "mmwmmmmmmmmlhmmm",
+        "mmmdmmmmmmmdmmmm",
+        "mmmmmmmmmmmmmmbm",
+        "mmlmmmmmmlmmmbwb",
+        "mdhmmmmmdhmmmbmb",
+        "mmmmmmmmmmmmmdmm",
+        "mmmmymmmmmmmmmmm",
+        "mmmywyimmmmmlmmm",
+        "mmmmymmmmmmdhmmm",
+        "mmmmdmmmmmmmmmmm",
+        "mmlmmmmmmmwmmmmm",
+        "mdhmmmmmmwywmmlm",
+        "mmmmmmmmmmwmmdhm",
+    ], meadow_pal);
+
+    let autumn_pal = |ch: u8| -> [u8; 4] {
+        match ch {
+            b'd' => [166, 136, 58, 255],  // warm golden-olive shade
+            b'm' => [196, 166, 76, 255],  // sunlit golden-olive grass
+            b'l' => [216, 186, 94, 255],  // warm sunlit highlight
+            b'h' => [236, 208, 118, 255], // bright honey grass tip
+            b'o' => [238, 136, 46, 255],  // vivid amber fallen leaf
+            b'r' => [216, 68, 44, 255],   // vivid crimson maple leaf
+            b'g' => [248, 198, 66, 255],  // sunlit gold leaf
+            _ => [196, 166, 76, 255],
+        }
+    };
+
+    // FloorAutumn: warm sunlit golden-olive meadow grass
+    let (x, y, _, _) = SpriteId::FloorAutumn.pixel_rect();
+    c.blit_grid(x, y, &[
+        "mmlmmmmmmlmmmmmm",
+        "mdhmmmmmdhmmmmmm",
+        "mmmmmmmmmmmmmmlm",
+        "mmmmlmmmmmmmmmdh",
+        "mmmmdhmmmmmmlmmm",
+        "mmmmmmmmmmmmdhmm",
+        "mmlmmmmmmmmmmmmm",
+        "mdhmmmmmmlmmmmmm",
+        "mmmmmmmmmdhmmmlm",
+        "mmmmmlmmmmmmmmdh",
+        "mmmmmdhmmmmmmmmm",
+        "mmmmmmmmmmlmmmmm",
+        "mmlmmmmmmmdhmmmm",
+        "mdhmmmmmmmmmmlmm",
+        "mmmmmmlmmmmmdhmm",
+        "mmmmmmdhmmmmmmmm",
+    ], autumn_pal);
+
+    // FloorAutumnLeaves: sunlit autumn grass dappled with crimson, amber & gold maple leaves
+    let (x, y, _, _) = SpriteId::FloorAutumnLeaves.pixel_rect();
+    c.blit_grid(x, y, &[
+        "mmlmmmmmmmmmmmmm",
+        "mdhmmmrrummmmlmm",
+        "mmmmmrrrmmmmdhmm",
+        "mmmmmmrmmmmmmmmm",
+        "mmoommmmmmmggmmm",
+        "mmooommmmmlggmmm",
+        "mmommmmmmdhmmmmr",
+        "mmmmmmmmmmmmmmrr",
+        "mmmmmmlmmmmmmmrm",
+        "mmmmmmdhmmmmmmmm",
+        "mmggmmmmmmmoommm",
+        "mgggmmmmmmmoommm",
+        "mmlmmmmmmmmommmm",
+        "mdhmmmrrummmmmlm",
+        "mmmmmrrrmmmmmmdh",
+        "mmmmmmmmmmggmmmm",
+    ], autumn_pal);
+
+    let desert_pal = |ch: u8| -> [u8; 4] {
+        match ch {
+            b'd' => [204, 162, 92, 255],  // warm desert ripple trough
+            b'm' => [228, 194, 120, 255], // bright sunlit golden sand
+            b'l' => [242, 214, 146, 255], // sun-bleached sand crest
+            b'h' => [252, 232, 176, 255], // bright sunlit grain glint
+            b's' => [216, 178, 114, 255], // warm desert sandstone slab
+            b'k' => [178, 138, 78, 255],  // soft sunlit sandstone seam
+            _ => [228, 194, 120, 255],
+        }
+    };
+
+    // FloorDesert: bright warm golden wind-rippled desert sand
+    let (x, y, _, _) = SpriteId::FloorDesert.pixel_rect();
+    c.blit_grid(x, y, &[
+        "mlllhhlllmmmmmdd",
+        "ddmllllmmmmddddd",
+        "mmmmmmmmmddddmmm",
+        "mmmmmmmmmmmmmmmm",
+        "mmmmmlllhhlllmmm",
+        "mmmddmllllmmmddd",
+        "ddmmmmmmmmmmmmmm",
+        "mmmmmmmmmmmmmmmm",
+        "lllhhlllmmmmmddd",
+        "mllllmmmmdddddmm",
+        "mmmmmmddmmmmmmmm",
+        "mmmmmmmmmmmmmmmm",
+        "mmmmmmlllhhlllmm",
+        "mmmmddmllllmmmdd",
+        "dddmmmmmmmmmmmmm",
+        "mmmmmmmmmmhmmlmm",
+    ], desert_pal);
+
+    // FloorDesertDune: warm sun-bleached desert sandstone flagstones with golden sand drift
+    let (x, y, _, _) = SpriteId::FloorDesertDune.pixel_rect();
+    c.blit_grid(x, y, &[
+        "kllllllkklllllll",
+        "lssssssdlssssssl",
+        "lssmmssdlssllssl",
+        "lssssssdlssssssl",
+        "lssssssdlssmmssl",
+        "lssmmssdlssssssl",
+        "ddddddddkddddddd",
+        "kkkkkklllmkkkkkk",
+        "llllkllmllllkkll",
+        "ssssdllllsssdsss",
+        "ssssdlssssssdsss",
+        "ssmsdlssssssdsms",
+        "ssssdlssmmssdsss",
+        "ssssdlssssssdsss",
+        "ddddkddddddddkdd",
+        "kkkkkkkkkkkkkkkk",
+    ], desert_pal);
+
+    let tundra_pal = |ch: u8| -> [u8; 4] {
+        match ch {
+            b'd' => [178, 206, 230, 255], // crisp glacial shadow blue
+            b'm' => [214, 232, 246, 255], // sunlit alpine snow
+            b'l' => [234, 244, 254, 255], // bright snowdrift crest
+            b'h' => [250, 254, 255, 255], // sparkling snow glint
+            b'i' => [154, 198, 228, 255], // pale frosted ice-slate
+            b'k' => [138, 174, 204, 255], // soft frost seam
+            _ => [214, 232, 246, 255],
+        }
+    };
+
+    // FloorTundra: crisp sunlit snowdrifts with bright sparkles
+    let (x, y, _, _) = SpriteId::FloorTundra.pixel_rect();
+    c.blit_grid(x, y, &[
+        "mlllhhlllmmmmmdd",
+        "ddmllllmmmmddddd",
+        "mmmmmmhmmmmmmmmm",
+        "mmmmmmmmmmmmmlmm",
+        "mmmmmlllhhlllmmm",
+        "mmmddmllllmmmddd",
+        "ddmmmmmmmmmmmmmm",
+        "mmmhmmmmmmmmmmmm",
+        "lllhhlllmmmmmddd",
+        "mllllmmmmdddddmm",
+        "mmmmmmmmmmhmmmmm",
+        "mmmmmmmmmmmmmmmm",
+        "mmmmmmlllhhlllmm",
+        "mmmmddmllllmmmdd",
+        "dddmmhmmmmmmmmmm",
+        "mmmmmmmmmmmmmlmm",
+    ], tundra_pal);
+
+    // FloorTundraSnow: pale frosted glacial stone partially blanketed in crisp snow
+    let (x, y, _, _) = SpriteId::FloorTundraSnow.pixel_rect();
+    c.blit_grid(x, y, &[
+        "kllllllkklllllll",
+        "lmmmmmmlimiiiiik",
+        "lmmllmmliiiiiiik",
+        "lmmmmmmliiimmmik",
+        "lmmlmmliiiimllik",
+        "lmmmmmmliiimmmik",
+        "ddddddddkddddddd",
+        "kkllllkkkkmmmmkk",
+        "llmmllkllmmmmkll",
+        "miiiimdlmmmmmdmm",
+        "miiiimdlmmllmdmm",
+        "miimimdlmmmmmdmm",
+        "mimmimdlmmmmmdmm",
+        "mmmmmmldmmllmdmm",
+        "dddddkddddddddkd",
+        "kkkkkkkkkkkkkkkk",
+    ], tundra_pal);
+
+    // Neutral bright weathered limestone / earthy cliff texture tinted cleanly per outdoor biome!
+    let cliff_pal = |ch: u8| -> [u8; 4] {
+        match ch {
+            b'k' => [132, 138, 134, 255], // soft sunlit stone mortar (NEVER black!)
+            b'd' => [164, 170, 166, 255], // mid-shaded stone
+            b'm' => [194, 200, 194, 255], // bright sunlit limestone
+            b'l' => [218, 224, 218, 255], // sunlit beveled ridge
+            b'h' => [240, 244, 238, 255], // crisp bright highlight
+            _ => [194, 200, 194, 255],
+        }
+    };
+
+    let (x, y, _, _) = SpriteId::OutdoorWallTop.pixel_rect();
+    c.blit_grid(x, y, &[
+        "khhhhhhhhhhhhhhk",
+        "hllllllllllllllh",
+        "hlmmmmmmmmmmmmld",
+        "hlmmllmmmmmmmmlk",
+        "hlmmmmmmddmmmmld",
+        "hlmmmmmmmmmmmmld",
+        "hlmddmmmmmmllmlk",
+        "hlmmmmmmmmmmmmld",
+        "hlmmmmmmlmmmmmld",
+        "hlmmmmmmmmddmmlk",
+        "hlmmllmmmmmmmmld",
+        "hlmmmmmmmmmmmmld",
+        "hlmmmmddmmmmlmlk",
+        "hlmmmmmmmmmmmmld",
+        "kddddddddddddddk",
+        "kkkkkkkkkkkkkkkk",
+    ], cliff_pal);
+
+    let (x, y, _, _) = SpriteId::OutdoorWallSide.pixel_rect();
+    c.blit_grid(x, y, &[
+        "hhhhhhhhhhhhhhhh",
+        "llllllllllllllll",
+        "kmmmmmmkmmmmmmmk",
+        "kmmmmmdkmmmmmmmd",
+        "kmllmmmkmmllmmmd",
+        "kdddddkkdddddddk",
+        "kkkkkkkkkkkkkkkk",
+        "mmmkmmmmmmmkmmmm",
+        "mmdkmmmmmmmkmmmd",
+        "mmdkmmllmmmkmmmd",
+        "dddkdddddddkdddd",
+        "kkkkkkkkkkkkkkkk",
+        "kmmmmmmkmmmmmmmk",
+        "kmmmmmdkmmmmmmmd",
+        "kdddddkkdddddddk",
+        "kkkkkkkkkkkkkkkk",
+    ], cliff_pal);
 }
 
 /// Crisp 5x7 bitmap font baked into rows y=128..160 as pure white glyphs

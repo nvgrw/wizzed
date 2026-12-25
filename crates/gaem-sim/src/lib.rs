@@ -174,10 +174,10 @@ mod tests {
 
     #[test]
     fn test_procedural_floors_solvable_across_100_seeds() {
-        // Verify Hub map is outdoor Moonlit Camp and all spawns, props, and enemies are clear of walls
+        // Verify Hub map is outdoor Meadow Camp and all spawns, props, and enemies are clear of walls
         let hub = build_hub_map();
         assert_eq!(hub.biome, BiomeKind::HighlandRuins);
-        assert_eq!(hub.rooms[0].label, "Moonlit Camp");
+        assert_eq!(hub.rooms[0].label, "Meadow Camp");
         for &(sx, sy) in &hub.spawn_points {
             assert!(!hub.tile(sx.floor() as i32, sy.floor() as i32).is_solid());
         }
@@ -194,7 +194,7 @@ mod tests {
         let mut seen_biomes: HashSet<BiomeKind> = HashSet::new();
 
         for seed in 0u64..100 {
-            let floor = (seed % 3) as u8 + 1;
+            let floor = (seed % 6) as u8 + 1;
             let map = generate_procedural_floor(seed.wrapping_mul(7919).wrapping_add(1), floor);
             assert_eq!(map.width, 120, "Expanded 5x5 grid must be 120 tiles wide");
             assert_eq!(map.height, 90, "Expanded 5x5 grid must be 90 tiles tall");
@@ -240,8 +240,8 @@ mod tests {
         );
         assert_eq!(
             seen_biomes.len(),
-            4,
-            "All 4 BiomeKinds must appear across 100 procedural floors (saw {:?})",
+            6,
+            "All 6 BiomeKinds must appear across 100 procedural floors (saw {:?})",
             seen_biomes
         );
     }
@@ -2991,9 +2991,11 @@ mod tests {
         for i in 0u64..80 {
             let seed = i.wrapping_mul(104729).wrapping_add(13);
             let mut prev = None;
-            for floor in 1u8..=4 {
+            let mut run_biomes = HashSet::new();
+            for floor in 1u8..=6 {
                 let biome = pick_biome_for_floor(seed, floor);
                 seen_all.insert(biome);
+                run_biomes.insert(biome);
                 if floor == 1 {
                     seen_f1.insert(biome);
                     if biome.is_outdoor() {
@@ -3009,17 +3011,31 @@ mod tests {
                 }
                 prev = Some(biome);
             }
+            assert_eq!(
+                run_biomes.len(),
+                6,
+                "Seed {} must visit all 6 distinct biomes across floors 1..=6 (saw {:?})",
+                seed,
+                run_biomes
+            );
+            // Also verify endless wrap floor 6 -> floor 7 never repeats back-to-back!
+            assert_ne!(
+                pick_biome_for_floor(seed, 7),
+                prev.unwrap(),
+                "Seed {} repeated biome across floor 6 -> 7 wrap!",
+                seed
+            );
         }
-        assert_eq!(seen_all.len(), 4, "All 4 biomes must appear across runs");
+        assert_eq!(seen_all.len(), 6, "All 6 biomes must appear across runs");
         assert_eq!(
             seen_f1.len(),
-            2,
-            "Floor 1 must procedurally mix both outdoor biomes across seeds (saw {:?})",
+            4,
+            "Floor 1 must procedurally mix all 4 outdoor biomes across seeds (saw {:?})",
             seen_f1
         );
         assert_eq!(
             f1_outdoor, 80,
-            "Floor 1 must always start outdoors (got {}/80 outdoor)",
+            "Floor 1 must be 100% outdoor across all 80 seeds (got {}/80)",
             f1_outdoor
         );
     }

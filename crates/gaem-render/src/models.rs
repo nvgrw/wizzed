@@ -1398,6 +1398,216 @@ pub fn build_standing_stone_mesh() -> CpuMesh {
     m
 }
 
+/// Sculpted low-poly 3D Bone Pile (`CharModel::BonePile`, replaces flat 2D `PropBonePile`!):
+/// bleached ivory skull perched atop crossed femurs & curved rib fragments.
+pub fn build_bone_pile_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(260, 390);
+    let bone_hi = [0.95, 0.92, 0.84, 0.0];
+    let bone_lo = [0.64, 0.58, 0.50, 0.0];
+    let socket = [0.14, 0.12, 0.18, 0.0];
+
+    // Crossed femurs resting cleanly on the ground (`Y = 0.06..0.12`)
+    push_limb(&mut m, Vec3::new(-0.34, 0.06, -0.22), Vec3::new(0.32, 0.08, 0.24), 0.048, 0.048, 5, bone_lo, bone_hi, true);
+    push_limb(&mut m, Vec3::new(-0.28, 0.08, 0.28), Vec3::new(0.34, 0.06, -0.20), 0.046, 0.046, 5, bone_lo, bone_hi, true);
+    // Scattered rib fragments
+    push_limb(&mut m, Vec3::new(-0.26, 0.10, 0.04), Vec3::new(-0.04, 0.19, -0.18), 0.032, 0.026, 4, bone_lo, bone_hi, true);
+    push_limb(&mut m, Vec3::new(0.24, 0.09, 0.10), Vec3::new(0.06, 0.18, 0.26), 0.032, 0.026, 4, bone_lo, bone_hi, true);
+    // Bleached 3D skull perched in center (`Y = 0.22`)
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.24, 0.0), Vec3::new(0.16, 0.15, 0.16), 8, 5, bone_hi, bone_lo);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.13, 0.09), Vec3::new(0.085, 0.045, 0.07), Vec3::ZERO, bone_hi, bone_lo);
+    push_eye(&mut m, Vec3::new(-0.055, 0.25, 0.145), Vec3::new(0.030, 0.026, 0.018), socket);
+    push_eye(&mut m, Vec3::new(0.055, 0.25, 0.145), Vec3::new(0.030, 0.026, 0.018), socket);
+    m
+}
+
+/// Sculpted low-poly 3D Layered Flame Plume (`CharModel::FlamePlume`, replaces flat 2D fire billboards!):
+/// blazing white-gold inner core spire + 3 twisting amber-orange outer flame tongues with HDR emissive!
+pub fn build_flame_plume_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(220, 330);
+    let core_bot = [1.0, 0.88, 0.36, 0.98];
+    let core_top = [1.0, 0.98, 0.84, 0.99];
+    let outer_bot = [1.0, 0.34, 0.06, 0.92];
+    let outer_top = [1.0, 0.72, 0.16, 0.96];
+
+    // Bright white-gold inner core spire (`Y = 0.0..0.72`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 0.26, 0.16, 0.16, 0.22, 0.22, 6, core_bot, core_top, true, false, 0.06);
+    push_frustum(&mut m, 0.0, 0.0, 0.26, 0.74, 0.22, 0.22, 0.02, 0.02, 6, core_bot, core_top, false, true, 0.06);
+
+    // 3 twisting outer amber-crimson flame tongues spiraling around the core
+    for i in 0..3 {
+        let ang = (i as f32 / 3.0) * TAU;
+        let bx = ang.cos() * 0.16;
+        let bz = ang.sin() * 0.16;
+        let tx = (ang + 0.55).cos() * 0.08;
+        let tz = (ang + 0.55).sin() * 0.08;
+        let h = 0.52 + (i as f32) * 0.09;
+        push_limb(&mut m, Vec3::new(bx, 0.04, bz), Vec3::new(tx, h, tz), 0.14, 0.022, 5, outer_bot, outer_top, true);
+    }
+    m
+}
+
+/// Sculpted multi-lobe 3D Billowing Steam Puff (`mesh_steam_puff`, rendered translucent & sorted back-to-front!):
+/// 5 overlapping soft cloud spheres forming a plump 3D volumetric billowing vapor cloud.
+pub fn build_steam_puff_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(320, 480);
+    let hi = [0.98, 1.0, 1.0, 0.14];
+    let lo = [0.76, 0.86, 0.96, 0.04];
+
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.36, 0.0), Vec3::new(0.32, 0.28, 0.32), 7, 4, hi, lo);
+    push_ellipsoid(&mut m, Vec3::new(0.24, 0.28, 0.10), Vec3::new(0.22, 0.20, 0.22), 6, 4, hi, lo);
+    push_ellipsoid(&mut m, Vec3::new(-0.22, 0.30, -0.08), Vec3::new(0.23, 0.21, 0.23), 6, 4, hi, lo);
+    push_ellipsoid(&mut m, Vec3::new(-0.04, 0.54, 0.12), Vec3::new(0.22, 0.20, 0.22), 6, 4, hi, lo);
+    push_ellipsoid(&mut m, Vec3::new(0.08, 0.24, -0.20), Vec3::new(0.20, 0.18, 0.20), 6, 4, hi, lo);
+    m
+}
+
+/// Sculpted spinning 3D Gilded Relic Crystal Orb (`CharModel::RelicOrb`, replaces flat 2D `RelicPickup`!):
+/// faceted blazing golden-amber octahedral relic crystal framed by a tilted metallic brass halo ring.
+pub fn build_relic_orb_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    let gold_lo = [0.78, 0.52, 0.12, -0.78];
+    let gold_hi = [1.0, 0.90, 0.38, -0.92];
+    let gem_lo = [1.0, 0.68, 0.18, 0.92];
+    let gem_hi = [1.0, 0.98, 0.64, 0.98];
+
+    // Faceted octahedral golden relic crystal (`Y = 0.08..0.76`)
+    push_frustum(&mut m, 0.0, 0.0, 0.08, 0.42, 0.03, 0.03, 0.22, 0.22, 6, gem_lo, gem_hi, true, false, 0.10);
+    push_frustum(&mut m, 0.0, 0.0, 0.42, 0.76, 0.22, 0.22, 0.03, 0.03, 6, gem_hi, gem_lo, false, true, 0.10);
+
+    // 6-segment tilted metallic brass halo ring orbiting the crystal
+    let segs = 8usize;
+    let ring_r = 0.34_f32;
+    let tilt = 0.42_f32;
+    for i in 0..segs {
+        let a0 = (i as f32 / segs as f32) * TAU;
+        let a1 = ((i + 1) as f32 / segs as f32) * TAU;
+        let p0 = Vec3::new(a0.cos() * ring_r, 0.42 + a0.sin() * ring_r * tilt.sin(), a0.sin() * ring_r * tilt.cos());
+        let p1 = Vec3::new(a1.cos() * ring_r, 0.42 + a1.sin() * ring_r * tilt.sin(), a1.sin() * ring_r * tilt.cos());
+        push_limb(&mut m, p0, p1, 0.036, 0.036, 5, gold_lo, gold_hi, false);
+    }
+    m
+}
+
+/// Sculpted low-poly 3D Desert Oasis Palm Tree (`CharModel::DesertPalm`):
+/// gently curved segmented warm-bark palm trunk, clustered coconuts, and 5 arched emerald palm fronds!
+pub fn build_desert_palm_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(340, 510);
+    let trunk_lo = [0.56, 0.38, 0.22, 0.0];
+    let trunk_hi = [0.78, 0.56, 0.34, 0.0];
+    let nut_col = [0.42, 0.26, 0.14, 0.0];
+    let frond_lo = [0.22, 0.62, 0.28, 0.0];
+    let frond_hi = [0.46, 0.86, 0.38, 0.0];
+
+    // Gently curving 3-segment palm trunk (`Y = 0.0..2.15`)
+    let p0 = Vec3::new(0.0, 0.0, 0.0);
+    let p1 = Vec3::new(0.10, 0.72, 0.05);
+    let p2 = Vec3::new(0.24, 1.46, 0.10);
+    let p3 = Vec3::new(0.32, 2.12, 0.12);
+    push_limb(&mut m, p0, p1, 0.22, 0.17, 6, trunk_lo, trunk_hi, true);
+    push_limb(&mut m, p1, p2, 0.17, 0.14, 6, trunk_lo, trunk_hi, true);
+    push_limb(&mut m, p2, p3, 0.14, 0.11, 6, trunk_lo, trunk_hi, true);
+
+    // 3 coconuts tucked beneath the crown
+    for i in 0..3 {
+        let ang = (i as f32 / 3.0) * TAU;
+        push_ellipsoid(
+            &mut m,
+            p3 + Vec3::new(ang.cos() * 0.14, -0.06, ang.sin() * 0.14),
+            Vec3::new(0.08, 0.09, 0.08),
+            5,
+            4,
+            nut_col,
+            trunk_lo,
+        );
+    }
+
+    // 5 lush arched tropical palm fronds fanning out from the crown!
+    for i in 0..5 {
+        let ang = (i as f32 / 5.0) * TAU + 0.3;
+        let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+        let mid = p3 + dir * 0.56 + Vec3::new(0.0, 0.28, 0.0);
+        let tip = p3 + dir * 1.12 + Vec3::new(0.0, -0.08, 0.0);
+        push_limb(&mut m, p3, mid, 0.12, 0.16, 4, frond_lo, frond_hi, true);
+        push_limb(&mut m, mid, tip, 0.16, 0.03, 4, frond_hi, frond_lo, true);
+    }
+    m
+}
+
+/// Sculpted low-poly 3D Glacial Ice Spire Cluster (`CharModel::IceSpire`):
+/// snow-mound base supporting 3 angled faceted cyan-white crystalline glacial spires with icy specular sheen!
+pub fn build_ice_spire_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(260, 390);
+    let snow_lo = [0.76, 0.88, 0.96, 0.0];
+    let snow_hi = [0.96, 0.99, 1.0, 0.0];
+    let ice_lo = [0.46, 0.84, 0.98, -0.82];
+    let ice_hi = [0.88, 0.98, 1.0, -0.94];
+
+    // Crisp alpine snow-mound base (`Y = 0.0..0.34`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 0.34, 0.52, 0.52, 0.34, 0.34, 7, snow_lo, snow_hi, true, true, 0.06);
+    // Towering central faceted glacial crystal spire (`Y = 0.20..2.18`)
+    push_frustum(&mut m, 0.0, 0.0, 0.20, 1.56, 0.26, 0.24, 0.18, 0.16, 5, ice_lo, ice_hi, false, false, 0.12);
+    push_frustum(&mut m, 0.0, 0.0, 1.56, 2.20, 0.18, 0.16, 0.02, 0.02, 5, ice_hi, snow_hi, false, true, 0.10);
+    // 2 angled flanking crystal shards
+    push_limb(&mut m, Vec3::new(-0.22, 0.18, 0.12), Vec3::new(-0.46, 1.32, 0.24), 0.15, 0.02, 5, ice_lo, ice_hi, true);
+    push_limb(&mut m, Vec3::new(0.24, 0.18, -0.10), Vec3::new(0.44, 1.08, -0.22), 0.13, 0.02, 5, ice_lo, ice_hi, true);
+    m
+}
+
+/// Sculpted low-poly 3D Meadow/Tundra Campfire (`CharModel::Campfire`):
+/// ring of 7 rounded fieldstones surrounding a glowing ember bed and crossed charred firewood logs
+/// (`Y = 0.0..0.34`, outward-CCW `assert_mesh_valid` verified; pairs with central 3D `FlamePlume`).
+pub fn build_campfire_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(320, 480);
+    let stone_lo = [0.46, 0.48, 0.44, 0.0];
+    let stone_hi = [0.78, 0.80, 0.76, 0.0];
+    let log_lo = [0.22, 0.13, 0.08, 0.0];
+    let log_hi = [0.44, 0.28, 0.16, 0.0];
+    let ember_lo = [0.78, 0.20, 0.05, 0.65];
+    let ember_hi = [1.0, 0.58, 0.14, 0.92];
+
+    // Glowing coal/ember bed nestled at the hearth center (`Y = 0.0..0.11`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 0.11, 0.30, 0.30, 0.18, 0.18, 7, ember_lo, ember_hi, true, true, 0.0);
+
+    // Ring of 7 rounded river/fieldstones around the fire pit (`Y = 0.0..0.22`)
+    for i in 0..7 {
+        let ang = (i as f32 / 7.0) * TAU + 0.18;
+        let r = 0.37 + if i % 2 == 0 { 0.02 } else { -0.02 };
+        let sx = 0.125 + if i % 3 == 0 { 0.015 } else { 0.0 };
+        let sy = 0.095 + if i % 2 == 0 { 0.018 } else { 0.0 };
+        let sz = 0.115 + if i % 2 == 1 { 0.015 } else { 0.0 };
+        push_ellipsoid(
+            &mut m,
+            Vec3::new(ang.cos() * r, sy * 0.95, ang.sin() * r),
+            Vec3::new(sx, sy, sz),
+            6,
+            4,
+            stone_hi,
+            stone_lo,
+        );
+    }
+
+    // 4 crossed charred firewood logs teepee'd over the coals (`Y = 0.06..0.33`)
+    for i in 0..4 {
+        let ang = (i as f32 / 4.0) * TAU + 0.35;
+        let bx = ang.cos() * 0.31;
+        let bz = ang.sin() * 0.31;
+        let tx = (ang + 2.45).cos() * 0.14;
+        let tz = (ang + 2.45).sin() * 0.14;
+        push_limb(
+            &mut m,
+            Vec3::new(bx, 0.07, bz),
+            Vec3::new(tx, 0.29 + (i % 2) as f32 * 0.04, tz),
+            0.056,
+            0.042,
+            5,
+            log_lo,
+            log_hi,
+            true,
+        );
+    }
+    m
+}
+
 /// Sculpted low-poly 3D Cursed Relic Altar (`CharModel::CursedAltar`):
 /// stepped gothic obsidian-stone shrine pedestal with gilded rim, 4 upward cradle prongs,
 /// and a floating faceted blood-ruby relic crystal (`Y = 0.0..1.48`, outward-CCW).

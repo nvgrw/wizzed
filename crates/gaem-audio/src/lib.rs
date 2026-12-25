@@ -107,7 +107,7 @@ impl AudioEngine {
         }
     }
 
-    /// Select active biome (`0=HighlandRuins, 1=AutumnSanctuary, 2=MidnightCrypt, 3=ObsidianCitadel`)
+    /// Select active biome (`0..=5`, matching `BiomeKind::index()`)
     /// and deterministic procedural composer seed.
     pub fn set_biome(&mut self, biome: u8, seed: u32) {
         self.bgm.set_biome(biome, seed);
@@ -758,14 +758,13 @@ mod tests {
     }
 
     #[test]
-    fn all_four_biomes_produce_distinct_pitches_and_modes() {
-        let mut patterns = [[0i8; crate::bgm::STEPS_PER_PATTERN]; 4];
-        // Track `(tonic_bass_pc, pitch_class_mask)` because relative modes like D Dorian
-        // (`HighlandRuins`) and F Lydian (`AutumnSanctuary`) share the diatonic pitch collection
-        // while having completely distinct tonal centers, harmonies, and melodies.
-        let mut modal_signatures = [(0i8, 0u16); 4];
+    fn all_six_biomes_produce_distinct_pitches_and_modes() {
+        let mut patterns = [[0i8; crate::bgm::STEPS_PER_PATTERN]; crate::bgm::BIOME_COUNT];
+        // Track `(tonic_bass_pc, pitch_class_mask)` so all 6 biomes (`0..=5`) have unique
+        // tonal/modal signatures as well as distinct lead melodies and bounded audio.
+        let mut modal_signatures = [(0i8, 0u16); crate::bgm::BIOME_COUNT];
 
-        for biome in 0..4u8 {
+        for biome in 0..(crate::bgm::BIOME_COUNT as u8) {
             let mut seq = BgmSequencer::new(48000.0);
             seq.set_biome(biome, 4242);
             // Advance past Intro into Section A for full thematic melody comparison.
@@ -795,8 +794,8 @@ mod tests {
             assert!(peak_abs(&buf) > 0.02, "biome {biome} must produce audible BGM");
         }
 
-        for a in 0..4 {
-            for b in (a + 1)..4 {
+        for a in 0..crate::bgm::BIOME_COUNT {
+            for b in (a + 1)..crate::bgm::BIOME_COUNT {
                 assert_ne!(
                     patterns[a], patterns[b],
                     "biomes {a} and {b} must produce distinct melodies"

@@ -733,12 +733,7 @@ impl GaemWebClient {
                     .unwrap_or(false));
 
         // 1c. Biome & procedural composer seed -> kind 4: [4, biome_id, biome_seed, 0, 0]
-        let biome_id: u8 = match snap.map.biome {
-            BiomeKind::HighlandRuins => 0,
-            BiomeKind::AutumnSanctuary => 1,
-            BiomeKind::MidnightCrypt => 2,
-            BiomeKind::ObsidianCitadel => 3,
-        };
+        let biome_id: u8 = snap.map.biome.index();
         if self.last_biome_cmd != Some((biome_id, snap.map.biome_seed)) {
             self.last_biome_cmd = Some((biome_id, snap.map.biome_seed));
             self.pending_audio_cmds.extend_from_slice(&[

@@ -5,10 +5,24 @@ use crate::pipelines::{GpuLight3D, Scene3DUniform};
 use crate::shaders::{MAX_LIGHTS, MAX_OCCLUDERS, MAX_SHADOW_LIGHTS};
 use gaem_proto::{
     BiomeKind, ChannelKind, Element, EnemyKind, ProjectileKind, PropKind, RoomKind, TileKind,
-    WorldSnapshot,
+    TileOverlayKind, WorldSnapshot,
 };
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::VecDeque;
+
+/// Fast per-tile Fog-of-War visibility check against the CPU `fow_mask` (`> 0` = visible).
+/// Treats an empty `fow_mask` as all-visible so simple headless unit tests work seamlessly.
+#[inline]
+pub fn fow_visible(fow_mask: &[u8], map_w: u16, map_h: u16, tx: i32, ty: i32) -> bool {
+    if fow_mask.is_empty() {
+        return true;
+    }
+    if tx < 0 || ty < 0 || tx >= map_w as i32 || ty >= map_h as i32 {
+        return false;
+    }
+    let idx = (ty as usize) * (map_w as usize) + (tx as usize);
+    fow_mask.get(idx).copied().unwrap_or(0) > 0
+}
 
 /// Data-driven visual atmosphere profile for each procedural biome (linear colors + sun/moon light).
 #[derive(Debug, Clone, Copy)]
@@ -43,40 +57,78 @@ pub fn biome_visual_profile(biome: BiomeKind, biome_seed: u32) -> BiomeVisualPro
 
     match biome {
         BiomeKind::HighlandRuins => {
-            // Crisp sunlit emerald highland meadow & limestone ruins under open daylight sky
+            // "Sunlit Meadow": bright cheerful daylight, crisp sky-blue mist, warm golden-white sun!
             let dir = Vec3::new(-0.42 + warm * 0.6, 0.80, 0.44 + cool * 0.5).normalize();
-            let sun_srgb = clamp_rgb(0.92 + warm * 0.4, 0.98 + cool * 0.2, 0.94);
-            let mist_srgb = clamp_rgb(0.22 + warm * 0.08, 0.40 + cool * 0.08, 0.54);
+            let sun_srgb = clamp_rgb(1.0, 0.96 + warm * 0.3, 0.86 + cool * 0.3);
+            let mist_srgb = clamp_rgb(0.48 + warm * 0.12, 0.74 + cool * 0.10, 0.94);
             BiomeVisualProfile {
                 sun_dir: dir.to_array(),
-                sun_strength: 1.24,
+                sun_strength: 1.35,
                 sun_color_linear: srgb_to_linear_rgb(sun_srgb),
                 mist_color_linear: srgb_to_linear_rgb(mist_srgb),
                 ambient_base_srgb: Vec3::new(
-                    (0.38 + warm * 0.4).clamp(0.24, 0.56),
-                    (0.52 + cool * 0.4).clamp(0.34, 0.64),
-                    0.46,
+                    (0.54 + warm * 0.3).clamp(0.40, 0.78),
+                    (0.62 + cool * 0.3).clamp(0.46, 0.82),
+                    0.68,
                 ),
-                ambient_blend: 0.78,
+                ambient_blend: 0.86,
                 is_outdoor: true,
             }
         }
         BiomeKind::AutumnSanctuary => {
-            // Warm golden-hour sunlit autumn glade & sandstone terraces
-            let dir = Vec3::new(0.54 + warm * 0.5, 0.70, 0.48 - cool * 0.4).normalize();
-            let sun_srgb = clamp_rgb(1.0, 0.86 + warm * 0.4, 0.56 + cool * 0.4);
-            let mist_srgb = clamp_rgb(0.42 + warm * 0.10, 0.25 + cool * 0.06, 0.19);
+            // "Autumn Glade": radiant golden-hour afternoon daylight, warm sunset-amber mist!
+            let dir = Vec3::new(0.54 + warm * 0.5, 0.70, 0.46 - cool * 0.4).normalize();
+            let sun_srgb = clamp_rgb(1.0, 0.84 + warm * 0.4, 0.56 + cool * 0.4);
+            let mist_srgb = clamp_rgb(0.76 + warm * 0.12, 0.50 + cool * 0.08, 0.32);
             BiomeVisualProfile {
                 sun_dir: dir.to_array(),
-                sun_strength: 1.32,
+                sun_strength: 1.38,
                 sun_color_linear: srgb_to_linear_rgb(sun_srgb),
                 mist_color_linear: srgb_to_linear_rgb(mist_srgb),
                 ambient_base_srgb: Vec3::new(
-                    (0.54 + warm * 0.4).clamp(0.36, 0.68),
-                    (0.42 + cool * 0.3).clamp(0.28, 0.58),
-                    0.30,
+                    (0.62 + warm * 0.3).clamp(0.44, 0.80),
+                    (0.50 + cool * 0.25).clamp(0.36, 0.72),
+                    0.42,
                 ),
-                ambient_blend: 0.80,
+                ambient_blend: 0.86,
+                is_outdoor: true,
+            }
+        }
+        BiomeKind::DesertOasis => {
+            // "Sunlit Oasis": bright desert daylight, turquoise-gold sky mist, intense warm sun!
+            let dir = Vec3::new(0.44 + warm * 0.5, 0.78, 0.42 + cool * 0.4).normalize();
+            let sun_srgb = clamp_rgb(1.0, 0.94 + warm * 0.3, 0.74 + cool * 0.3);
+            let mist_srgb = clamp_rgb(0.76 + warm * 0.10, 0.72 + cool * 0.08, 0.56);
+            BiomeVisualProfile {
+                sun_dir: dir.to_array(),
+                sun_strength: 1.45,
+                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
+                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
+                ambient_base_srgb: Vec3::new(
+                    (0.66 + warm * 0.25).clamp(0.48, 0.84),
+                    (0.60 + cool * 0.25).clamp(0.44, 0.78),
+                    0.50,
+                ),
+                ambient_blend: 0.88,
+                is_outdoor: true,
+            }
+        }
+        BiomeKind::FrostTundra => {
+            // "Glacial Tundra": bright crisp alpine winter daylight, clear glacial-blue mist!
+            let dir = Vec3::new(-0.48 + warm * 0.4, 0.76, 0.44 + cool * 0.4).normalize();
+            let sun_srgb = clamp_rgb(0.94 + warm * 0.2, 0.98, 1.0);
+            let mist_srgb = clamp_rgb(0.64 + warm * 0.08, 0.80 + cool * 0.08, 0.94);
+            BiomeVisualProfile {
+                sun_dir: dir.to_array(),
+                sun_strength: 1.35,
+                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
+                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
+                ambient_base_srgb: Vec3::new(
+                    (0.56 + warm * 0.2).clamp(0.42, 0.76),
+                    (0.66 + cool * 0.2).clamp(0.50, 0.82),
+                    0.76,
+                ),
+                ambient_blend: 0.86,
                 is_outdoor: true,
             }
         }
@@ -380,6 +432,7 @@ impl LightingState {
     pub fn build_scene_uniforms(
         &mut self,
         snap: &WorldSnapshot,
+        fow_mask: &[u8],
         cam_pos: Vec3,
         cam_fwd: Vec3,
         focus_xz: Vec2,
@@ -393,6 +446,8 @@ impl LightingState {
     ) -> (Scene3DUniform, Scene3DUniform) {
         self.light_candidates.clear();
         let light_candidates = &mut self.light_candidates;
+        let map_w_u16 = snap.map.width;
+        let map_h_u16 = snap.map.height;
 
         let mut push_light = |x: f32,
                               y: f32,
@@ -459,18 +514,30 @@ impl LightingState {
         }
 
         for prop in &snap.props {
+            if !fow_visible(fow_mask, map_w_u16, map_h_u16, prop.x.floor() as i32, prop.y.floor() as i32) {
+                continue;
+            }
             match prop.kind {
                 PropKind::Torch => {
                     let flick = torch_flicker(t, prop.id);
                     let r_mod = 1.0 + 0.11 * flick;
                     let i_mod = 1.0 + 0.15 * flick;
+                    let (ly, col, inten) = match snap.map.biome {
+                        BiomeKind::HighlandRuins => (0.76, [1.0, 0.66, 0.26], 1.54),
+                        BiomeKind::FrostTundra => (0.82, [1.0, 0.64, 0.24], 1.66),
+                        BiomeKind::AutumnSanctuary => (1.16, [1.0, 0.72, 0.30], 1.56),
+                        BiomeKind::DesertOasis => (1.14, [1.0, 0.68, 0.22], 1.60),
+                        BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel => {
+                            (1.18, [1.0, 0.62, 0.22], 1.58)
+                        }
+                    };
                     push_light(
                         prop.x,
-                        1.18,
+                        ly,
                         prop.y,
                         8.9 * r_mod,
-                        1.58 * i_mod,
-                        [1.0, 0.62, 0.22],
+                        inten * i_mod,
+                        col,
                         true,
                         -12.0,
                     );
@@ -620,10 +687,65 @@ impl LightingState {
             if e.hp <= 0.0 {
                 continue;
             }
+            if !fow_visible(fow_mask, map_w_u16, map_h_u16, e.x.floor() as i32, e.y.floor() as i32) {
+                continue;
+            }
             if e.kind == EnemyKind::ReliquaryLich {
                 push_light(e.x, 1.25, e.y, 8.6, 1.22, [0.58, 0.92, 0.76], true, -14.0);
             } else if e.kind == EnemyKind::FriendlySkull {
                 push_light(e.x, 0.85, e.y, 4.2, 0.88, [1.0, 0.62, 0.24], false, -1.0);
+            }
+        }
+
+        // Tile-overlay dynamic lights (Fire & Electrified puddles), STRICTLY gated on `fow_mask > 0`!
+        let mw = map_w_u16 as i32;
+        let mh = map_h_u16 as i32;
+        if mw > 0 && mh > 0 && snap.map.overlays.len() == (mw * mh) as usize {
+            let min_tx = ((focus_xz.x - 14.0).floor() as i32).max(0);
+            let max_tx = ((focus_xz.x + 14.0).ceil() as i32).min(mw - 1);
+            let min_ty = ((focus_xz.y - 14.0).floor() as i32).max(0);
+            let max_ty = ((focus_xz.y + 14.0).ceil() as i32).min(mh - 1);
+            let mut overlay_lights = 0usize;
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    if overlay_lights >= 4 {
+                        break;
+                    }
+                    if !fow_visible(fow_mask, map_w_u16, map_h_u16, tx, ty) {
+                        continue;
+                    }
+                    let ov = snap.map.overlays[(ty * mw + tx) as usize];
+                    match ov {
+                        TileOverlayKind::Fire if ((tx + ty) & 1) == 0 => {
+                            let flk = 0.90 + 0.14 * torch_flicker(t, (ty * mw + tx) as u32);
+                            push_light(
+                                tx as f32 + 0.5,
+                                0.55,
+                                ty as f32 + 0.5,
+                                4.6 * flk,
+                                0.92 * flk,
+                                [1.0, 0.48, 0.14],
+                                false,
+                                1.5,
+                            );
+                            overlay_lights += 1;
+                        }
+                        TileOverlayKind::Electrified if ((tx + ty) & 1) == 0 => {
+                            push_light(
+                                tx as f32 + 0.5,
+                                0.35,
+                                ty as f32 + 0.5,
+                                4.2,
+                                0.82,
+                                [0.44, 0.94, 1.0],
+                                false,
+                                2.0,
+                            );
+                            overlay_lights += 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -715,10 +837,11 @@ impl LightingState {
             self.current_ambient.z,
         ]);
         let ambient_hdr = if profile.is_outdoor {
+            // Bright cheerful sky-bounce ambient calibrated for daylight without clipping snow/sand into bloom!
             [
-                amb_lin[0] * 3.2 + 0.055,
-                amb_lin[1] * 3.2 + 0.060,
-                amb_lin[2] * 3.2 + 0.072,
+                amb_lin[0] * 0.95 + 0.085,
+                amb_lin[1] * 0.95 + 0.095,
+                amb_lin[2] * 0.95 + 0.115,
                 hdr_scale,
             ]
         } else {

@@ -244,9 +244,15 @@ pub enum CharModel {
     StoneLantern = 21,
     StandingStone = 22,
     CursedAltar = 23,
+    BonePile = 24,
+    FlamePlume = 25,
+    RelicOrb = 26,
+    DesertPalm = 27,
+    IceSpire = 28,
+    Campfire = 29,
 }
 
-pub const CHAR_MODEL_COUNT: usize = 24;
+pub const CHAR_MODEL_COUNT: usize = 30;
 
 pub struct CharMeshBatch {
     pub mesh: GpuMesh,

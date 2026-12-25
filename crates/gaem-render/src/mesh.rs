@@ -42,6 +42,10 @@ pub fn chunk_visible_from_focus(chunk: &DungeonChunk, focus_xz: Vec2, cull_radiu
 
 #[derive(Clone, Copy)]
 struct BiomeMeshPalette {
+    floor_primary: SpriteId,
+    floor_accent: SpriteId,
+    wall_top_sp: SpriteId,
+    wall_side_sp: SpriteId,
     floor_tint: [f32; 3],
     floor_edge_tint: [f32; 3],
     wall_tint: [f32; 3],
@@ -63,31 +67,73 @@ fn tint_col(c: [f32; 4], m: [f32; 3]) -> [f32; 4] {
 }
 
 fn biome_mesh_palette(biome: BiomeKind, biome_seed: u32) -> BiomeMeshPalette {
-    let jitter = ((((biome_seed.wrapping_mul(2654435761)) >> 16) & 0xFF) as f32 / 255.0 - 0.5) * 0.08;
+    let jitter = ((((biome_seed.wrapping_mul(2654435761)) >> 16) & 0xFF) as f32 / 255.0 - 0.5) * 0.06;
     match biome {
         BiomeKind::HighlandRuins => BiomeMeshPalette {
-            // Bright sunlit highland meadow grass + weathered mossy limestone flagstones
-            floor_tint: [0.68 + jitter * 0.4, 1.24, 0.72 - jitter * 0.3],
-            floor_edge_tint: [0.46 + jitter * 0.3, 1.28, 0.52],
-            wall_tint: [0.76, 1.18, 0.76],
-            water_bed: [0.22, 0.66, 0.88],
-            curb_tint: [0.84, 1.12, 0.86],
-            perimeter_wall_h: 0.64,
-            interior_wall_h: 0.78,
+            // "Sunlit Meadow": bright lush meadow grass + wildflowers + bright mossy limestone parapets!
+            floor_primary: SpriteId::FloorMeadow,
+            floor_accent: SpriteId::FloorMeadowFlower,
+            wall_top_sp: SpriteId::OutdoorWallTop,
+            wall_side_sp: SpriteId::OutdoorWallSide,
+            floor_tint: [0.98 + jitter * 0.3, 1.02, 0.96],
+            floor_edge_tint: [0.92, 1.04, 0.88],
+            wall_tint: [0.92, 1.00, 0.90],
+            water_bed: [0.22, 0.72, 0.92],
+            curb_tint: [0.92, 0.98, 0.90],
+            perimeter_wall_h: 0.68,
+            interior_wall_h: 0.86,
             outdoor: true,
         },
         BiomeKind::AutumnSanctuary => BiomeMeshPalette {
-            // Bright sunlit golden-ochre sandstone terraces + warm amber foliage borders
-            floor_tint: [1.28 + jitter * 0.4, 1.06, 0.74],
-            floor_edge_tint: [1.30, 0.78 + jitter * 0.5, 0.44],
-            wall_tint: [1.22, 0.96, 0.68],
-            water_bed: [0.28, 0.74, 0.80],
-            curb_tint: [1.20, 0.98, 0.72],
-            perimeter_wall_h: 0.66,
-            interior_wall_h: 0.80,
+            // "Autumn Glade": sunlit golden-olive grass + vivid maple leaves + warm sandstone parapets!
+            floor_primary: SpriteId::FloorAutumn,
+            floor_accent: SpriteId::FloorAutumnLeaves,
+            wall_top_sp: SpriteId::OutdoorWallTop,
+            wall_side_sp: SpriteId::OutdoorWallSide,
+            floor_tint: [1.02 + jitter * 0.3, 1.00, 0.96],
+            floor_edge_tint: [1.06, 0.94, 0.86],
+            wall_tint: [1.08, 0.92, 0.74],
+            water_bed: [0.28, 0.76, 0.80],
+            curb_tint: [1.08, 0.94, 0.78],
+            perimeter_wall_h: 0.70,
+            interior_wall_h: 0.88,
+            outdoor: true,
+        },
+        BiomeKind::DesertOasis => BiomeMeshPalette {
+            // "Sunlit Oasis": bright golden wind-rippled sand + sun-bleached sandstone + vivid cyan oasis pools!
+            floor_primary: SpriteId::FloorDesert,
+            floor_accent: SpriteId::FloorDesertDune,
+            wall_top_sp: SpriteId::OutdoorWallTop,
+            wall_side_sp: SpriteId::OutdoorWallSide,
+            floor_tint: [1.03 + jitter * 0.3, 1.00, 0.95],
+            floor_edge_tint: [1.06, 0.96, 0.84],
+            wall_tint: [1.14, 0.96, 0.70],
+            water_bed: [0.16, 0.80, 0.90],
+            curb_tint: [1.12, 0.96, 0.76],
+            perimeter_wall_h: 0.72,
+            interior_wall_h: 0.90,
+            outdoor: true,
+        },
+        BiomeKind::FrostTundra => BiomeMeshPalette {
+            // "Glacial Tundra": crisp sunlit snowdrifts + frosted ice-slate + alpine snowy rock!
+            floor_primary: SpriteId::FloorTundra,
+            floor_accent: SpriteId::FloorTundraSnow,
+            wall_top_sp: SpriteId::OutdoorWallTop,
+            wall_side_sp: SpriteId::OutdoorWallSide,
+            floor_tint: [0.98, 1.01, 1.05],
+            floor_edge_tint: [0.92, 0.98, 1.06],
+            wall_tint: [0.90, 0.98, 1.08],
+            water_bed: [0.34, 0.78, 0.98],
+            curb_tint: [0.92, 0.98, 1.06],
+            perimeter_wall_h: 0.72,
+            interior_wall_h: 0.90,
             outdoor: true,
         },
         BiomeKind::MidnightCrypt => BiomeMeshPalette {
+            floor_primary: SpriteId::Floor0,
+            floor_accent: SpriteId::Floor1,
+            wall_top_sp: SpriteId::WallTop,
+            wall_side_sp: SpriteId::Wall,
             floor_tint: [1.0, 1.0, 1.0],
             floor_edge_tint: [1.0, 1.0, 1.0],
             wall_tint: [1.0, 1.0, 1.0],
@@ -98,7 +144,10 @@ fn biome_mesh_palette(biome: BiomeKind, biome_seed: u32) -> BiomeMeshPalette {
             outdoor: false,
         },
         BiomeKind::ObsidianCitadel => BiomeMeshPalette {
-            // Charred volcanic obsidian slabs with warm ember-violet trim
+            floor_primary: SpriteId::Floor0,
+            floor_accent: SpriteId::Floor1,
+            wall_top_sp: SpriteId::WallTop,
+            wall_side_sp: SpriteId::Wall,
             floor_tint: [0.70 + jitter * 0.3, 0.58, 0.76],
             floor_edge_tint: [0.92, 0.52, 0.56],
             wall_tint: [0.68, 0.58, 0.74],
@@ -416,26 +465,38 @@ pub fn build_dungeon_chunks(
         })
     };
 
-    let wall_uv = SpriteId::Wall.uv_rect();
-    let wall_top_uv = SpriteId::WallTop.uv_rect();
+    let wall_uv = pal.wall_side_sp.uv_rect();
+    let wall_top_uv = pal.wall_top_sp.uv_rect();
     let cracked_uv = SpriteId::CrackedWall.uv_rect();
     let portcullis_uv = SpriteId::PortcullisClosed.uv_rect();
     let pit_uv = SpriteId::Pit.uv_rect();
     let water_uv = SpriteId::Water.uv_rect();
-    let pillar_uv = SpriteId::PillarStone.uv_rect();
-    let trim_uv = SpriteId::FloorTrim.uv_rect();
+    let pillar_uv = if pal.outdoor {
+        SpriteId::OutdoorWallSide.uv_rect()
+    } else {
+        SpriteId::PillarStone.uv_rect()
+    };
+    let trim_uv = if pal.outdoor {
+        SpriteId::OutdoorWallTop.uv_rect()
+    } else {
+        SpriteId::FloorTrim.uv_rect()
+    };
     let sarc_uv = SpriteId::SarcophagusTop.uv_rect();
     let banner_red_uv = SpriteId::BannerCrimson.uv_rect();
     let banner_vio_uv = SpriteId::BannerViolet.uv_rect();
     let white_uv = SpriteId::WhitePixel.uv_rect();
 
-    // Brick-face sub-rect from `SpriteId::Wall` (lower brick portion) for crisp vertical masonry
-    let brick_uv = [
-        wall_uv[0],
-        wall_uv[1] + (wall_uv[3] - wall_uv[1]) * 0.25,
-        wall_uv[2],
-        wall_uv[3],
-    ];
+    // Brick-face sub-rect: full height for outdoor embankment walls, lower masonry band for crypt walls
+    let brick_uv = if pal.outdoor {
+        wall_uv
+    } else {
+        [
+            wall_uv[0],
+            wall_uv[1] + (wall_uv[3] - wall_uv[1]) * 0.25,
+            wall_uv[2],
+            wall_uv[3],
+        ]
+    };
 
     let chunks_x = (w + CHUNK_SIZE - 1) / CHUNK_SIZE;
     let chunks_y = (h + CHUNK_SIZE - 1) / CHUNK_SIZE;
@@ -888,11 +949,19 @@ pub fn build_dungeon_chunks(
 
                             if let Some(res) = chosen {
                                 res
+                            } else if pal.outdoor {
+                                // Dedicated bright outdoor ground textures (ZERO dark charcoal dungeon bricks!)
+                                let hval = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 7) as u32;
+                                if hval < 2 || (adj_wall && hval < 4) {
+                                    (pal.floor_accent, 0.0)
+                                } else {
+                                    (pal.floor_primary, 0.0)
+                                }
                             } else if adj_water {
                                 (SpriteId::FloorMoss, 0.0)
                             } else if adj_wall {
-                                (if pal.outdoor { SpriteId::FloorMoss } else { SpriteId::FloorTrim }, 0.0)
-                            } else if room_kind == Some(RoomKind::BossSanctum) && !pal.outdoor {
+                                (SpriteId::FloorTrim, 0.0)
+                            } else if room_kind == Some(RoomKind::BossSanctum) {
                                 (SpriteId::FloorOssuary, 0.0)
                             } else if room_kind == Some(RoomKind::Puzzle) {
                                 let hval = ((tx.wrapping_mul(29) ^ ty.wrapping_mul(53)) & 3) as u32;
@@ -903,19 +972,10 @@ pub fn build_dungeon_chunks(
                                 }
                             } else {
                                 let hval = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 7) as u32;
-                                let sp = if pal.outdoor {
-                                    match hval {
-                                        0 | 1 | 2 | 3 => SpriteId::FloorMoss,
-                                        4 => SpriteId::Floor1,
-                                        5 => SpriteId::Floor2,
-                                        _ => SpriteId::Floor0,
-                                    }
-                                } else {
-                                    match hval {
-                                        0 => SpriteId::Floor1,
-                                        1 => SpriteId::Floor2,
-                                        _ => SpriteId::Floor0,
-                                    }
+                                let sp = match hval {
+                                    0 => SpriteId::Floor1,
+                                    1 => SpriteId::Floor2,
+                                    _ => SpriteId::Floor0,
                                 };
                                 (sp, 0.0)
                             }

@@ -67,6 +67,34 @@ fn solve_puzzle(
         .clone();
     let (rx, ry) = (room.x as f32, room.y as f32);
 
+    // Bring both wizards into the puzzle room and revive if either was downed in combat!
+    let safe_x = rx + 2.5;
+    let safe_y = ry + room.h as f32 * 0.5;
+    world.debug_teleport_player(p1, safe_x, safe_y);
+    world.debug_teleport_player(p2, safe_x, safe_y + 1.0);
+    let ro = world.snapshot_readonly();
+    let p1_alive = ro.players.iter().any(|p| p.id == p1 && p.alive);
+    let p2_alive = ro.players.iter().any(|p| p.id == p2 && p.alive);
+    if !p1_alive && p2_alive {
+        queue_and_cast(
+            world,
+            p2,
+            &[Element::Shield, Element::Shock, Element::Fire],
+            (1.0, 0.0),
+            CastMode::Forward,
+        );
+        step_and_collect(world, 4, all_events);
+    } else if !p2_alive && p1_alive {
+        queue_and_cast(
+            world,
+            p1,
+            &[Element::Shield, Element::Shock, Element::Fire],
+            (1.0, 0.0),
+            CastMode::Forward,
+        );
+        step_and_collect(world, 4, all_events);
+    }
+
     match kind {
         PuzzleTriggerKind::PressurePlate => {
             if let Some(boulder) = world.map().initial_props.iter().find(|p| {

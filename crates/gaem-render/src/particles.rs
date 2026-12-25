@@ -4,6 +4,7 @@
 //! Coordinates are 3D world tiles: `(X = sim_x, Y = height above floor, Z = sim_y)` with
 //! real 3D gravity (`-Y`) and crisp floor bounce at `Y = 0.04`!
 
+use crate::lighting::fow_visible;
 use gaem_proto::{
     BiomeKind, CastMode, ChannelKind, Element, EnemyKind, ProjectileKind, PropKind, SimEvent,
     TileOverlayKind, WorldSnapshot,
@@ -194,7 +195,7 @@ impl ParticleSystem {
 
     /// Ingest new `SimEvent`s (once per server tick) and step active 3D particles,
     /// frustum-culling ambient emission around `focus_xz`.
-    pub fn update(&mut self, snap: &WorldSnapshot, focus_xz: Vec2, dt: f32) {
+    pub fn update(&mut self, snap: &WorldSnapshot, fow_mask: &[u8], focus_xz: Vec2, dt: f32) {
         let clamped_dt = dt.clamp(0.0, 0.05);
 
         if snap.tick != self.last_tick {
@@ -237,7 +238,7 @@ impl ParticleSystem {
             let steps = (self.ambient_accum / 0.033).min(2.0) as u32;
             self.ambient_accum -= steps as f32 * 0.033;
             for _ in 0..steps {
-                self.emit_world_ambient(snap, focus_xz);
+                self.emit_world_ambient(snap, fow_mask, focus_xz);
             }
         }
 
@@ -746,11 +747,16 @@ impl ParticleSystem {
         }
     }
 
-    fn emit_world_ambient(&mut self, snap: &WorldSnapshot, focus_xz: Vec2) {
+    fn emit_world_ambient(&mut self, snap: &WorldSnapshot, fow_mask: &[u8], focus_xz: Vec2) {
         let amb_rad = 14.0;
+        let map_w_u16 = snap.map.width;
+        let map_h_u16 = snap.map.height;
 
         for prop in &snap.props {
             if !Self::in_range(prop.x, prop.y, focus_xz, amb_rad) {
+                continue;
+            }
+            if !fow_visible(fow_mask, map_w_u16, map_h_u16, prop.x.floor() as i32, prop.y.floor() as i32) {
                 continue;
             }
             match prop.kind {
@@ -1343,6 +1349,9 @@ impl ParticleSystem {
             for _ in 0..16 {
                 let tx = min_tx + (self.rng.next_u32() % span_x) as i32;
                 let ty = min_ty + (self.rng.next_u32() % span_y) as i32;
+                if !fow_visible(fow_mask, map_w_u16, map_h_u16, tx, ty) {
+                    continue;
+                }
                 let idx = (ty * w + tx) as usize;
                 let ov = snap.map.overlays[idx];
                 if ov == TileOverlayKind::None {
@@ -1426,33 +1435,95 @@ impl ParticleSystem {
         if self.particles.len() < 440 {
             match snap.map.biome {
                 BiomeKind::HighlandRuins => {
-                    // Drifting soft glowing emerald-gold highland fireflies!
+                    // Sunlit Meadow: warm golden pollen & fluttering sunlit butterflies!
                     if self.rng.f32() < 0.42 {
-                        let gold = self.rng.f32() < 0.55;
+                        let butterfly = self.rng.f32() < 0.35;
                         self.spawn_with(|rng| Particle {
                             pos: Vec3::new(
                                 focus_xz.x + rng.range(-10.0, 10.0),
-                                rng.range(0.35, 2.25),
+                                rng.range(0.35, 2.30),
                                 focus_xz.y + rng.range(-9.0, 9.0),
                             ),
                             vel: Vec3::new(
-                                rng.range(-0.38, 0.38),
-                                rng.range(0.08, 0.32),
-                                rng.range(-0.38, 0.38),
+                                rng.range(-0.45, 0.45),
+                                rng.range(0.06, 0.34),
+                                rng.range(-0.45, 0.45),
                             ),
                             drag: 0.45,
-                            gravity_y: 0.04,
-                            size: rng.range(0.075, 0.12),
-                            color: if gold {
-                                [0.88, 1.0, 0.42]
+                            gravity_y: 0.03,
+                            size: if butterfly {
+                                rng.range(0.11, 0.15)
                             } else {
-                                [0.42, 1.0, 0.72]
+                                rng.range(0.065, 0.095)
                             },
-                            end_color: [0.24, 0.85, 0.56],
+                            color: if butterfly {
+                                [1.0, 0.94, 0.42]
+                            } else {
+                                [0.92, 1.0, 0.56]
+                            },
+                            end_color: [1.0, 0.98, 0.78],
                             age: 0.0,
                             lifetime: rng.range(1.6, 3.0),
-                            shape: ParticleShape::Spark,
+                            shape: if butterfly {
+                                ParticleShape::Spark
+                            } else {
+                                ParticleShape::Circle
+                            },
                             emissive: true,
+                            bounce: false,
+                        });
+                    }
+                }
+                BiomeKind::DesertOasis => {
+                    // Sunlit Oasis: drifting warm golden sand motes across the breeze
+                    if self.rng.f32() < 0.44 {
+                        self.spawn_with(|rng| Particle {
+                            pos: Vec3::new(
+                                focus_xz.x + rng.range(-11.0, 9.0),
+                                rng.range(0.20, 1.90),
+                                focus_xz.y + rng.range(-9.0, 9.0),
+                            ),
+                            vel: Vec3::new(
+                                rng.range(0.85, 1.90),
+                                rng.range(-0.18, 0.16),
+                                rng.range(-0.30, 0.30),
+                            ),
+                            drag: 0.30,
+                            gravity_y: -0.04,
+                            size: rng.range(0.065, 0.10),
+                            color: [1.0, 0.88, 0.56],
+                            end_color: [0.92, 0.74, 0.42],
+                            age: 0.0,
+                            lifetime: rng.range(1.4, 2.6),
+                            shape: ParticleShape::Pixel,
+                            emissive: false,
+                            bounce: false,
+                        });
+                    }
+                }
+                BiomeKind::FrostTundra => {
+                    // Glacial Tundra: crisp white drifting alpine snowflakes!
+                    if self.rng.f32() < 0.56 {
+                        self.spawn_with(|rng| Particle {
+                            pos: Vec3::new(
+                                focus_xz.x + rng.range(-11.0, 11.0),
+                                rng.range(1.8, 3.6),
+                                focus_xz.y + rng.range(-10.0, 10.0),
+                            ),
+                            vel: Vec3::new(
+                                rng.range(-0.35, 0.55),
+                                rng.range(-0.75, -0.35),
+                                rng.range(-0.30, 0.35),
+                            ),
+                            drag: 0.25,
+                            gravity_y: -0.10,
+                            size: rng.range(0.075, 0.125),
+                            color: [0.96, 0.99, 1.0],
+                            end_color: [0.76, 0.90, 1.0],
+                            age: 0.0,
+                            lifetime: rng.range(2.2, 3.8),
+                            shape: ParticleShape::Circle,
+                            emissive: false,
                             bounce: false,
                         });
                     }
