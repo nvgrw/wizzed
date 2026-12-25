@@ -435,6 +435,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaem-audio-worklet"
+version = "0.1.0"
+dependencies = [
+ "gaem-audio",
+]
+
+[[package]]
 name = "gaem-proto"
 version = "0.1.0"
 dependencies = [

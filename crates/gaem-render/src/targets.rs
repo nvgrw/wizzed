@@ -1,0 +1,390 @@
+//! Offscreen HDR scene target, planar reflection target, DOF blur target,
+//! and 4-level Dual-Filter Kawase bloom pyramid allocation & sizing helpers.
+
+use crate::pipelines::{KawaseUniform, PostUniform};
+use wgpu::util::DeviceExt;
+
+const TARGET_VIRTUAL_PIXELS: f32 = 96_000.0;
+
+/// Fixed pixel-budget (`~96,000` virtual pixels) aspect-matched virtual HUD resolution!
+/// Preserves crisp square pixels on BOTH iPhone portrait (~`212x456`) and desktop landscape (~`412x232`).
+pub fn compute_virtual_size(width: u32, height: u32) -> (u32, u32) {
+    let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+    let raw_w = (TARGET_VIRTUAL_PIXELS * aspect).sqrt();
+    let raw_h = (TARGET_VIRTUAL_PIXELS / aspect).sqrt();
+    let vw = (((raw_w / 4.0).round() as u32) * 4).clamp(160, 640);
+    let vh = (((raw_h / 4.0).round() as u32) * 4).clamp(160, 640);
+    (vw, vh)
+}
+
+/// Low internal 3D HDR resolution (t3ssel8r texel-density unification):
+/// targets `~320–400px` vertical height scaled by aspect ratio (`640×360` at 16:9, `640×296` on
+/// iPhone landscape, `184×400` on iPhone portrait), strictly within `240..=480` vertical height
+/// (when swapchain permits) and clamped safely to swapchain dimensions.
+pub fn compute_hdr_size(swap_w: u32, swap_h: u32) -> (u32, u32) {
+    let sw = swap_w.max(1);
+    let sh = swap_h.max(1);
+    let aspect = sw as f32 / sh as f32;
+    let (raw_w, raw_h) = if aspect >= 1.0 {
+        let mut h = 360.0_f32;
+        let mut w = (h * aspect).round();
+        if w > 640.0 {
+            w = 640.0;
+            h = (w / aspect).clamp(240.0, 480.0);
+        }
+        (w, h)
+    } else {
+        let h = 400.0_f32;
+        let w = (h * aspect).max(160.0);
+        (w, h)
+    };
+    let even = |v: f32| -> u32 { (((v / 2.0).round() as u32) * 2).max(2) };
+    let max_h = sh.min(480);
+    let min_h = sh.min(240);
+    let hdr_h = even(raw_h).clamp(min_h, max_h).max(1);
+    let hdr_w = even(raw_w).min(sw).max(1);
+    (hdr_w, hdr_h)
+}
+
+pub struct RenderTargets {
+    pub swap_w: u32,
+    pub swap_h: u32,
+    pub virt_w: u32,
+    pub virt_h: u32,
+    pub hdr_w: u32,
+    pub hdr_h: u32,
+    _hdr_tex: wgpu::Texture,
+    pub hdr_view: wgpu::TextureView,
+    _hdr_depth_tex: wgpu::Texture,
+    pub hdr_depth_view: wgpu::TextureView,
+    _refl_tex: wgpu::Texture,
+    pub refl_view: wgpu::TextureView,
+    _refl_depth_tex: wgpu::Texture,
+    pub refl_depth_view: wgpu::TextureView,
+    pub water_tex_bg: wgpu::BindGroup,
+    pub hdr_single_bg: wgpu::BindGroup,
+    _extract_uni_buf: wgpu::Buffer,
+    pub extract_uni_bg: wgpu::BindGroup,
+    _dof_uni_buf: wgpu::Buffer,
+    pub dof_uni_bg: wgpu::BindGroup,
+    _dof_blur_tex: wgpu::Texture,
+    pub dof_blur_view: wgpu::TextureView,
+    _bloom_down_tex: [wgpu::Texture; 4],
+    pub bloom_down_view: [wgpu::TextureView; 4],
+    _bloom_up_tex: [wgpu::Texture; 4],
+    pub bloom_up_view: [wgpu::TextureView; 4],
+    _down_uni_buf: [wgpu::Buffer; 3],
+    pub down_uni_bg: [wgpu::BindGroup; 3],
+    pub down_tex_bg: [wgpu::BindGroup; 3],
+    _up_uni_buf: [wgpu::Buffer; 4],
+    pub up_uni_bg: [wgpu::BindGroup; 4],
+    pub up_tex_bg: [wgpu::BindGroup; 4],
+    pub composite_tex_bg: wgpu::BindGroup,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_render_targets(
+    device: &wgpu::Device,
+    swap_w: u32,
+    swap_h: u32,
+    hdr_format: wgpu::TextureFormat,
+    hdr_scale: f32,
+    inv_hdr_scale: f32,
+    atlas_view: &wgpu::TextureView,
+    nearest_sampler: &wgpu::Sampler,
+    linear_sampler: &wgpu::Sampler,
+    uniform_bgl: &wgpu::BindGroupLayout,
+    single_tex_bgl: &wgpu::BindGroupLayout,
+    dual_tex_bgl: &wgpu::BindGroupLayout,
+    composite_tex_bgl: &wgpu::BindGroupLayout,
+) -> RenderTargets {
+    let sw = swap_w.max(1);
+    let sh = swap_h.max(1);
+    let (virt_w, virt_h) = compute_virtual_size(sw, sh);
+    let (hdr_w, hdr_h) = compute_hdr_size(sw, sh);
+    let rw = (hdr_w / 2).max(1);
+    let rh = (hdr_h / 2).max(1);
+
+    let make_depth = |label: &str, w: u32, h: u32| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    };
+
+    let make_hdr_tex = |label: &str, w: u32, h: u32| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: hdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    };
+
+    let make_single_bg = |label: &str, view: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: single_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })
+    };
+
+    let make_dual_bg = |label: &str, v0: &wgpu::TextureView, v1: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: dual_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(v0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(v1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })
+    };
+
+    let make_uni_bg = |label: &str, bytes: &[u8]| {
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            }],
+        });
+        (buf, bg)
+    };
+
+    let (hdr_tex, hdr_view) = make_hdr_tex("gaem-hdr-scene", hdr_w, hdr_h);
+    let (hdr_depth_tex, hdr_depth_view) = make_depth("gaem-hdr-depth", hdr_w, hdr_h);
+    let (refl_tex, refl_view) = make_hdr_tex("gaem-refl-hdr", rw, rh);
+    let (refl_depth_tex, refl_depth_view) = make_depth("gaem-refl-depth", rw, rh);
+
+    let water_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gaem-water-tex-bg"),
+        layout: dual_tex_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(nearest_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&refl_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(linear_sampler),
+            },
+        ],
+    });
+
+    let hdr_single_bg = make_single_bg("gaem-hdr-single-bg", &hdr_view);
+
+    let extract_uni = PostUniform {
+        texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
+        params: [1.0, 0.35, 1.0, 0.0],
+    };
+    let (extract_uni_buf, extract_uni_bg) =
+        make_uni_bg("gaem-bloom-extract-uni", bytemuck::bytes_of(&extract_uni));
+
+    let dof_uni = PostUniform {
+        texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
+        params: [0.0, 0.0, 1.20, 0.0],
+    };
+    let (dof_uni_buf, dof_uni_bg) =
+        make_uni_bg("gaem-dof-blur-uni", bytemuck::bytes_of(&dof_uni));
+
+    let (dof_blur_tex, dof_blur_view) = make_hdr_tex("gaem-dof-blur", rw, rh);
+
+    // 4-level Kawase Downsample Pyramid: 1/2, 1/4, 1/8, 1/16
+    let d_dims = [
+        ((hdr_w / 2).max(1), (hdr_h / 2).max(1)),
+        ((hdr_w / 4).max(1), (hdr_h / 4).max(1)),
+        ((hdr_w / 8).max(1), (hdr_h / 8).max(1)),
+        ((hdr_w / 16).max(1), (hdr_h / 16).max(1)),
+    ];
+    let (bd0, bdv0) = make_hdr_tex("gaem-bloom-down-0", d_dims[0].0, d_dims[0].1);
+    let (bd1, bdv1) = make_hdr_tex("gaem-bloom-down-1", d_dims[1].0, d_dims[1].1);
+    let (bd2, bdv2) = make_hdr_tex("gaem-bloom-down-2", d_dims[2].0, d_dims[2].1);
+    let (bd3, bdv3) = make_hdr_tex("gaem-bloom-down-3", d_dims[3].0, d_dims[3].1);
+    let bloom_down_tex = [bd0, bd1, bd2, bd3];
+    let bloom_down_view = [bdv0, bdv1, bdv2, bdv3];
+
+    // 4-level Kawase Upsample Pyramid: 1/8 (+down2), 1/4 (+down1), 1/2 (+down0), 1/1 (final tent)
+    let (bu0, buv0) = make_hdr_tex("gaem-bloom-up-0", d_dims[2].0, d_dims[2].1);
+    let (bu1, buv1) = make_hdr_tex("gaem-bloom-up-1", d_dims[1].0, d_dims[1].1);
+    let (bu2, buv2) = make_hdr_tex("gaem-bloom-up-2", d_dims[0].0, d_dims[0].1);
+    let (bu3, buv3) = make_hdr_tex("gaem-bloom-up-3", hdr_w, hdr_h);
+    let bloom_up_tex = [bu0, bu1, bu2, bu3];
+    let bloom_up_view = [buv0, buv1, buv2, buv3];
+
+    let (du0, dubg0) = make_uni_bg(
+        "gaem-kawase-down-uni-0",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[0].0 as f32, 0.5 / d_dims[0].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let (du1, dubg1) = make_uni_bg(
+        "gaem-kawase-down-uni-1",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[1].0 as f32, 0.5 / d_dims[1].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let (du2, dubg2) = make_uni_bg(
+        "gaem-kawase-down-uni-2",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[2].0 as f32, 0.5 / d_dims[2].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let down_uni_buf = [du0, du1, du2];
+    let down_uni_bg = [dubg0, dubg1, dubg2];
+    let down_tex_bg = [
+        make_dual_bg("gaem-kawase-down-bg-0", &bloom_down_view[0], &bloom_down_view[0]),
+        make_dual_bg("gaem-kawase-down-bg-1", &bloom_down_view[1], &bloom_down_view[1]),
+        make_dual_bg("gaem-kawase-down-bg-2", &bloom_down_view[2], &bloom_down_view[2]),
+    ];
+
+    let (uu0, uubg0) = make_uni_bg(
+        "gaem-kawase-up-uni-0",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[3].0 as f32, 0.5 / d_dims[3].1 as f32, 1.0, 0.85],
+        }),
+    );
+    let (uu1, uubg1) = make_uni_bg(
+        "gaem-kawase-up-uni-1",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[2].0 as f32, 0.5 / d_dims[2].1 as f32, 1.0, 0.85],
+        }),
+    );
+    let (uu2, uubg2) = make_uni_bg(
+        "gaem-kawase-up-uni-2",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[1].0 as f32, 0.5 / d_dims[1].1 as f32, 1.0, 0.85],
+        }),
+    );
+    let (uu3, uubg3) = make_uni_bg(
+        "gaem-kawase-up-uni-3",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[0].0 as f32, 0.5 / d_dims[0].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let up_uni_buf = [uu0, uu1, uu2, uu3];
+    let up_uni_bg = [uubg0, uubg1, uubg2, uubg3];
+    let up_tex_bg = [
+        make_dual_bg("gaem-kawase-up-bg-0", &bloom_down_view[3], &bloom_down_view[2]),
+        make_dual_bg("gaem-kawase-up-bg-1", &bloom_up_view[0], &bloom_down_view[1]),
+        make_dual_bg("gaem-kawase-up-bg-2", &bloom_up_view[1], &bloom_down_view[0]),
+        make_dual_bg("gaem-kawase-up-bg-3", &bloom_up_view[2], &bloom_up_view[2]),
+    ];
+
+    let composite_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gaem-composite-tex-bg"),
+        layout: composite_tex_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(linear_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&bloom_up_view[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&dof_blur_view),
+            },
+        ],
+    });
+
+    RenderTargets {
+        swap_w: sw,
+        swap_h: sh,
+        virt_w,
+        virt_h,
+        hdr_w,
+        hdr_h,
+        _hdr_tex: hdr_tex,
+        hdr_view,
+        _hdr_depth_tex: hdr_depth_tex,
+        hdr_depth_view,
+        _refl_tex: refl_tex,
+        refl_view,
+        _refl_depth_tex: refl_depth_tex,
+        refl_depth_view,
+        water_tex_bg,
+        hdr_single_bg,
+        _extract_uni_buf: extract_uni_buf,
+        extract_uni_bg,
+        _dof_uni_buf: dof_uni_buf,
+        dof_uni_bg,
+        _dof_blur_tex: dof_blur_tex,
+        dof_blur_view,
+        _bloom_down_tex: bloom_down_tex,
+        bloom_down_view,
+        _bloom_up_tex: bloom_up_tex,
+        bloom_up_view,
+        _down_uni_buf: down_uni_buf,
+        down_uni_bg,
+        down_tex_bg,
+        _up_uni_buf: up_uni_buf,
+        up_uni_bg,
+        up_tex_bg,
+        composite_tex_bg,
+    }
+}

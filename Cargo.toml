@@ -5,6 +5,7 @@ members = [
     "crates/gaem-sim",
     "crates/gaem-render",
     "crates/gaem-audio",
+    "crates/gaem-audio-worklet",
     "crates/gaem-server",
     "crates/gaem-web",
 ]

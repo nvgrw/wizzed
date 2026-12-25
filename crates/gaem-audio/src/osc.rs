@@ -1,14 +1,45 @@
-//! Authentic 8-bit NES-inspired oscillators, envelopes, and voice primitives.
+//! Studio-grade 8-bit NES-inspired stereo oscillators, smoothed envelopes,
+//! constant-power panning, DC blocking, and a zero-alloc 3ms lookahead limiter.
 //!
-//! Pure Rust, zero external audio dependencies, mono `f32` PCM in `[-1.0, 1.0]`.
+//! Pure Rust, zero external audio dependencies, 100% allocation-free per sample.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_4, LN_2, TAU};
 
 /// NES APU 32-step 4-bit quantized triangle lookup table (values 0..=15).
+/// Intentionally kept authentically stepped (not band-limited) for retro crunch.
 const NES_TRIANGLE_TABLE: [u8; 32] = [
     15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ];
+
+/// Narrow stereo pan clamp (`±0.55`) tuned for phone speakers and shared co-op cameras.
+pub const MAX_PAN: f32 = 0.55;
+
+/// Constant-power stereo pan law clamped to `±0.55` (`L^2 + R^2 == 1.0`).
+#[inline]
+pub fn constant_power_pan(pan: f32) -> (f32, f32) {
+    let p = if pan.is_finite() {
+        pan.clamp(-MAX_PAN, MAX_PAN)
+    } else {
+        0.0
+    };
+    let angle = (p + 1.0) * FRAC_PI_4;
+    (angle.cos(), angle.sin())
+}
+
+/// 2nd-order PolyBLEP residual for band-limiting step discontinuities on pulse edges.
+#[inline]
+fn poly_blep(t: f64, dt: f64) -> f64 {
+    if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
 
 /// NES APU pulse wave duty cycles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +54,7 @@ pub enum DutyCycle {
 
 impl DutyCycle {
     #[inline]
-    pub fn ratio(self) -> f32 {
+    pub fn ratio(self) -> f64 {
         match self {
             DutyCycle::D12_5 => 0.125,
             DutyCycle::D25 => 0.25,
@@ -35,9 +66,9 @@ impl DutyCycle {
 /// Core 8-bit waveform types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Waveform {
-    /// Pulse wave with NES duty cycle.
+    /// PolyBLEP anti-aliased pulse wave with NES duty cycle.
     Pulse(DutyCycle),
-    /// 4-bit quantized 32-step NES triangle wave.
+    /// 4-bit quantized 32-step NES triangle wave (authentically stepped).
     Triangle,
     /// 15-bit NES LFSR noise generator (`periodic = true` gives metallic 93-step loop).
     Noise { periodic: bool },
@@ -53,7 +84,7 @@ pub fn midi_to_hz(note: f32) -> f32 {
 #[derive(Debug, Clone)]
 pub struct LfsrNoise {
     shift_reg: u16,
-    phase: f32,
+    phase: f64,
 }
 
 impl Default for LfsrNoise {
@@ -88,12 +119,11 @@ impl LfsrNoise {
     #[inline]
     pub fn next_sample(&mut self, clock_hz: f32, sample_rate: f32, periodic: bool) -> f32 {
         let safe_hz = if clock_hz.is_finite() { clock_hz } else { 440.0 };
-        let rate = safe_hz.clamp(40.0, sample_rate * 0.95);
-        self.phase += rate / sample_rate;
+        let rate = safe_hz.clamp(40.0, sample_rate * 0.95) as f64;
+        self.phase += rate / (sample_rate as f64);
         let steps = self.phase as u32;
         if steps > 0 {
-            self.phase -= steps as f32;
-            // Cap steps per sample to guarantee bounded work even for unusual sample rates.
+            self.phase -= steps as f64;
             for _ in 0..steps.min(8) {
                 self.step(periodic);
             }
@@ -106,10 +136,11 @@ impl LfsrNoise {
     }
 }
 
-/// Stateful 8-bit oscillator supporting pulse, 4-bit triangle, and LFSR noise.
+/// Stateful 8-bit oscillator with `f64` subtraction-wrapped phase accumulators,
+/// dual-edge PolyBLEP pulse anti-aliasing, 4-bit stepped triangle, and LFSR noise.
 #[derive(Debug, Clone)]
 pub struct NesOsc {
-    phase: f32,
+    phase: f64,
     noise: LfsrNoise,
 }
 
@@ -137,17 +168,31 @@ impl NesOsc {
         let safe_hz = if freq_hz.is_finite() { freq_hz } else { 440.0 };
         match waveform {
             Waveform::Pulse(duty) => {
-                let f = safe_hz.clamp(16.0, sample_rate * 0.45);
-                self.phase = (self.phase + f / sample_rate).fract();
+                let f = safe_hz.clamp(16.0, sample_rate * 0.45) as f64;
+                let dt = f / (sample_rate as f64);
+                self.phase += dt;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                }
                 let d = duty.ratio();
-                // Zero-mean pulse so duty cycles < 50% do not introduce DC offset clicks.
-                // Scaled to keep peak amplitude cleanly inside [-1.0, 1.0].
-                let raw = if self.phase < d { 1.0 - d } else { -d };
-                (raw * 1.12).clamp(-1.0, 1.0)
+                // Zero-mean pulse with PolyBLEP applied to BOTH rising (0.0) and falling (d) edges.
+                let mut raw = if self.phase < d { 1.0 - d } else { -d };
+                raw += poly_blep(self.phase, dt);
+                let shifted = if self.phase >= d {
+                    self.phase - d
+                } else {
+                    self.phase - d + 1.0
+                };
+                raw -= poly_blep(shifted, dt);
+                ((raw * 1.12) as f32).clamp(-1.0, 1.0)
             }
             Waveform::Triangle => {
-                let f = safe_hz.clamp(16.0, sample_rate * 0.45);
-                self.phase = (self.phase + f / sample_rate).fract();
+                let f = safe_hz.clamp(16.0, sample_rate * 0.45) as f64;
+                let dt = f / (sample_rate as f64);
+                self.phase += dt;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                }
                 let idx = ((self.phase * 32.0) as usize).min(31);
                 let step = NES_TRIANGLE_TABLE[idx] as f32;
                 (step / 7.5) - 1.0
@@ -205,32 +250,11 @@ impl PitchEnv {
         self
     }
 
-    #[inline]
-    pub fn eval(&self, progress: f32, elapsed_secs: f32) -> f32 {
-        let t = progress.clamp(0.0, 1.0);
-        let base_hz = match self.curve {
-            PitchCurve::Linear => self.start_hz + (self.end_hz - self.start_hz) * t,
-            PitchCurve::Exp => {
-                let s = self.start_hz.max(16.0);
-                let e = self.end_hz.max(16.0);
-                s * (e / s).powf(t)
-            }
-            PitchCurve::Stepped(steps) => {
-                let n = steps.max(1) as f32;
-                let qt = ((t * n).floor() / n).clamp(0.0, 1.0);
-                let s = self.start_hz.max(16.0);
-                let e = self.end_hz.max(16.0);
-                s * (e / s).powf(qt)
-            }
-        };
-
-        if self.vibrato_hz > 0.0 && self.vibrato_depth_cents.abs() > 0.01 {
-            let lfo = (elapsed_secs * self.vibrato_hz * TAU).sin();
-            let semis = (lfo * self.vibrato_depth_cents) / 100.0;
-            base_hz * 2.0_f32.powf(semis / 12.0)
-        } else {
-            base_hz
-        }
+    pub fn scaled(mut self, pitch_mult: f32) -> Self {
+        let m = pitch_mult.clamp(0.5, 2.0);
+        self.start_hz *= m;
+        self.end_hz *= m;
+        self
     }
 }
 
@@ -297,7 +321,6 @@ impl VolumeEnv {
                 self.sustain_level
             } else {
                 let frac = (decay_t / self.decay_secs).clamp(0.0, 1.0);
-                // Slightly curved decay feels punchier on 8-bit hardware.
                 let curved = (1.0 - frac) * (1.0 - frac);
                 self.sustain_level + (1.0 - self.sustain_level) * curved
             }
@@ -316,7 +339,8 @@ impl VolumeEnv {
     }
 }
 
-/// A self-contained one-shot 8-bit synthesizer voice with optional delay and 1-pole low-pass filter.
+/// A self-contained one-shot stereo 8-bit synthesizer voice with 1.5ms envelope
+/// de-zippering, optional delay, constant-power pan, and 1-pole low-pass filter.
 #[derive(Debug, Clone)]
 pub struct Voice {
     pub waveform: Waveform,
@@ -326,9 +350,13 @@ pub struct Voice {
     pub duration_secs: f32,
     pub elapsed_secs: f32,
     pub gain: f32,
+    pub pan_l: f32,
+    pub pan_r: f32,
     pub lp_cutoff_hz: Option<f32>,
     lp_state: f32,
     lp_alpha: f32,
+    env_smooth: f32,
+    env_lp_alpha: f32,
     cached_sr: f32,
     cur_base_hz: f32,
     exp_mul: f32,
@@ -348,6 +376,7 @@ impl Voice {
         seed: u16,
     ) -> Self {
         let start_hz = pitch.start_hz.max(16.0);
+        let (pan_l, pan_r) = constant_power_pan(0.0);
         Self {
             waveform,
             pitch,
@@ -356,9 +385,13 @@ impl Voice {
             duration_secs: duration_secs.max(0.005),
             elapsed_secs: 0.0,
             gain,
+            pan_l,
+            pan_r,
             lp_cutoff_hz: None,
             lp_state: 0.0,
             lp_alpha: 1.0,
+            env_smooth: 0.0,
+            env_lp_alpha: 1.0,
             cached_sr: 0.0,
             cur_base_hz: start_hz,
             exp_mul: 1.0,
@@ -367,6 +400,13 @@ impl Voice {
             steal_fade: 1.0,
             osc: NesOsc::new(seed),
         }
+    }
+
+    pub fn with_pan(mut self, pan: f32) -> Self {
+        let (l, r) = constant_power_pan(pan);
+        self.pan_l = l;
+        self.pan_r = r;
+        self
     }
 
     pub fn with_delay(mut self, delay_secs: f32) -> Self {
@@ -394,7 +434,7 @@ impl Voice {
     #[inline]
     pub fn is_finished(&self) -> bool {
         (self.stealing && self.steal_fade <= 0.0)
-            || self.elapsed_secs >= self.delay_secs + self.duration_secs
+            || self.elapsed_secs >= self.delay_secs + self.duration_secs + 0.006
     }
 
     #[inline]
@@ -412,6 +452,8 @@ impl Voice {
             return;
         }
         self.cached_sr = sample_rate;
+        // ~1.5ms one-pole lowpass on envelope output to eliminate 16-step zipper noise.
+        self.env_lp_alpha = (1.0 - (-1.0 / (0.0015 * sample_rate)).exp()).clamp(0.005, 1.0);
         if let Some(cutoff) = self.lp_cutoff_hz {
             self.lp_alpha = (TAU * cutoff / (TAU * cutoff + sample_rate)).clamp(0.002, 1.0);
         }
@@ -427,28 +469,37 @@ impl Voice {
         }
     }
 
-    /// Advance the voice by one sample and return its contribution.
+    /// Advance the voice by one sample and return its stereo `(L, R)` contribution.
     #[inline]
-    pub fn next_sample(&mut self, sample_rate: f32) -> f32 {
+    pub fn next_stereo(&mut self, sample_rate: f32) -> (f32, f32) {
         let dt = 1.0 / sample_rate;
         let active_t = self.elapsed_secs - self.delay_secs;
         self.elapsed_secs += dt;
 
         if self.stealing {
-            // 2ms linear fade-out so stolen voices never click.
             self.steal_fade = (self.steal_fade - dt * 500.0).max(0.0);
             if self.steal_fade <= 0.0 {
-                return 0.0;
+                return (0.0, 0.0);
             }
         }
 
-        if active_t < 0.0 || active_t >= self.duration_secs {
-            return 0.0;
+        if active_t < 0.0 {
+            return (0.0, 0.0);
         }
 
         self.ensure_cached(sample_rate);
 
-        let progress = active_t / self.duration_secs;
+        let target_env = if active_t < self.duration_secs {
+            self.volume.eval(active_t, self.duration_secs)
+        } else {
+            0.0
+        };
+        self.env_smooth += self.env_lp_alpha * (target_env - self.env_smooth);
+        if self.env_smooth < 1e-5 && target_env == 0.0 {
+            return (0.0, 0.0);
+        }
+
+        let progress = (active_t / self.duration_secs).clamp(0.0, 1.0);
         let base_hz = match self.pitch.curve {
             PitchCurve::Linear => {
                 self.pitch.start_hz + (self.pitch.end_hz - self.pitch.start_hz) * progress
@@ -474,33 +525,53 @@ impl Voice {
 
         let freq = if self.pitch.vibrato_hz > 0.0 && self.pitch.vibrato_depth_cents.abs() > 0.01 {
             let lfo = (active_t * self.pitch.vibrato_hz * TAU).sin();
-            // 2^(cents / 1200) ~= 1 + x + 0.5*x^2 where x = cents * ln(2) / 1200
-            let x = lfo * self.pitch.vibrato_depth_cents * (std::f32::consts::LN_2 / 1200.0);
+            let x = lfo * self.pitch.vibrato_depth_cents * (LN_2 / 1200.0);
             base_hz * (1.0 + x + 0.5 * x * x)
         } else {
             base_hz
         };
 
-        let env = self.volume.eval(active_t, self.duration_secs);
         let mut s = self.osc.next_sample(self.waveform, freq, sample_rate);
-
         if self.lp_cutoff_hz.is_some() {
             self.lp_state += self.lp_alpha * (s - self.lp_state);
             s = self.lp_state;
         }
 
-        s * env * self.gain * self.steal_fade
+        let mono = s * self.env_smooth * self.gain * self.steal_fade;
+        (mono * self.pan_l, mono * self.pan_r)
     }
 }
 
 /// Simple 1-pole DC blocker (~16 Hz cutoff) so mixed pulse/noise signals stay centered at 0.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DcBlocker {
     prev_in: f32,
     prev_out: f32,
+    coeff: f32,
+}
+
+impl Default for DcBlocker {
+    fn default() -> Self {
+        Self::new(44100.0)
+    }
 }
 
 impl DcBlocker {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut b = Self {
+            prev_in: 0.0,
+            prev_out: 0.0,
+            coeff: 0.996,
+        };
+        b.set_sample_rate(sample_rate);
+        b
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        // ~16 Hz 1-pole high-pass pole independent of sample rate.
+        self.coeff = (-TAU * 16.0 / sample_rate.max(8000.0)).exp().clamp(0.95, 0.9995);
+    }
+
     #[inline]
     pub fn reset(&mut self) {
         self.prev_in = 0.0;
@@ -509,28 +580,188 @@ impl DcBlocker {
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let y = x - self.prev_in + 0.996 * self.prev_out;
-        self.prev_in = x;
+        let safe_x = if x.is_finite() { x } else { 0.0 };
+        let y = safe_x - self.prev_in + self.coeff * self.prev_out;
+        self.prev_in = safe_x;
         self.prev_out = y;
         y
     }
 }
 
-/// Soft-knee limiter that stays transparent up to +/-0.72 and smoothly saturates
-/// peaks inside `[-0.98, 0.98]` so dense combat mixes never harshly clip.
-#[inline]
-pub fn soft_limit(x: f32) -> f32 {
-    if !x.is_finite() {
-        return 0.0;
+/// Stereo DC blocker pair.
+#[derive(Debug, Clone)]
+pub struct StereoDcBlocker {
+    left: DcBlocker,
+    right: DcBlocker,
+}
+
+impl StereoDcBlocker {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            left: DcBlocker::new(sample_rate),
+            right: DcBlocker::new(sample_rate),
+        }
     }
-    const KNEE: f32 = 0.72;
-    const HEADROOM: f32 = 0.26;
-    let ax = x.abs();
-    if ax <= KNEE {
-        x
-    } else {
-        let over = (ax - KNEE) / HEADROOM;
-        let limited = KNEE + HEADROOM * over.tanh();
-        limited.copysign(x).clamp(-0.98, 0.98)
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        self.left.set_sample_rate(sample_rate);
+        self.right.set_sample_rate(sample_rate);
+    }
+
+    pub fn reset(&mut self) {
+        self.left.reset();
+        self.right.reset();
+    }
+
+    #[inline]
+    pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        (self.left.process(l), self.right.process(r))
+    }
+}
+
+/// Fixed-capacity stereo 3ms lookahead peak limiter (~100ms release, ceiling `<= 0.96`).
+/// Uses an O(1) amortized monotonic sliding-window max deque — zero heap allocations.
+const LIMITER_BUF_CAP: usize = 320; // covers 3ms up to >96 kHz
+pub const LIMITER_CEILING: f32 = 0.96;
+
+pub struct LookaheadLimiter {
+    ring_l: [f32; LIMITER_BUF_CAP],
+    ring_r: [f32; LIMITER_BUF_CAP],
+    write_idx: usize,
+    delay_samples: usize,
+    sample_idx: u64,
+    // Monotonic decreasing deque of `(sample_idx, peak)` in fixed ring storage.
+    deq_idx: [u64; LIMITER_BUF_CAP],
+    deq_val: [f32; LIMITER_BUF_CAP],
+    deq_head: usize,
+    deq_len: usize,
+    gain: f32,
+    atk_alpha: f32,
+    rel_alpha: f32,
+}
+
+impl LookaheadLimiter {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut lim = Self {
+            ring_l: [0.0; LIMITER_BUF_CAP],
+            ring_r: [0.0; LIMITER_BUF_CAP],
+            write_idx: 0,
+            delay_samples: 132,
+            sample_idx: 0,
+            deq_idx: [0; LIMITER_BUF_CAP],
+            deq_val: [0.0; LIMITER_BUF_CAP],
+            deq_head: 0,
+            deq_len: 0,
+            gain: 1.0,
+            atk_alpha: 0.05,
+            rel_alpha: 0.0002,
+        };
+        lim.set_sample_rate(sample_rate);
+        lim
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sample_rate.max(8000.0);
+        // 3.0 ms lookahead delay.
+        self.delay_samples = ((sr * 0.003).round() as usize).clamp(16, LIMITER_BUF_CAP - 1);
+        // Attack completes well within the 3ms lookahead window (~0.6ms time constant).
+        self.atk_alpha = (1.0 - (-1.0 / (0.0006 * sr)).exp()).clamp(0.01, 1.0);
+        // Smooth musical ~100ms release.
+        self.rel_alpha = (1.0 - (-1.0 / (0.100 * sr)).exp()).clamp(0.00005, 0.2);
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.ring_l.fill(0.0);
+        self.ring_r.fill(0.0);
+        self.write_idx = 0;
+        self.sample_idx = 0;
+        self.deq_head = 0;
+        self.deq_len = 0;
+        self.gain = 1.0;
+    }
+
+    #[inline]
+    pub fn process(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let l = if in_l.is_finite() { in_l } else { 0.0 };
+        let r = if in_r.is_finite() { in_r } else { 0.0 };
+        let peak = l.abs().max(r.abs());
+
+        // Write into lookahead delay line.
+        self.ring_l[self.write_idx] = l;
+        self.ring_r[self.write_idx] = r;
+
+        // Read sample delayed by `delay_samples`.
+        let read_idx = (self.write_idx + LIMITER_BUF_CAP - self.delay_samples) % LIMITER_BUF_CAP;
+        let dl = self.ring_l[read_idx];
+        let dr = self.ring_r[read_idx];
+
+        self.write_idx += 1;
+        if self.write_idx >= LIMITER_BUF_CAP {
+            self.write_idx = 0;
+        }
+
+        // Maintain O(1) sliding window max over the lookahead window.
+        let cur = self.sample_idx;
+        self.sample_idx = self.sample_idx.wrapping_add(1);
+
+        while self.deq_len > 0 {
+            let back = (self.deq_head + self.deq_len - 1) % LIMITER_BUF_CAP;
+            if self.deq_val[back] <= peak {
+                self.deq_len -= 1;
+            } else {
+                break;
+            }
+        }
+        if self.deq_len < LIMITER_BUF_CAP {
+            let push_pos = (self.deq_head + self.deq_len) % LIMITER_BUF_CAP;
+            self.deq_idx[push_pos] = cur;
+            self.deq_val[push_pos] = peak;
+            self.deq_len += 1;
+        }
+
+        let win = self.delay_samples as u64;
+        while self.deq_len > 0 {
+            let front_idx = self.deq_idx[self.deq_head];
+            if cur.saturating_sub(front_idx) > win {
+                self.deq_head = (self.deq_head + 1) % LIMITER_BUF_CAP;
+                self.deq_len -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let win_peak = if self.deq_len > 0 {
+            self.deq_val[self.deq_head]
+        } else {
+            peak
+        };
+
+        let target_gain = if win_peak > LIMITER_CEILING {
+            LIMITER_CEILING / win_peak
+        } else {
+            1.0
+        };
+
+        if target_gain < self.gain {
+            self.gain += self.atk_alpha * (target_gain - self.gain);
+        } else {
+            self.gain += self.rel_alpha * (target_gain - self.gain);
+        }
+
+        // Strict ceiling safety guard (guarantees no sample ever exceeds LIMITER_CEILING).
+        let delayed_peak = dl.abs().max(dr.abs());
+        let eff_gain = if delayed_peak * self.gain > LIMITER_CEILING && delayed_peak > 1e-9 {
+            let cap_g = LIMITER_CEILING / delayed_peak;
+            self.gain = self.gain.min(cap_g);
+            cap_g
+        } else {
+            self.gain
+        };
+
+        (
+            (dl * eff_gain).clamp(-LIMITER_CEILING, LIMITER_CEILING),
+            (dr * eff_gain).clamp(-LIMITER_CEILING, LIMITER_CEILING),
+        )
     }
 }

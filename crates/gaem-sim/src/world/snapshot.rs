@@ -1,0 +1,314 @@
+use gaem_proto::{
+    public_id_for_account, EnemyKind, EnemySnapshot, EntityId, PlayerId, PlayerSnapshot,
+    ProjectileSnapshot, PropKind, PropSnapshot, RelicKind, SimEvent, SingularitySnapshot,
+    TileKind, TileMapSnapshot, TileOverlayKind, WorldSnapshot,
+};
+use glam::Vec2;
+
+use crate::dungeon::DungeonMap;
+
+use super::World;
+
+impl World {
+    // -------------------------------------------------------------------------
+    // Snapshot & ASCII Debug Renderer
+    // -------------------------------------------------------------------------
+    /// Produce a snapshot AND drain `pending_events` (intended for the authoritative tick broadcast).
+    pub fn snapshot(&mut self) -> WorldSnapshot {
+        let events = std::mem::take(&mut self.pending_events);
+        self.build_snapshot(events)
+    }
+
+    /// Produce a read-only snapshot without draining `pending_events` (safe for hot-join & inspection).
+    pub fn snapshot_readonly(&self) -> WorldSnapshot {
+        self.build_snapshot(Vec::new())
+    }
+
+    pub(super) fn build_snapshot(&self, events: Vec<SimEvent>) -> WorldSnapshot {
+        WorldSnapshot {
+            tick: self.tick,
+            time: self.time,
+            friendly_fire: self.friendly_fire,
+            phase: self.phase.clone(),
+            map: TileMapSnapshot {
+                width: self.map.width,
+                height: self.map.height,
+                tiles_rev: self.map.tiles_rev,
+                tiles: self.map.tiles.clone(),
+                overlays: self.map.overlays.clone(),
+                rooms: self.map.rooms.clone(),
+                active_room_id: self.active_room_id,
+            },
+            players: self
+                .players
+                .iter()
+                .map(|p| PlayerSnapshot {
+                    id: p.id,
+                    public_id: public_id_for_account(&p.account_id),
+                    name: p.name.clone(),
+                    last_acked_seq: p.last_acked_seq,
+                    x: p.pos.x,
+                    y: p.pos.y,
+                    vx: p.vel.x,
+                    vy: p.vel.y,
+                    aim_x: p.aim.x,
+                    aim_y: p.aim.y,
+                    hp: p.hp,
+                    max_hp: p.max_hp,
+                    alive: p.alive,
+                    second_wind_ready: p.second_wind_ready,
+                    robe: p.robe,
+                    hat: p.hat,
+                    relics: p.relics.clone(),
+                    queue: p.queue.clone(),
+                    status_wet: p.status_wet,
+                    status_burn: p.status_burn,
+                    status_frozen: p.status_frozen,
+                    self_frozen: p.self_frozen,
+                    ward_element: p.ward_element,
+                    ward_hp: p.ward_hp,
+                    channeling: p.channeling,
+                    anim_frame: ((p.anim_time as u32) % 4) as u8,
+                    facing_left: p.facing_left,
+                    hit_flash: p.hit_flash,
+                })
+                .collect(),
+            enemies: self
+                .enemies
+                .iter()
+                .map(|e| EnemySnapshot {
+                    id: e.id,
+                    kind: e.kind,
+                    x: e.pos.x,
+                    y: e.pos.y,
+                    vx: e.vel.x,
+                    vy: e.vel.y,
+                    facing_x: e.facing.x,
+                    facing_y: e.facing.y,
+                    hp: e.hp,
+                    max_hp: e.max_hp,
+                    radius: e.radius,
+                    ward_active: e.ward_active,
+                    ward_hp: e.ward_hp,
+                    boss_phase: e.boss_phase,
+                    status_wet: e.status_wet,
+                    status_burn: e.status_burn,
+                    status_frozen: e.status_frozen,
+                    channeling_raise: e.channeling_raise,
+                    hit_flash: e.hit_flash,
+                    anim_frame: ((e.anim_time as u32) % 4) as u8,
+                })
+                .collect(),
+            props: self
+                .props
+                .iter()
+                .map(|p| PropSnapshot {
+                    id: p.id,
+                    kind: p.kind,
+                    x: p.pos.x,
+                    y: p.pos.y,
+                    vx: p.vel.x,
+                    vy: p.vel.y,
+                    radius: p.radius,
+                    hp: p.hp,
+                    max_hp: p.max_hp,
+                    heat: p.heat,
+                    charge: p.charge,
+                    angle: p.angle,
+                    active: p.active,
+                    owner: p.owner,
+                    relic_kind: p.relic_kind,
+                })
+                .collect(),
+            projectiles: self
+                .projectiles
+                .iter()
+                .map(|p| ProjectileSnapshot {
+                    id: p.id,
+                    kind: p.kind,
+                    x: p.pos.x,
+                    y: p.pos.y,
+                    vx: p.vel.x,
+                    vy: p.vel.y,
+                    radius: p.radius,
+                    ttl: p.ttl,
+                    owner: p.owner,
+                })
+                .collect(),
+            beams: self
+                .active_beams
+                .iter()
+                .map(|b| b.segment.clone())
+                .chain(self.transient_beams.iter().map(|(seg, _)| seg.clone()))
+                .collect(),
+            singularities: self
+                .singularities
+                .iter()
+                .map(|s| SingularitySnapshot {
+                    id: s.id,
+                    x: s.pos.x,
+                    y: s.pos.y,
+                    radius: s.radius,
+                    ttl: s.ttl,
+                })
+                .collect(),
+            floating_texts: self.floating_texts.clone(),
+            events,
+            summon_progress: self.summon_progress,
+            players_on_summon: self.players_on_summon,
+            hitstop_secs: self.hitstop_secs,
+            shake_intensity: self.shake_intensity,
+        }
+    }
+
+    pub fn render_ascii(&self) -> String {
+        let w = self.map.width as usize;
+        let h = self.map.height as usize;
+        let mut grid = vec![vec![' '; w]; h];
+
+        for y in 0..h {
+            for x in 0..w {
+                let tile = self.map.tile(x as i32, y as i32);
+                let ov = self.map.overlay(x as i32, y as i32);
+                let ch = match tile {
+                    TileKind::Void => ' ',
+                    TileKind::Wall => '#',
+                    TileKind::CrackedWall => '%',
+                    TileKind::Water => '~',
+                    TileKind::Pit => 'O',
+                    TileKind::DoorOpen => '.',
+                    TileKind::PortcullisClosed => '=',
+                    TileKind::PortcullisOpen => '-',
+                    TileKind::PressurePlate => '_',
+                    TileKind::SummonCircle => '@',
+                    TileKind::PrismPedestal => '^',
+                    TileKind::RelicPedestal => '$',
+                    TileKind::CursedAltar => '&',
+                    TileKind::BeamSensor => '*',
+                    TileKind::Floor => '.',
+                };
+                grid[y][x] = if matches!(tile, TileKind::Floor | TileKind::Water) && ov != TileOverlayKind::None {
+                    match ov {
+                        TileOverlayKind::Ice => 'i',
+                        TileOverlayKind::Fire => 'f',
+                        TileOverlayKind::Oil => 'o',
+                        TileOverlayKind::Steam => 's',
+                        TileOverlayKind::Electrified => 'z',
+                        TileOverlayKind::GlassShards => ':',
+                        TileOverlayKind::None => ch,
+                    }
+                } else {
+                    ch
+                };
+            }
+        }
+
+        for prop in &self.props {
+            let x = prop.pos.x.floor() as isize;
+            let y = prop.pos.y.floor() as isize;
+            if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                grid[y as usize][x as usize] = match prop.kind {
+                    PropKind::StoneBoulder => 'B',
+                    PropKind::OilCask => 'C',
+                    PropKind::GlassPrism => 'P',
+                    PropKind::BonePile => 'b',
+                    PropKind::ShieldMonolith | PropKind::ShieldDome => 'S',
+                    PropKind::MoltenBell => 'M',
+                    PropKind::IceWall => 'I',
+                    PropKind::Torch => 't',
+                    PropKind::RelicPickup => 'R',
+                    PropKind::CursedAltarProp => '&',
+                };
+            }
+        }
+
+        for e in &self.enemies {
+            let x = e.pos.x.floor() as isize;
+            let y = e.pos.y.floor() as isize;
+            if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                grid[y as usize][x as usize] = match e.kind {
+                    EnemyKind::Skeleton => 'e',
+                    EnemyKind::Necromancer => 'N',
+                    EnemyKind::OilGoblin => 'G',
+                    EnemyKind::DreadKnight => 'K',
+                    EnemyKind::FrostWraith => 'W',
+                    EnemyKind::ReliquaryLich => 'L',
+                    EnemyKind::TrainingDummy => 'D',
+                    EnemyKind::FriendlySkull => 'a',
+                };
+            }
+        }
+
+        for (i, p) in self.players.iter().enumerate() {
+            let x = p.pos.x.floor() as isize;
+            let y = p.pos.y.floor() as isize;
+            if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                grid[y as usize][x as usize] = if p.alive {
+                    char::from_digit(((i % 9) + 1) as u32, 10).unwrap_or('P')
+                } else {
+                    'X'
+                };
+            }
+        }
+
+        let mut out = String::with_capacity((w + 1) * h);
+        for row in grid {
+            for c in row {
+                out.push(c);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn map(&self) -> &DungeonMap {
+        &self.map
+    }
+
+    // Helper for deterministic test setup & scripted headless demos
+    pub fn debug_teleport_player(&mut self, id: PlayerId, x: f32, y: f32) {
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == id) {
+            p.pos = Vec2::new(x, y);
+            p.vel = Vec2::ZERO;
+        }
+    }
+
+    pub fn debug_set_tile(&mut self, x: u16, y: u16, kind: TileKind) {
+        self.map.set_tile(x, y, kind);
+        self.flow_timer = 0.0;
+    }
+
+    pub fn debug_clear_enemies(&mut self) {
+        self.enemies.clear();
+    }
+
+    pub fn debug_spawn_enemy(&mut self, kind: EnemyKind, x: f32, y: f32) -> EntityId {
+        let id = self.alloc_entity_id();
+        let room_id = self.map.room_at(x, y).unwrap_or(0);
+        let mut e = Self::make_enemy(
+            id,
+            kind,
+            Vec2::new(x, y),
+            room_id,
+            self.current_floor.max(1),
+            self.players.len().max(1),
+        );
+        e.activated = true;
+        self.enemies.push(e);
+        id
+    }
+
+    pub fn debug_spawn_prop(&mut self, kind: PropKind, x: f32, y: f32) -> EntityId {
+        let id = self.alloc_entity_id();
+        self.props.push(Self::make_prop(id, kind, Vec2::new(x, y), None, None, None));
+        id
+    }
+
+    pub fn debug_grant_relic(&mut self, id: PlayerId, relic: RelicKind) {
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == id) {
+            if !p.relics.contains(&relic) {
+                p.relics.push(relic);
+            }
+        }
+    }
+}

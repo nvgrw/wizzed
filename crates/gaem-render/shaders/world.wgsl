@@ -1,0 +1,185 @@
+// Static 3D dungeon geometry (`vs_static`) + Instanced 3D props/characters (`vs_prop`)
+// in linear HDR with 3-band stepped cel lighting, non-overloaded signed `color_ao.a`,
+// single Fresnel rim band, 2D XZ cast shadows, and linear camera depth packed in `.a`.
+
+@group(1) @binding(0)
+var t_atlas: texture_2d<f32>;
+
+@group(1) @binding(1)
+var s_atlas: sampler;
+
+struct StaticVertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    // rgb = sRGB baked vertex AO / tint, a = signed material (<0 shiny, 0 matte, >0 emissive)
+    @location(3) color_ao: vec4<f32>,
+};
+
+struct PropVertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color_ao: vec4<f32>,
+    // Instance attributes
+    @location(4) inst_pos_scale: vec4<f32>,
+    @location(5) inst_rot_emissive: vec4<f32>,
+    @location(6) inst_tint: vec4<f32>,
+    @location(7) inst_scale_xyz: vec4<f32>,
+};
+
+struct WorldOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    // rgb = linear vertex tint, a = signed material scalar
+    @location(3) color_ao: vec4<f32>,
+    @location(4) @interpolate(flat) tint: vec4<f32>,
+    @location(5) @interpolate(flat) hit_flash: f32,
+};
+
+fn rotate_euler_yxz(v: vec3<f32>, rot: vec3<f32>) -> vec3<f32> {
+    var p = v;
+    if (abs(rot.z) > 0.0001) {
+        let cz = cos(rot.z);
+        let sz = sin(rot.z);
+        p = vec3<f32>(p.x * cz - p.y * sz, p.x * sz + p.y * cz, p.z);
+    }
+    if (abs(rot.x) > 0.0001) {
+        let cx = cos(rot.x);
+        let sx = sin(rot.x);
+        p = vec3<f32>(p.x, p.y * cx - p.z * sx, p.y * sx + p.z * cx);
+    }
+    if (abs(rot.y) > 0.0001) {
+        let cy = cos(rot.y);
+        let sy = sin(rot.y);
+        p = vec3<f32>(p.x * cy + p.z * sy, p.y, -p.x * sy + p.z * cy);
+    }
+    return p;
+}
+
+@vertex
+fn vs_static(in: StaticVertexIn) -> WorldOut {
+    var out: WorldOut;
+    out.world_pos = in.pos;
+    out.normal = in.normal;
+    out.uv = in.uv;
+    out.color_ao = vec4<f32>(srgb_to_linear(in.color_ao.rgb), in.color_ao.a);
+    out.tint = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    out.hit_flash = 0.0;
+    out.clip_pos = u_scene.view_proj * vec4<f32>(in.pos, 1.0);
+    return out;
+}
+
+@vertex
+fn vs_prop(in: PropVertexIn) -> WorldOut {
+    var out: WorldOut;
+    let scaled = in.pos * (in.inst_scale_xyz.xyz * in.inst_pos_scale.w);
+    let rotated = rotate_euler_yxz(scaled, in.inst_rot_emissive.xyz);
+    let world_p = rotated + in.inst_pos_scale.xyz;
+    let rot_norm = normalize(rotate_euler_yxz(in.normal, in.inst_rot_emissive.xyz));
+
+    // Signed material channel: positive instance emissive overrides into emissive mode cleanly
+    let mat_a = select(
+        in.color_ao.a,
+        max(max(in.color_ao.a, 0.0), in.inst_rot_emissive.w),
+        in.inst_rot_emissive.w > 0.001
+    );
+
+    out.world_pos = world_p;
+    out.normal = rot_norm;
+    out.uv = in.uv;
+    out.color_ao = vec4<f32>(srgb_to_linear(in.color_ao.rgb), mat_a);
+    out.tint = vec4<f32>(srgb_to_linear(in.inst_tint.rgb), in.inst_tint.a);
+    out.hit_flash = clamp(in.inst_scale_xyz.w, 0.0, 1.0);
+    out.clip_pos = u_scene.view_proj * vec4<f32>(world_p, 1.0);
+    return out;
+}
+
+fn shade_world_linear(in: WorldOut, tex: vec4<f32>) -> vec3<f32> {
+    // `tex.rgb` is hardware-decoded linear from `Rgba8UnormSrgb`; `color_ao.rgb` & `tint.rgb` are linear from VS
+    let base = tex.rgb * in.color_ao.rgb * in.tint.rgb;
+    let to_cam = u_scene.camera_pos_time.xyz - in.world_pos;
+    let cam_dist = length(to_cam);
+    let v_dir = to_cam / max(cam_dist, 0.0001);
+    let n = normalize(in.normal);
+
+    // Strictly non-overloaded material channels: emissives NEVER receive Blinn-Phong specular!
+    let mat_a = in.color_ao.a;
+    let emissive = max(mat_a, 0.0);
+    let shiny = select(clamp(-mat_a, 0.0, 1.0), 0.0, emissive > 0.01);
+
+    let light_res = eval_lighting_3d(in.world_pos, n, v_dir, shiny);
+
+    // Cool purple-shifted deep shadow band for cohesive Midnight Crypt cel shading!
+    let direct_luma = dot(light_res.diffuse, vec3<f32>(0.299, 0.587, 0.114));
+    let shadow_t = 1.0 - smoothstep(0.05, 0.36, direct_luma);
+    let cool_ambient = u_scene.ambient_hdr.rgb * mix(
+        vec3<f32>(1.0, 1.0, 1.0),
+        vec3<f32>(0.82, 0.76, 1.26),
+        shadow_t
+    );
+
+    var lit = base * (cool_ambient + light_res.diffuse);
+
+    // Crisp cel specular dot (non-emissive shiny materials only)
+    if (shiny > 0.01) {
+        lit = lit + light_res.specular * mix(vec3<f32>(0.86, 0.90, 1.0), base + vec3<f32>(0.22), 0.36);
+    }
+
+    // Single crisp Fresnel rim band on vertical 3D silhouettes & shiny edges (never on pure emissives)
+    let fresnel = clamp(1.0 - max(dot(n, v_dir), 0.0), 0.0, 1.0);
+    let rim_band = smoothstep(0.62, 0.72, fresnel);
+    let non_floor = 1.0 - smoothstep(0.84, 0.96, n.y);
+    let non_emissive = 1.0 - smoothstep(0.05, 0.20, emissive);
+    let rim_col = vec3<f32>(0.042, 0.060, 0.18) + min(light_res.diffuse, vec3<f32>(1.0)) * 0.24;
+    lit = lit + rim_col * (rim_band * non_emissive * (0.28 * non_floor + 0.36 * shiny));
+
+    // Pure linear HDR emissive radiance (>1.0 naturally crosses bloom threshold while stone stays <1.0!)
+    if (emissive > 0.01) {
+        let em_hdr = mix(0.85, 1.45 + emissive * 1.40, smoothstep(0.05, 0.95, emissive));
+        lit = max(lit, base * em_hdr);
+    }
+
+    // Midnight Crypt linear atmospheric depth fog
+    let fog_t = clamp((cam_dist - 19.0) / 28.0, 0.0, 0.58);
+    lit = mix(lit, vec3<f32>(0.0032, 0.0022, 0.0082), fog_t);
+
+    // Subtle impact flash on heavy hit-stop + crisp white entity hit_flash (`inst_scale_xyz.w`)
+    let hit_flash = u_scene.counts_flags.z;
+    lit = lit + vec3<f32>(0.14, 0.12, 0.18) * clamp(hit_flash, 0.0, 0.5);
+    if (in.hit_flash > 0.005) {
+        lit = mix(lit, vec3<f32>(1.35, 1.30, 1.18), in.hit_flash * 0.85);
+    }
+
+    return clamp(lit * u_scene.ambient_hdr.w, vec3<f32>(0.0), vec3<f32>(64.0));
+}
+
+@fragment
+fn fs_opaque(in: WorldOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_atlas, s_atlas, in.uv);
+    if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < -0.14) {
+        discard;
+    }
+    let lit = shade_world_linear(in, tex);
+    // Main pass packs normalized linear camera depth in `.a` for DOF; reflection pass stores coverage `1.0`!
+    let view_z = dot(in.world_pos - u_scene.camera_pos_time.xyz, u_scene.cam_fwd_inv_hdr.xyz);
+    let lin_depth = clamp(view_z / 42.0, 0.0, 1.0);
+    let out_a = select(lin_depth, 1.0, u_scene.counts_flags.w > 0.5);
+    return vec4<f32>(lit, out_a);
+}
+
+@fragment
+fn fs_alpha(in: WorldOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_atlas, s_atlas, in.uv);
+    if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < -0.14) {
+        discard;
+    }
+    let alpha = tex.a * in.tint.a;
+    if (alpha < 0.04) {
+        discard;
+    }
+    let lit = shade_world_linear(in, tex);
+    return vec4<f32>(lit, alpha);
+}

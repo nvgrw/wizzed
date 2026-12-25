@@ -2078,4 +2078,157 @@ mod tests {
             dk_end.facing_y
         );
     }
+
+    #[test]
+    fn test_magma_mine_behavior_lock_proximity_and_fire_detonation() {
+        // Part A: Proximity detonation deals Fire AoE damage, paints Fire overlay, and consumes the mine
+        let mut w_prox = World::new_hub();
+        w_prox.debug_clear_enemies();
+        let p1 = w_prox.add_player("m1".into(), "Pyro".into(), RobeColor::Ochre, WizardHat::TinBucket);
+        w_prox.debug_teleport_player(p1, 10.0, 8.5);
+        push_and_cast(&mut w_prox, p1, &[Element::Shield, Element::Fire], (1.0, 0.0), CastMode::Forward);
+        w_prox.step(0.05);
+
+        let s0 = w_prox.snapshot();
+        let mines0: Vec<_> = s0
+            .props
+            .iter()
+            .filter(|p| p.kind == PropKind::ShieldMonolith && p.heat > 0.5)
+            .collect();
+        assert_eq!(mines0.len(), 3, "S+F must spawn 3 Magma Mines");
+        let m0 = (mines0[0].x, mines0[0].y);
+
+        // Spawn a DreadKnight right beside mine 0 so proximity triggers it
+        let dk_id = w_prox.debug_spawn_enemy(EnemyKind::DreadKnight, m0.0 + 0.9, m0.1);
+        let mut saw_explosion = false;
+        let mut saw_blast_text = false;
+        for _ in 0..8 {
+            w_prox.step(0.05);
+            let s = w_prox.snapshot();
+            if s.events
+                .iter()
+                .any(|e| matches!(e, SimEvent::Explosion { element: Element::Fire, radius, .. } if *radius >= 2.5))
+            {
+                saw_explosion = true;
+            }
+            if s.floating_texts.iter().any(|t| t.text == "MAGMA BLAST!") {
+                saw_blast_text = true;
+            }
+        }
+        let s1 = w_prox.snapshot();
+        assert!(saw_explosion, "Magma Mine proximity must trigger Fire Explosion");
+        assert!(saw_blast_text, "Magma Mine detonation must emit MAGMA BLAST! floating text");
+        let dk_damaged = s1
+            .enemies
+            .iter()
+            .find(|e| e.id == dk_id)
+            .map(|e| e.hp < e.max_hp - 30.0)
+            .unwrap_or(true);
+        assert!(dk_damaged, "Magma Mine detonation must deal heavy Fire damage to nearby enemy");
+        let fire_tile = s1.map.overlays[m0.1.floor() as usize * s1.map.width as usize + m0.0.floor() as usize];
+        assert_eq!(fire_tile, TileOverlayKind::Fire, "Magma Mine detonation must paint Fire overlay");
+        let remaining_mines = s1
+            .props
+            .iter()
+            .filter(|p| p.kind == PropKind::ShieldMonolith && p.heat > 0.5)
+            .count();
+        assert!(remaining_mines < 3, "Detonated Magma Mine must be consumed");
+
+        // Part B: Direct Fireball hit detonates a Magma Mine early even with no enemies nearby
+        let mut w_fire = World::new_hub();
+        w_fire.debug_clear_enemies();
+        let p2 = w_fire.add_player("m2".into(), "Ignite".into(), RobeColor::Crimson, WizardHat::PointedHood);
+        w_fire.debug_teleport_player(p2, 10.0, 8.5);
+        push_and_cast(&mut w_fire, p2, &[Element::Shield, Element::Fire], (1.0, 0.0), CastMode::Forward);
+        w_fire.step(0.05);
+        let sf0 = w_fire.snapshot();
+        let target_mine = sf0
+            .props
+            .iter()
+            .find(|p| p.kind == PropKind::ShieldMonolith && p.heat > 0.5)
+            .expect("S+F must spawn Magma Mines");
+        let (mx, my) = (target_mine.x, target_mine.y);
+        w_fire.debug_teleport_player(p2, mx - 2.2, my);
+        push_and_cast(&mut w_fire, p2, &[Element::Fire], (1.0, 0.0), CastMode::Forward);
+
+        let mut detonated_by_fire = false;
+        for _ in 0..16 {
+            w_fire.step(0.05);
+            let s = w_fire.snapshot();
+            if s.floating_texts.iter().any(|t| t.text == "MAGMA BLAST!") {
+                detonated_by_fire = true;
+                break;
+            }
+        }
+        assert!(detonated_by_fire, "Fireball hitting a Magma Mine must detonate it");
+    }
+
+    #[test]
+    fn test_tesla_storm_turret_behavior_lock_zaps_chains_wet_and_expires() {
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        let pid = world.add_player("t1".into(), "Tesla".into(), RobeColor::Cobalt, WizardHat::SparkCrown);
+        world.debug_teleport_player(pid, 10.0, 8.5);
+
+        // Place a water tile under enemy 1 so it becomes Wet and triggers chain lightning to enemy 2!
+        world.debug_set_tile(14, 8, TileKind::Water);
+        let e1 = world.debug_spawn_enemy(EnemyKind::DreadKnight, 14.5, 8.5);
+        let e2 = world.debug_spawn_enemy(EnemyKind::DreadKnight, 17.2, 8.5);
+
+        // Cast S+Z Forward -> spawns Tesla Storm Turret (charge > 0.5)
+        push_and_cast(&mut world, pid, &[Element::Shield, Element::Shock], (1.0, 0.0), CastMode::Forward);
+        world.step(0.05);
+        let s0 = world.snapshot();
+        let turret0 = s0
+            .props
+            .iter()
+            .find(|p| p.kind == PropKind::ShieldMonolith && p.charge > 0.5)
+            .expect("S+Z Forward must spawn a charged Tesla Storm Turret");
+        let turret_id = turret0.id;
+        let angle0 = turret0.angle;
+
+        let mut saw_shock_beams = 0usize;
+        let mut angle_rotated = false;
+        for _ in 0..24 {
+            world.step(0.05);
+            let s = world.snapshot();
+            saw_shock_beams += s
+                .beams
+                .iter()
+                .filter(|b| b.kind == gaem_proto::ChannelKind::ShockBeam)
+                .count();
+            if let Some(t) = s.props.iter().find(|p| p.id == turret_id) {
+                if (t.angle - angle0).abs() > 0.1 {
+                    angle_rotated = true;
+                }
+            }
+        }
+        let s_mid = world.snapshot();
+        let e1_dmg = s_mid
+            .enemies
+            .iter()
+            .find(|e| e.id == e1)
+            .map(|e| e.hp < e.max_hp)
+            .unwrap_or(true);
+        let e2_dmg = s_mid
+            .enemies
+            .iter()
+            .find(|e| e.id == e2)
+            .map(|e| e.hp < e.max_hp)
+            .unwrap_or(true);
+        assert!(saw_shock_beams >= 2, "Tesla Storm Turret must emit ShockBeam arcs (saw {})", saw_shock_beams);
+        assert!(angle_rotated, "Tesla Storm Turret must rotate while active");
+        assert!(e1_dmg, "Tesla Storm Turret must zap primary enemy in range");
+        assert!(e2_dmg, "Tesla Storm Turret hitting a Wet foe must chain lightning to nearby enemy");
+
+        // Advance past turret TTL (~14s) and verify it expires cleanly
+        for _ in 0..290 {
+            world.step(0.05);
+        }
+        let s_end = world.snapshot();
+        assert!(
+            !s_end.props.iter().any(|p| p.id == turret_id),
+            "Tesla Storm Turret must expire cleanly after its TTL"
+        );
+    }
 }

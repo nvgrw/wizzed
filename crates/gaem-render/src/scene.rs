@@ -1,0 +1,2161 @@
+//! Pure CPU 3D scene builder (`FrameLists`) — 100% headless-testable without `wgpu`!
+//!
+//! Converts a `WorldSnapshot` + `ParticleSystem` into sorted GPU-ready instance lists
+//! (3D props, articulated 3D wizards/hats/boots/staves, 3D mobs/Lich/legs, planar water tiles,
+//! cutout & translucent billboards, raised 3D beams, and additive volumetric glow halos).
+
+use crate::atlas::SpriteId;
+use crate::lighting::{torch_flicker, wizard_magic_glow};
+use crate::mesh::WATER_Y;
+use crate::particles::{ParticleShape, ParticleSystem};
+use crate::pipelines::{
+    BillboardInstance, CharModel, GlowInstance, PropInstance, Water3DInstance, CHAR_MODEL_COUNT,
+};
+use crate::shaders::{FLAG_EMISSIVE, FLAG_FLAT_XZ, FLAG_SHADOW, FLAG_UNLIT};
+use gaem_proto::{
+    BeamSegment, ChannelKind, EnemyKind, EnemySnapshot, PlayerSnapshot, ProjectileKind, PropKind,
+    PropSnapshot, TileKind, TileOverlayKind, WizardHat, WorldSnapshot,
+};
+use glam::{Vec2, Vec3};
+use std::collections::HashMap;
+
+/// Reusable per-frame CPU instance lists & persistent animation state (zero per-frame heap churn!).
+pub struct FrameLists {
+    pub boulder_insts: Vec<PropInstance>,
+    pub cask_insts: Vec<PropInstance>,
+    pub brazier_insts: Vec<PropInstance>,
+    pub pillar_opaque_insts: Vec<PropInstance>,
+    pub pillar_alpha_insts: Vec<PropInstance>,
+    pub prism_insts: Vec<PropInstance>,
+    pub dome_insts: Vec<PropInstance>,
+    pub ice_cube_insts: Vec<PropInstance>,
+    pub char_insts: [Vec<PropInstance>; CHAR_MODEL_COUNT],
+    pub water_tiles: Vec<Water3DInstance>,
+    pub has_visible_water: bool,
+    pub bb_cutout: Vec<BillboardInstance>,
+    pub bb_blend: Vec<BillboardInstance>,
+    pub glow_insts: Vec<GlowInstance>,
+    pub tethers: Vec<(Vec3, Vec3)>,
+
+    // Persistent 3D animation state keyed by entity ID
+    pub boulder_rot: HashMap<u32, Vec3>,
+    pub player_yaw: HashMap<u32, f32>,
+    pub enemy_yaw: HashMap<u32, f32>,
+}
+
+impl Default for FrameLists {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameLists {
+    pub fn new() -> Self {
+        let char_caps = [8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96];
+        let char_insts = std::array::from_fn(|i| Vec::with_capacity(char_caps[i]));
+        Self {
+            boulder_insts: Vec::with_capacity(32),
+            cask_insts: Vec::with_capacity(32),
+            brazier_insts: Vec::with_capacity(64),
+            pillar_opaque_insts: Vec::with_capacity(32),
+            pillar_alpha_insts: Vec::with_capacity(32),
+            prism_insts: Vec::with_capacity(32),
+            dome_insts: Vec::with_capacity(16),
+            ice_cube_insts: Vec::with_capacity(16),
+            char_insts,
+            water_tiles: Vec::with_capacity(256),
+            has_visible_water: false,
+            bb_cutout: Vec::with_capacity(512),
+            bb_blend: Vec::with_capacity(2048),
+            glow_insts: Vec::with_capacity(256),
+            tethers: Vec::with_capacity(8),
+            boulder_rot: HashMap::with_capacity(32),
+            player_yaw: HashMap::with_capacity(8),
+            enemy_yaw: HashMap::with_capacity(64),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.boulder_insts.clear();
+        self.cask_insts.clear();
+        self.brazier_insts.clear();
+        self.pillar_opaque_insts.clear();
+        self.pillar_alpha_insts.clear();
+        self.prism_insts.clear();
+        self.dome_insts.clear();
+        self.ice_cube_insts.clear();
+        for insts in &mut self.char_insts {
+            insts.clear();
+        }
+        self.water_tiles.clear();
+        self.has_visible_water = false;
+        self.bb_cutout.clear();
+        self.bb_blend.clear();
+        self.glow_insts.clear();
+        self.tethers.clear();
+    }
+
+    /// Physically roll 3D boulders based on linear velocity `(vx, vy)`.
+    pub fn update_boulder_spins(&mut self, snap: &WorldSnapshot, dt: f32) {
+        if self.boulder_rot.len() > 64 {
+            self.boulder_rot.retain(|id, _| {
+                snap.props
+                    .iter()
+                    .any(|p| p.id == *id && p.kind == PropKind::StoneBoulder)
+            });
+        }
+        for prop in &snap.props {
+            if prop.kind == PropKind::StoneBoulder {
+                let entry = self.boulder_rot.entry(prop.id).or_insert_with(|| {
+                    Vec3::new(
+                        (prop.id as f32 * 1.3).rem_euclid(std::f32::consts::TAU),
+                        (prop.id as f32 * 2.1).rem_euclid(std::f32::consts::TAU),
+                        0.0,
+                    )
+                });
+                entry.x = (entry.x + prop.vy * dt / 0.45).rem_euclid(std::f32::consts::TAU);
+                entry.z = (entry.z - prop.vx * dt / 0.45).rem_euclid(std::f32::consts::TAU);
+            }
+        }
+    }
+
+    /// Build all 3D scene instances from `snap` and `particles`, gate reflection strength on
+    /// visible `TileKind::Water`, and sort translucent props & billboards back-to-front!
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_scene_3d(
+        &mut self,
+        snap: &WorldSnapshot,
+        particles: &ParticleSystem,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        focus_xz: Vec2,
+        t: f32,
+        dt: f32,
+    ) {
+        self.clear();
+
+        let map_w = snap.map.width as i32;
+        let map_h = snap.map.height as i32;
+        let cull_r = 17.0_f32;
+        let min_tx = ((focus_xz.x - cull_r).floor() as i32).max(0);
+        let max_tx = ((focus_xz.x + cull_r).ceil() as i32).min(map_w - 1);
+        let min_ty = ((focus_xz.y - cull_r).floor() as i32).max(0);
+        let max_ty = ((focus_xz.y + cull_r).ceil() as i32).min(map_h - 1);
+
+        let anim_fast = ((t * 7.0) as u32) & 1;
+        let anim_med = ((t * 4.5) as u32) & 1;
+
+        let is_plate_pressed = |tx: i32, ty: i32| -> bool {
+            let cx = tx as f32 + 0.5;
+            let cy = ty as f32 + 0.5;
+            snap.players
+                .iter()
+                .any(|p| p.alive && (p.x - cx).abs() < 0.58 && (p.y - cy).abs() < 0.58)
+                || snap.props.iter().any(|pr| {
+                    matches!(pr.kind, PropKind::StoneBoulder | PropKind::OilCask)
+                        && (pr.x - cx).abs() < 0.62
+                        && (pr.y - cy).abs() < 0.62
+                })
+                || snap
+                    .enemies
+                    .iter()
+                    .any(|e| e.hp > 0.0 && (e.x - cx).abs() < 0.58 && (e.y - cy).abs() < 0.58)
+        };
+
+        // 1. Dynamic tiles: Water planar reflection quads, PressurePlate caps, SummonCircle rings & floor alchemy overlays
+        if map_w > 0 && map_h > 0 && snap.map.tiles.len() == (map_w * map_h) as usize {
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    let idx = (ty * map_w + tx) as usize;
+                    let tile = snap.map.tiles[idx];
+                    if tile == TileKind::Void {
+                        continue;
+                    }
+                    let overlay = snap
+                        .map
+                        .overlays
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(TileOverlayKind::None);
+                    let fx = tx as f32;
+                    let fz = ty as f32;
+                    let cx = fx + 0.5;
+                    let cz = fz + 0.5;
+
+                    if tile == TileKind::Water {
+                        self.has_visible_water = true;
+                        let (mode, elec, oil, refl_str) = match overlay {
+                            TileOverlayKind::Ice => (2.0, 0.0, 0.0, 0.85),
+                            TileOverlayKind::Electrified => (0.0, 1.0, 0.0, 0.90),
+                            TileOverlayKind::Oil => (1.0, 0.0, 1.0, 0.85),
+                            _ => (0.0, 0.0, 0.0, 0.92),
+                        };
+                        self.water_tiles.push(Water3DInstance {
+                            pos_y_size: [fx, WATER_Y, fz, 1.0],
+                            uv_rect: SpriteId::Water.uv_rect(),
+                            state: [mode, elec, oil, refl_str],
+                        });
+                        self.push_tile_overlay_3d(cx, cz, WATER_Y + 0.02, tx, ty, overlay, anim_fast, anim_med, true);
+                        continue;
+                    }
+
+                    if tile == TileKind::PressurePlate {
+                        let pressed = is_plate_pressed(tx, ty);
+                        let sp = if pressed {
+                            SpriteId::PressurePlateDown
+                        } else {
+                            SpriteId::PressurePlateUp
+                        };
+                        self.bb_blend.push(make_flat_xz(
+                            cx,
+                            if pressed { 0.015 } else { 0.045 },
+                            cz,
+                            1.0,
+                            1.0,
+                            0.0,
+                            sp,
+                            [1.0; 4],
+                            false,
+                        ));
+                    } else if tile == TileKind::SummonCircle {
+                        let pulse = 0.55 + 0.45 * (t * 4.5).sin();
+                        let glow_a = (0.28 + snap.summon_progress * 0.55 + pulse * 0.15).min(0.95);
+                        self.bb_blend.push(make_flat_xz(
+                            cx,
+                            0.032,
+                            cz,
+                            1.25,
+                            1.25,
+                            t * 0.4,
+                            SpriteId::RingCircle,
+                            [0.78, 0.44, 1.0, glow_a],
+                            true,
+                        ));
+                        self.glow_insts.push(make_glow_pool(
+                            cx,
+                            0.038,
+                            cz,
+                            2.5 + snap.summon_progress * 0.9,
+                            [0.76, 0.42, 1.0, 0.24 + snap.summon_progress * 0.34 + pulse * 0.08],
+                            0.85,
+                        ));
+                        self.glow_insts.push(make_glow_halo(
+                            cx,
+                            0.48,
+                            cz,
+                            1.65,
+                            [0.92, 0.72, 1.0, 0.16 + snap.summon_progress * 0.24],
+                            0.35,
+                            0.0,
+                        ));
+                    }
+
+                    match overlay {
+                        TileOverlayKind::Ice => {
+                            self.water_tiles.push(Water3DInstance {
+                                pos_y_size: [fx, 0.012, fz, 1.0],
+                                uv_rect: SpriteId::OverlayIce.uv_rect(),
+                                state: [2.0, 0.0, 0.0, 0.62],
+                            });
+                        }
+                        TileOverlayKind::Oil => {
+                            self.water_tiles.push(Water3DInstance {
+                                pos_y_size: [fx, 0.012, fz, 1.0],
+                                uv_rect: SpriteId::OverlayOil.uv_rect(),
+                                state: [1.0, 0.0, 1.0, 0.56],
+                            });
+                        }
+                        TileOverlayKind::Electrified => {
+                            self.water_tiles.push(Water3DInstance {
+                                pos_y_size: [fx, 0.012, fz, 1.0],
+                                uv_rect: SpriteId::Floor0.uv_rect(),
+                                state: [1.0, 1.0, 0.0, 0.48],
+                            });
+                            self.push_tile_overlay_3d(cx, cz, 0.028, tx, ty, overlay, anim_fast, anim_med, false);
+                        }
+                        _ => {
+                            self.push_tile_overlay_3d(cx, cz, 0.025, tx, ty, overlay, anim_fast, anim_med, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 3D Props & interactive relics/altars
+        for prop in &snap.props {
+            self.push_prop_3d(prop, focus_xz, t, anim_fast);
+        }
+
+        // 3. True 3D Wizards + All 5 3D Hats + Articulated Boots/Staff + Self-Frozen 3D Ice Cubes
+        if self.player_yaw.len() > 32 {
+            self.player_yaw.retain(|id, _| snap.players.iter().any(|p| p.id == *id));
+        }
+        for player in &snap.players {
+            self.push_player_3d(player, focus_xz, t, dt);
+        }
+
+        // 4. True 3D Mobs + Articulated Legs + Colossal 3D Reliquary Lich Boss
+        if self.enemy_yaw.len() > 128 {
+            self.enemy_yaw.retain(|id, _| snap.enemies.iter().any(|e| e.id == *id));
+        }
+        for enemy in &snap.enemies {
+            self.push_enemy_3d(enemy, snap, focus_xz, t, dt);
+        }
+
+        // 5. Necromancer dark-emerald 3D raise tethers
+        for i in 0..self.tethers.len() {
+            let (p1, p2) = self.tethers[i];
+            push_beam_segment_3d(&mut self.bb_blend, p1, p2, 0.13, [0.32, 0.96, 0.54, 0.85]);
+        }
+
+        // 6. Rift Singularities
+        for sing in &snap.singularities {
+            if (sing.x - focus_xz.x).abs() > 18.0 || (sing.y - focus_xz.y).abs() > 18.0 {
+                continue;
+            }
+            let r = sing.radius.max(0.85);
+            let pulse = 1.0 + 0.08 * (t * 9.0).sin();
+            self.bb_blend.push(make_flat_xz(
+                sing.x,
+                0.05,
+                sing.y,
+                r * 2.0 * pulse,
+                r * 2.0 * pulse,
+                t * 1.4,
+                SpriteId::RingCircle,
+                [0.72, 0.34, 1.0, 0.78],
+                true,
+            ));
+            self.bb_blend.push(make_flat_xz(
+                sing.x,
+                0.08,
+                sing.y,
+                r * 1.5,
+                r * 1.5,
+                -t * 1.8,
+                SpriteId::SoftGlow,
+                [0.58, 0.20, 0.96, 0.85],
+                true,
+            ));
+            let core_d = (r * 0.72).max(0.60);
+            self.bb_blend.push(make_upright(
+                sing.x,
+                0.18,
+                sing.y,
+                core_d,
+                core_d,
+                SpriteId::SoftCircle,
+                [0.03, 0.02, 0.06, 0.98],
+                false,
+                true,
+                0.04,
+            ));
+            for k in 0..4 {
+                let ang = t * 4.2 + k as f32 * std::f32::consts::FRAC_PI_2;
+                let orbit = r * 0.64;
+                let sx = sing.x + ang.cos() * orbit;
+                let sz = sing.y + ang.sin() * orbit;
+                let sy = 0.35 + 0.16 * (t * 6.0 + k as f32).sin();
+                self.bb_blend.push(make_upright(
+                    sx,
+                    sy,
+                    sz,
+                    0.34,
+                    0.34,
+                    SpriteId::SparkStar,
+                    [0.92, 0.75, 1.0, 0.95],
+                    true,
+                    true,
+                    0.04,
+                ));
+            }
+            self.glow_insts.push(make_glow_halo(
+                sing.x,
+                0.52,
+                sing.y,
+                r * 2.5,
+                [0.72, 0.32, 1.0, 0.44],
+                0.25,
+                0.9,
+            ));
+        }
+
+        // 7. Raised 3D Channeled Beams (`Y = 0.56`)
+        for beam in &snap.beams {
+            self.push_beam_3d(beam, focus_xz, t);
+        }
+
+        // 8. 3D Projectiles & Meteor Shadows
+        for proj in &snap.projectiles {
+            if (proj.x - focus_xz.x).abs() > 18.0 || (proj.y - focus_xz.y).abs() > 18.0 {
+                continue;
+            }
+            let vel = Vec2::new(proj.vx, proj.vy);
+            let rot = if vel.length_squared() > 0.01 {
+                vel.y.atan2(vel.x)
+            } else {
+                0.0
+            };
+
+            match proj.kind {
+                ProjectileKind::MeteorShadow => {
+                    let d = (proj.radius * 2.0).max(1.8);
+                    let fall_frac = (proj.ttl / 0.85).clamp(0.0, 1.25);
+                    let progress = (1.0 - (proj.ttl / 0.85).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let pulse = 0.75 + 0.25 * (t * 18.0).sin();
+
+                    let sh_d = d * (0.45 + 0.55 * progress);
+                    self.bb_blend.push(make_shadow(proj.x, proj.y, sh_d, sh_d * 0.82, 0.78));
+                    self.bb_blend.push(make_flat_xz(
+                        proj.x,
+                        0.036,
+                        proj.y,
+                        d,
+                        d,
+                        t * 2.4,
+                        SpriteId::RingCircle,
+                        [1.0, 0.34, 0.14, 0.92 * pulse],
+                        true,
+                    ));
+                    let inner_d = (d * (1.0 - progress * 0.72)).max(0.45);
+                    self.bb_blend.push(make_flat_xz(
+                        proj.x,
+                        0.042,
+                        proj.y,
+                        inner_d,
+                        inner_d,
+                        -t * 3.6,
+                        SpriteId::RingCircle,
+                        [1.0, 0.88, 0.32, 0.95],
+                        true,
+                    ));
+                    self.glow_insts.push(make_glow_pool(
+                        proj.x,
+                        0.04,
+                        proj.y,
+                        d * 1.4,
+                        [1.0, 0.38, 0.12, 0.34 + 0.36 * progress],
+                        0.85,
+                    ));
+
+                    let meteor_y = fall_frac * 11.5;
+                    self.boulder_insts.push(PropInstance {
+                        pos_scale: [proj.x, meteor_y + 0.68, proj.y, 1.65],
+                        rot_emissive: [t * 7.2, t * 5.4, t * 4.1, 0.94],
+                        tint: [1.0, 0.44, 0.16, 1.0],
+                        scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                    });
+                    self.glow_insts.push(make_glow_torch(
+                        proj.x,
+                        meteor_y + 0.70,
+                        proj.y,
+                        3.8,
+                        [1.0, 0.56, 0.16, 0.88],
+                    ));
+                    self.glow_insts.push(make_glow_torch(
+                        proj.x,
+                        meteor_y + 1.85,
+                        proj.y,
+                        2.6,
+                        [1.0, 0.38, 0.12, 0.56],
+                    ));
+                }
+                ProjectileKind::Icicle | ProjectileKind::StormShard | ProjectileKind::GlassShard => {
+                    let (sp, size) = match proj.kind {
+                        ProjectileKind::Icicle => (SpriteId::ProjIcicle, 0.92),
+                        ProjectileKind::StormShard => (SpriteId::ProjStormShard, 0.94),
+                        ProjectileKind::GlassShard => (SpriteId::ProjGlassShard, 0.76),
+                        _ => unreachable!(),
+                    };
+                    self.bb_blend.push(make_flat_xz(
+                        proj.x,
+                        0.52,
+                        proj.y,
+                        size,
+                        size,
+                        rot,
+                        sp,
+                        [1.0; 4],
+                        true,
+                    ));
+                    if proj.kind == ProjectileKind::StormShard {
+                        let tail = Vec3::new(proj.x - proj.vx * 0.11, 0.52, proj.y - proj.vy * 0.11);
+                        let head = Vec3::new(proj.x, 0.52, proj.y);
+                        push_beam_segment_3d(&mut self.bb_blend, tail, head, 0.22, [0.42, 0.94, 1.0, 0.72]);
+                        push_beam_segment_3d(&mut self.bb_blend, tail, head, 0.09, [1.0, 0.96, 0.48, 0.95]);
+                        self.glow_insts.push(make_glow_halo(
+                            proj.x,
+                            0.55,
+                            proj.y,
+                            1.75,
+                            [1.0, 0.94, 0.38, 0.58],
+                            0.85,
+                            0.3,
+                        ));
+                    } else if proj.kind == ProjectileKind::Icicle {
+                        let tail = Vec3::new(proj.x - proj.vx * 0.08, 0.52, proj.y - proj.vy * 0.08);
+                        let head = Vec3::new(proj.x, 0.52, proj.y);
+                        push_beam_segment_3d(&mut self.bb_blend, tail, head, 0.16, [0.52, 0.96, 1.0, 0.58]);
+                        self.glow_insts.push(make_glow_halo(
+                            proj.x,
+                            0.55,
+                            proj.y,
+                            1.30,
+                            [0.42, 0.94, 1.0, 0.42],
+                            0.65,
+                            0.1,
+                        ));
+                    }
+                }
+                ProjectileKind::SteamOrb => {
+                    let puff_s = (proj.radius * 2.3).max(1.05);
+                    let sp0 = if ((t * 6.0) as u32) & 1 == 0 {
+                        SpriteId::OverlaySteam0
+                    } else {
+                        SpriteId::OverlaySteam1
+                    };
+                    self.bb_blend.push(make_upright(
+                        proj.x,
+                        0.12,
+                        proj.y,
+                        puff_s,
+                        puff_s,
+                        sp0,
+                        [0.92, 0.98, 1.0, 0.86],
+                        false,
+                        false,
+                        0.06,
+                    ));
+                    self.bb_blend.push(make_upright(
+                        proj.x - proj.vx * 0.06,
+                        0.22,
+                        proj.y - proj.vy * 0.06,
+                        puff_s * 0.82,
+                        puff_s * 0.82,
+                        SpriteId::SoftCircle,
+                        [0.84, 0.95, 1.0, 0.58],
+                        true,
+                        true,
+                        0.04,
+                    ));
+                    self.glow_insts.push(make_glow_halo(
+                        proj.x,
+                        0.58,
+                        proj.y,
+                        1.85,
+                        [0.72, 0.94, 1.0, 0.34],
+                        0.35,
+                        0.0,
+                    ));
+                }
+                _ => {
+                    let (sp, size) = match proj.kind {
+                        ProjectileKind::Fireball => {
+                            (SpriteId::ProjFireball, (proj.radius * 2.1).clamp(0.84, 1.35))
+                        }
+                        ProjectileKind::OilPot => (SpriteId::ProjOilPot, 0.72),
+                        ProjectileKind::LichOrb => (SpriteId::ProjLichOrb, 0.94),
+                        _ => unreachable!(),
+                    };
+                    self.bb_cutout.push(make_upright(
+                        proj.x,
+                        0.22,
+                        proj.y,
+                        size,
+                        size,
+                        sp,
+                        [1.0; 4],
+                        true,
+                        false,
+                        0.20,
+                    ));
+                    match proj.kind {
+                        ProjectileKind::Fireball => {
+                            let wake = Vec3::new(proj.x - proj.vx * 0.07, 0.56, proj.y - proj.vy * 0.07);
+                            self.bb_blend.push(make_upright(
+                                wake.x,
+                                0.24,
+                                wake.z,
+                                size * 0.88,
+                                size * 0.88,
+                                SpriteId::OverlayFire0,
+                                [1.0, 0.78, 0.30, 0.78],
+                                true,
+                                true,
+                                0.06,
+                            ));
+                            self.glow_insts.push(make_glow_torch(
+                                proj.x,
+                                0.62,
+                                proj.y,
+                                2.25 * (size / 0.86),
+                                [1.0, 0.50, 0.14, 0.68],
+                            ));
+                        }
+                        ProjectileKind::LichOrb => {
+                            self.glow_insts.push(make_glow_halo(
+                                proj.x,
+                                0.65,
+                                proj.y,
+                                1.95,
+                                [0.36, 0.98, 0.62, 0.58],
+                                0.75,
+                                0.45,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 8b. Expanding 3D Shockwave Rings & Sky-Light Pillars (from SimEvents!)
+        for sw in &particles.shockwaves {
+            if (sw.x - focus_xz.x).abs() > 20.0 || (sw.z - focus_xz.y).abs() > 20.0 {
+                continue;
+            }
+            let frac = (sw.age / sw.lifetime).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - frac).powi(3);
+            let r = (sw.max_radius * ease).max(0.25);
+            let alpha = (1.0 - frac).powi(2);
+            self.bb_blend.push(make_flat_xz(
+                sw.x,
+                0.046,
+                sw.z,
+                r * 2.0,
+                r * 2.0,
+                frac * 1.6,
+                SpriteId::RingCircle,
+                [sw.color[0], sw.color[1], sw.color[2], alpha * 0.95],
+                true,
+            ));
+            self.glow_insts.push(make_glow_pool(
+                sw.x,
+                0.042,
+                sw.z,
+                r * 2.5,
+                [sw.color[0], sw.color[1], sw.color[2], alpha * 0.48],
+                0.92,
+            ));
+        }
+
+        for pil in &particles.pillars {
+            if (pil.x - focus_xz.x).abs() > 20.0 || (pil.z - focus_xz.y).abs() > 20.0 {
+                continue;
+            }
+            let frac = (pil.age / pil.lifetime).clamp(0.0, 1.0);
+            let alpha = (1.0 - frac).powf(1.35);
+            let w = pil.radius * (1.18 - 0.52 * frac);
+            self.bb_blend.push(make_upright(
+                pil.x,
+                0.0,
+                pil.z,
+                w * 1.4,
+                pil.height,
+                SpriteId::WhitePixel,
+                [pil.color[0], pil.color[1], pil.color[2], alpha * 0.46],
+                true,
+                true,
+                0.02,
+            ));
+            self.bb_blend.push(make_upright(
+                pil.x,
+                0.0,
+                pil.z + 0.02,
+                w * 0.52,
+                pil.height,
+                SpriteId::WhitePixel,
+                [
+                    (pil.color[0] * 0.4 + 0.6).min(1.0),
+                    (pil.color[1] * 0.4 + 0.6).min(1.0),
+                    (pil.color[2] * 0.4 + 0.6).min(1.0),
+                    alpha * 0.88,
+                ],
+                true,
+                true,
+                0.02,
+            ));
+            self.glow_insts.push(make_glow_pool(
+                pil.x,
+                0.045,
+                pil.z,
+                w * 3.4,
+                [pil.color[0], pil.color[1], pil.color[2], alpha * 0.65],
+                0.75,
+            ));
+            for &hy in &[0.7_f32, 2.5, 4.8] {
+                self.glow_insts.push(make_glow_halo(
+                    pil.x,
+                    hy,
+                    pil.z,
+                    w * 2.4,
+                    [pil.color[0], pil.color[1], pil.color[2], alpha * 0.50],
+                    0.80,
+                    0.0,
+                ));
+            }
+        }
+
+        // 9. True 3D Pixel Particles
+        for p in &particles.particles {
+            if (p.pos.x - focus_xz.x).abs() > 17.0 || (p.pos.z - focus_xz.y).abs() > 17.0 {
+                continue;
+            }
+            let frac = (p.age / p.lifetime).clamp(0.0, 1.0);
+            let r = p.color[0] + (p.end_color[0] - p.color[0]) * frac;
+            let g = p.color[1] + (p.end_color[1] - p.color[1]) * frac;
+            let b = p.color[2] + (p.end_color[2] - p.color[2]) * frac;
+            let a = (1.0 - frac * frac).clamp(0.0, 1.0);
+            let sp = match p.shape {
+                ParticleShape::Pixel => SpriteId::WhitePixel,
+                ParticleShape::Spark => SpriteId::SparkStar,
+                ParticleShape::Circle => SpriteId::SoftCircle,
+            };
+            self.bb_blend.push(make_upright(
+                p.pos.x,
+                (p.pos.y - p.size * 0.5).max(0.02),
+                p.pos.z,
+                p.size,
+                p.size,
+                sp,
+                [r, g, b, a],
+                p.emissive,
+                p.emissive,
+                0.04,
+            ));
+        }
+
+        // Gate Pass-1 reflection strictly on at least one `TileKind::Water` tile in visible frustum!
+        if !self.has_visible_water {
+            for wt in &mut self.water_tiles {
+                wt.state[3] = 0.0;
+            }
+        }
+
+        // Sort translucent props & layered translucent billboards back-to-front by camera depth!
+        self.sort_translucents(cam_pos, cam_fwd);
+    }
+
+    pub fn sort_translucents(&mut self, cam_pos: Vec3, cam_fwd: Vec3) {
+        let depth_of = |p: [f32; 3]| -> f32 {
+            (p[0] - cam_pos.x) * cam_fwd.x
+                + (p[1] - cam_pos.y) * cam_fwd.y
+                + (p[2] - cam_pos.z) * cam_fwd.z
+        };
+        let sort_props_b2f = |list: &mut Vec<PropInstance>| {
+            if list.len() > 1 {
+                list.sort_unstable_by(|a, b| {
+                    let da = depth_of([a.pos_scale[0], a.pos_scale[1], a.pos_scale[2]]);
+                    let db = depth_of([b.pos_scale[0], b.pos_scale[1], b.pos_scale[2]]);
+                    db.total_cmp(&da)
+                });
+            }
+        };
+        sort_props_b2f(&mut self.prism_insts);
+        sort_props_b2f(&mut self.pillar_alpha_insts);
+        sort_props_b2f(&mut self.ice_cube_insts);
+        sort_props_b2f(&mut self.dome_insts);
+        if self.bb_blend.len() > 1 {
+            let bb_layer = |b: &BillboardInstance| -> u8 {
+                let flags = (b.size_flip[3] + 0.5) as u32;
+                if (flags & 16) != 0 {
+                    0 // ground contact shadows first
+                } else if (flags & 4) != 0 && b.pos_rot[1] <= 0.08 {
+                    1 // flat ground decals & rings second
+                } else {
+                    2 // upright flames, raised 3D beams & 3D particles sorted back-to-front
+                }
+            };
+            self.bb_blend.sort_unstable_by(|a, b| {
+                let la = bb_layer(a);
+                let lb = bb_layer(b);
+                la.cmp(&lb).then_with(|| {
+                    let da = depth_of([a.pos_rot[0], a.pos_rot[1], a.pos_rot[2]]);
+                    let db = depth_of([b.pos_rot[0], b.pos_rot[1], b.pos_rot[2]]);
+                    db.total_cmp(&da)
+                })
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_tile_overlay_3d(
+        &mut self,
+        cx: f32,
+        cz: f32,
+        y: f32,
+        tx: i32,
+        ty: i32,
+        overlay: TileOverlayKind,
+        anim_fast: u32,
+        anim_med: u32,
+        on_water: bool,
+    ) {
+        match overlay {
+            TileOverlayKind::Ice => {
+                if on_water {
+                    self.bb_blend.push(make_flat_xz(
+                        cx,
+                        y,
+                        cz,
+                        1.0,
+                        1.0,
+                        0.0,
+                        SpriteId::OverlayIce,
+                        [1.0, 1.0, 1.0, 0.65],
+                        false,
+                    ));
+                }
+            }
+            TileOverlayKind::Oil => {
+                if on_water {
+                    self.bb_blend.push(make_flat_xz(
+                        cx,
+                        y,
+                        cz,
+                        1.0,
+                        1.0,
+                        0.0,
+                        SpriteId::OverlayOil,
+                        [1.0, 1.0, 1.0, 0.78],
+                        false,
+                    ));
+                }
+            }
+            TileOverlayKind::Electrified => {
+                let esp = if anim_fast == 0 {
+                    SpriteId::OverlayElectric0
+                } else {
+                    SpriteId::OverlayElectric1
+                };
+                self.bb_blend.push(make_flat_xz(
+                    cx,
+                    y,
+                    cz,
+                    1.0,
+                    1.0,
+                    0.0,
+                    esp,
+                    [1.0, 1.0, 1.0, 0.92],
+                    true,
+                ));
+            }
+            TileOverlayKind::Fire => {
+                let fsp = if (anim_fast ^ ((tx + ty) as u32 & 1)) == 0 {
+                    SpriteId::OverlayFire0
+                } else {
+                    SpriteId::OverlayFire1
+                };
+                self.bb_blend.push(make_flat_xz(
+                    cx,
+                    y,
+                    cz,
+                    1.0,
+                    1.0,
+                    0.0,
+                    fsp,
+                    [1.0, 1.0, 1.0, 0.88],
+                    true,
+                ));
+                self.bb_blend.push(make_upright(
+                    cx,
+                    y,
+                    cz,
+                    0.82,
+                    0.72,
+                    fsp,
+                    [1.0, 0.92, 0.78, 0.82],
+                    true,
+                    true,
+                    0.08,
+                ));
+            }
+            TileOverlayKind::Steam => {
+                let ssp = if anim_med == 0 {
+                    SpriteId::OverlaySteam0
+                } else {
+                    SpriteId::OverlaySteam1
+                };
+                self.bb_blend.push(make_upright(
+                    cx,
+                    y + 0.08,
+                    cz,
+                    1.05,
+                    0.95,
+                    ssp,
+                    [0.92, 0.96, 1.0, 0.65],
+                    false,
+                    false,
+                    0.06,
+                ));
+            }
+            TileOverlayKind::GlassShards => {
+                self.bb_blend.push(make_flat_xz(
+                    cx,
+                    y,
+                    cz,
+                    1.0,
+                    1.0,
+                    0.0,
+                    SpriteId::OverlayGlassShards,
+                    [1.0, 1.0, 1.0, 0.92],
+                    true,
+                ));
+            }
+            TileOverlayKind::None => {}
+        }
+    }
+
+    fn push_prop_3d(&mut self, prop: &PropSnapshot, focus_xz: Vec2, t: f32, anim_fast: u32) {
+        let cull = 18.0 + prop.radius;
+        if (prop.x - focus_xz.x).abs() > cull || (prop.y - focus_xz.y).abs() > cull {
+            return;
+        }
+
+        match prop.kind {
+            PropKind::StoneBoulder => {
+                let rot = self.boulder_rot.get(&prop.id).copied().unwrap_or(Vec3::ZERO);
+                let rad_scale = (prop.radius / 0.45).clamp(0.75, 1.5);
+                self.bb_blend.push(make_shadow(
+                    prop.x,
+                    prop.y,
+                    1.08 * rad_scale,
+                    0.96 * rad_scale,
+                    0.82,
+                ));
+                self.boulder_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.45 * rad_scale, prop.y, rad_scale],
+                    rot_emissive: [rot.x, rot.y, rot.z, 0.0],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                });
+            }
+            PropKind::OilCask => {
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.88, 0.78, 0.78));
+                self.cask_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [0.0, (prop.id as f32) * 0.7, 0.0, 0.0],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                });
+            }
+            PropKind::GlassPrism => {
+                let bob = (t * 3.2 + prop.id as f32).sin() * 0.08;
+                let spin = t * 1.35 + prop.id as f32 * 0.9;
+                let glow = if prop.charge > 0.1 {
+                    0.72 + 0.25 * (t * 10.0).sin()
+                } else {
+                    0.35
+                };
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.72, 0.62, 0.62));
+                self.prism_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.62 + bob, prop.y, 1.05],
+                    rot_emissive: [0.14, spin, 0.0, glow],
+                    tint: [0.82, 0.98, 1.0, 0.84],
+                    scale_xyz: [1.0, 1.15, 1.0, 0.0],
+                });
+                self.glow_insts.push(make_glow_halo(
+                    prop.x,
+                    0.66 + bob,
+                    prop.y,
+                    1.65 + prop.charge.clamp(0.0, 1.5) * 0.75,
+                    [0.42, 0.94, 1.0, 0.28 + prop.charge.clamp(0.0, 1.5) * 0.26],
+                    0.60,
+                    0.45,
+                ));
+            }
+            PropKind::ShieldMonolith => {
+                if prop.heat > 0.5 {
+                    let pulse = 0.82 + 0.18 * (t * 10.0 + prop.id as f32).sin();
+                    self.bb_blend.push(make_shadow(prop.x, prop.y, 0.82, 0.68, 0.82));
+                    self.bb_blend.push(make_flat_xz(
+                        prop.x,
+                        0.036,
+                        prop.y,
+                        2.35,
+                        2.35,
+                        t * 1.8,
+                        SpriteId::RingCircle,
+                        [1.0, 0.36, 0.12, 0.76 * pulse],
+                        true,
+                    ));
+                    self.pillar_opaque_insts.push(PropInstance {
+                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                        rot_emissive: [0.0, (prop.id as f32) * 0.7 + t * 0.8, 0.0, 0.95],
+                        tint: [1.0, 0.38, 0.12, 1.0],
+                        scale_xyz: [0.90, 0.62 * (0.94 + 0.08 * pulse), 0.90, 0.0],
+                    });
+                    self.glow_insts.push(make_glow_torch(
+                        prop.x,
+                        0.55,
+                        prop.y,
+                        2.1 * pulse,
+                        [1.0, 0.44, 0.12, 0.62 * pulse],
+                    ));
+                    self.glow_insts.push(make_glow_pool(
+                        prop.x,
+                        0.038,
+                        prop.y,
+                        2.6,
+                        [1.0, 0.36, 0.10, 0.32 * pulse],
+                        0.8,
+                    ));
+                } else if prop.charge > 0.5 {
+                    let bob = 0.28 + 0.10 * (t * 4.8 + prop.id as f32).sin();
+                    let pulse = 0.84 + 0.16 * (t * 14.0).sin();
+                    self.bb_blend.push(make_shadow(prop.x, prop.y, 0.84, 0.68, 0.74));
+                    self.bb_blend.push(make_flat_xz(
+                        prop.x,
+                        0.038,
+                        prop.y,
+                        1.75,
+                        1.75,
+                        -t * 2.4,
+                        SpriteId::RingCircle,
+                        [0.44, 0.94, 1.0, 0.82 * pulse],
+                        true,
+                    ));
+                    self.pillar_opaque_insts.push(PropInstance {
+                        pos_scale: [prop.x, bob, prop.y, 0.92],
+                        rot_emissive: [0.0, t * 3.8 + prop.id as f32, 0.0, 0.96],
+                        tint: [0.46, 0.94, 1.0, 1.0],
+                        scale_xyz: [0.85, 0.95, 0.85, 0.0],
+                    });
+                    self.bb_blend.push(make_upright(
+                        prop.x,
+                        bob + 1.05,
+                        prop.y,
+                        0.64 * pulse,
+                        0.64 * pulse,
+                        SpriteId::SparkStar,
+                        [1.0, 0.96, 0.42, 0.96],
+                        true,
+                        true,
+                        0.04,
+                    ));
+                    self.glow_insts.push(make_glow_halo(
+                        prop.x,
+                        bob + 0.88,
+                        prop.y,
+                        2.35,
+                        [0.44, 0.94, 1.0, 0.58 * pulse],
+                        0.85,
+                        0.55,
+                    ));
+                } else {
+                    self.bb_blend.push(make_shadow(prop.x, prop.y, 0.94, 0.84, 0.80));
+                    self.pillar_opaque_insts.push(PropInstance {
+                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                        rot_emissive: [0.0, (prop.id as f32) * 0.5, 0.0, 0.45],
+                        tint: [0.76, 0.46, 1.0, 1.0],
+                        scale_xyz: [1.0, 1.05, 1.0, 0.0],
+                    });
+                    self.glow_insts.push(make_glow_halo(
+                        prop.x,
+                        0.95,
+                        prop.y,
+                        1.65,
+                        [0.78, 0.42, 1.0, 0.28],
+                        0.45,
+                        0.3,
+                    ));
+                }
+            }
+            PropKind::IceWall => {
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.94, 0.82, 0.68));
+                self.pillar_alpha_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [0.0, (prop.id as f32) * 0.8, 0.0, 0.35],
+                    tint: [0.58, 0.94, 1.0, 0.76],
+                    scale_xyz: [1.05, 0.95, 1.05, 0.0],
+                });
+            }
+            PropKind::Torch => {
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.68, 0.58, 0.76));
+                self.brazier_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [0.0, 0.0, 0.0, 0.15],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                });
+                let fsp = if (anim_fast ^ (prop.id & 1)) == 0 {
+                    SpriteId::OverlayFire0
+                } else {
+                    SpriteId::OverlayFire1
+                };
+                let flicker = torch_flicker(t, prop.id);
+                let pulse = 0.92 + 0.14 * flicker;
+                self.bb_blend.push(make_upright(
+                    prop.x,
+                    0.60,
+                    prop.y,
+                    0.50 * pulse,
+                    0.58 * pulse,
+                    fsp,
+                    [1.0, 0.88, 0.56, 0.96],
+                    true,
+                    true,
+                    0.08,
+                ));
+                self.glow_insts.push(make_glow_torch(
+                    prop.x,
+                    0.92,
+                    prop.y,
+                    2.15 * (0.94 + 0.08 * flicker),
+                    [1.0, 0.56, 0.16, 0.46 + 0.08 * flicker],
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    prop.x,
+                    0.028,
+                    prop.y,
+                    3.6 * (0.95 + 0.06 * flicker),
+                    [1.0, 0.48, 0.14, 0.22 + 0.04 * flicker],
+                    0.0,
+                ));
+            }
+            PropKind::ShieldDome => {
+                let r = prop.radius.max(1.0);
+                let pulse = 0.88 + 0.12 * (t * 6.0).sin();
+                let is_tesla = prop.charge > 0.5;
+                let ring_col = if is_tesla {
+                    [0.44, 0.94, 1.0, 0.94 * pulse]
+                } else {
+                    [0.86, 0.56, 1.0, 0.90 * pulse]
+                };
+                self.bb_blend.push(make_flat_xz(
+                    prop.x,
+                    0.035,
+                    prop.y,
+                    r * 2.04,
+                    r * 2.04,
+                    t * if is_tesla { 2.0 } else { 0.6 },
+                    SpriteId::RingCircle,
+                    ring_col,
+                    true,
+                ));
+                self.dome_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [
+                        0.0,
+                        t * if is_tesla { 1.6 } else { 0.4 },
+                        0.0,
+                        if is_tesla { 0.95 } else { 0.85 },
+                    ],
+                    tint: if is_tesla {
+                        [0.42, 0.92, 1.0, 0.34 * pulse]
+                    } else {
+                        [0.72, 0.36, 1.0, 0.34 * pulse]
+                    },
+                    scale_xyz: [r, r * 0.78, r, 0.0],
+                });
+                if is_tesla {
+                    let bob = 0.65 + 0.12 * (t * 5.0 + prop.id as f32).sin();
+                    self.prism_insts.push(PropInstance {
+                        pos_scale: [prop.x, bob, prop.y, 1.15],
+                        rot_emissive: [0.18, t * 4.2, 0.0, 0.98],
+                        tint: [1.0, 0.96, 0.42, 0.92],
+                        scale_xyz: [1.0, 1.35, 1.0, 0.0],
+                    });
+                    self.glow_insts.push(make_glow_halo(
+                        prop.x,
+                        bob,
+                        prop.y,
+                        2.5,
+                        [0.44, 0.94, 1.0, 0.62 * pulse],
+                        0.88,
+                        0.60,
+                    ));
+                }
+                self.glow_insts.push(make_glow_pool(
+                    prop.x,
+                    0.038,
+                    prop.y,
+                    r * 2.6,
+                    if is_tesla {
+                        [0.42, 0.94, 1.0, 0.34 * pulse]
+                    } else {
+                        [0.76, 0.38, 1.0, 0.26 * pulse]
+                    },
+                    0.75,
+                ));
+            }
+            PropKind::MoltenBell => {
+                let r = prop.radius.max(1.0);
+                let heat = prop.heat.clamp(0.2, 1.5);
+                let pulse = 0.84 + 0.16 * (t * (8.0 + heat * 6.0)).sin();
+                self.bb_blend.push(make_flat_xz(
+                    prop.x,
+                    0.035,
+                    prop.y,
+                    r * 2.05,
+                    r * 2.05,
+                    -t * 0.8,
+                    SpriteId::RingCircle,
+                    [1.0, 0.78, 0.24, 0.92 * pulse],
+                    true,
+                ));
+                self.dome_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [0.0, -t * 0.5, 0.0, 0.95],
+                    tint: [1.0, 0.48, 0.14, 0.42 * pulse],
+                    scale_xyz: [r, r * 0.86, r, 0.0],
+                });
+                self.bb_cutout.push(make_upright(
+                    prop.x,
+                    0.0,
+                    prop.y,
+                    1.05,
+                    1.05,
+                    SpriteId::PropMoltenBell,
+                    [1.0, 0.96, 0.88, 1.0],
+                    true,
+                    false,
+                    0.25,
+                ));
+                self.glow_insts.push(make_glow_torch(
+                    prop.x,
+                    0.75,
+                    prop.y,
+                    r * 2.5,
+                    [1.0, 0.50, 0.14, 0.52 * pulse],
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    prop.x,
+                    0.038,
+                    prop.y,
+                    r * 3.1,
+                    [1.0, 0.44, 0.10, 0.30 * pulse],
+                    0.45,
+                ));
+            }
+            PropKind::BonePile => {
+                self.bb_cutout.push(make_upright(
+                    prop.x,
+                    0.0,
+                    prop.y,
+                    0.95,
+                    0.95,
+                    SpriteId::PropBonePile,
+                    [1.0; 4],
+                    false,
+                    false,
+                    0.25,
+                ));
+            }
+            PropKind::RelicPickup => {
+                let bob = 0.16 + (t * 4.0 + prop.id as f32).sin() * 0.10;
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.70, 0.56, 0.65));
+                self.bb_blend.push(make_flat_xz(
+                    prop.x,
+                    0.03,
+                    prop.y,
+                    1.15,
+                    1.15,
+                    t * 1.2,
+                    SpriteId::SoftGlow,
+                    [1.0, 0.84, 0.36, 0.45],
+                    true,
+                ));
+                self.bb_cutout.push(make_upright(
+                    prop.x,
+                    bob,
+                    prop.y,
+                    0.95,
+                    0.95,
+                    SpriteId::PropRelicPickup,
+                    [1.0; 4],
+                    true,
+                    false,
+                    0.25,
+                ));
+                self.glow_insts.push(make_glow_halo(
+                    prop.x,
+                    bob + 0.45,
+                    prop.y,
+                    1.75,
+                    [1.0, 0.84, 0.34, 0.42],
+                    0.65,
+                    0.45,
+                ));
+            }
+            PropKind::CursedAltarProp => {
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.96, 0.80, 0.80));
+                self.bb_cutout.push(make_upright(
+                    prop.x,
+                    0.0,
+                    prop.y,
+                    1.12,
+                    1.12,
+                    SpriteId::PropCursedAltar,
+                    [1.0; 4],
+                    false,
+                    false,
+                    0.25,
+                ));
+            }
+        }
+    }
+
+    fn push_player_3d(&mut self, p: &PlayerSnapshot, focus_xz: Vec2, t: f32, dt: f32) {
+        if (p.x - focus_xz.x).abs() > 19.0 || (p.y - focus_xz.y).abs() > 19.0 {
+            return;
+        }
+
+        let aim_len_sq = p.aim_x * p.aim_x + p.aim_y * p.aim_y;
+        let vel_len_sq = p.vx * p.vx + p.vy * p.vy;
+        let target_yaw = if aim_len_sq > 0.02 {
+            p.aim_x.atan2(p.aim_y)
+        } else if vel_len_sq > 0.04 {
+            p.vx.atan2(p.vy)
+        } else if p.facing_left {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            std::f32::consts::FRAC_PI_2
+        };
+        let yaw_alpha = 1.0 - (-20.0 * dt).exp();
+        let yaw = match self.player_yaw.get_mut(&p.id) {
+            Some(cur) => {
+                *cur = lerp_angle(*cur, target_yaw, yaw_alpha);
+                *cur
+            }
+            None => {
+                self.player_yaw.insert(p.id, target_yaw);
+                target_yaw
+            }
+        };
+
+        let (pri_u8, _) = p.robe.palette();
+        let mut status_mul = [1.0_f32, 1.0, 1.0];
+        if p.status_frozen > 0.05 {
+            status_mul = [0.68, 0.94, 1.0];
+        } else if p.status_burn > 0.05 {
+            status_mul = [1.0, 0.74, 0.54];
+        } else if p.status_wet > 0.05 {
+            status_mul = [0.78, 0.90, 1.0];
+        }
+        let robe_tint = [
+            (pri_u8[0] as f32 / 255.0) * status_mul[0],
+            (pri_u8[1] as f32 / 255.0) * status_mul[1],
+            (pri_u8[2] as f32 / 255.0) * status_mul[2],
+            1.0,
+        ];
+        let detail_tint = [status_mul[0], status_mul[1], status_mul[2], 1.0];
+        let hit_flash = p.hit_flash.clamp(0.0, 1.0);
+
+        let moving = p.alive && p.self_frozen <= 0.05 && vel_len_sq > 0.06;
+        let stride_phase = t * 11.0 + p.id as f32 * 1.7;
+        let stride_s = if moving { stride_phase.sin() } else { 0.0 };
+        let stride_bob = if moving {
+            (2.0 * stride_phase).sin().abs() * 0.042
+        } else {
+            0.0
+        };
+        let pitch_x = if !p.alive {
+            std::f32::consts::FRAC_PI_2
+        } else if hit_flash > 0.05 {
+            -0.14 * hit_flash
+        } else if p.channeling.is_some() {
+            0.08
+        } else if moving {
+            0.10
+        } else {
+            0.0
+        };
+        let base_y = if !p.alive { 0.16 } else { stride_bob };
+
+        let fwd_x = yaw.sin();
+        let fwd_z = yaw.cos();
+        let left_x = yaw.cos();
+        let left_z = -yaw.sin();
+
+        self.bb_blend.push(make_shadow(
+            p.x,
+            p.y,
+            if p.alive { 0.80 } else { 1.05 },
+            if p.alive { 0.62 } else { 0.85 },
+            0.88,
+        ));
+
+        if let Some(ward_el) = p.ward_element {
+            let [wr, wg, wb] = ward_el.rgb();
+            let pulse = 0.75 + 0.25 * (t * 8.0).sin();
+            self.bb_blend.push(make_flat_xz(
+                p.x,
+                0.04,
+                p.y,
+                1.35,
+                1.35,
+                t * 1.4,
+                SpriteId::RingCircle,
+                [
+                    wr as f32 / 255.0,
+                    wg as f32 / 255.0,
+                    wb as f32 / 255.0,
+                    0.78 * pulse,
+                ],
+                true,
+            ));
+        }
+
+        let (hat_model, hat_uses_robe, hat_emissive) = match p.hat {
+            WizardHat::PointedHood => (CharModel::HatPointedHood, true, 0.0),
+            WizardHat::TinBucket => (CharModel::HatTinBucket, false, 0.0),
+            WizardHat::SparkCrown => (CharModel::HatSparkCrown, false, 0.45),
+            WizardHat::PlagueBeak => (CharModel::HatPlagueBeak, false, 0.0),
+            WizardHat::JesterCowl => (CharModel::HatJesterCowl, true, 0.0),
+        };
+        let wiz_scale = if p.self_frozen > 0.05 { 0.90 } else { 1.02 };
+
+        self.char_insts[CharModel::WizardRobe as usize].push(PropInstance {
+            pos_scale: [p.x, base_y, p.y, wiz_scale],
+            rot_emissive: [pitch_x, yaw, 0.0, 0.0],
+            tint: robe_tint,
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+        self.char_insts[CharModel::WizardDetails as usize].push(PropInstance {
+            pos_scale: [p.x, base_y, p.y, wiz_scale],
+            rot_emissive: [pitch_x, yaw, 0.0, 0.0],
+            tint: detail_tint,
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+        self.char_insts[hat_model as usize].push(PropInstance {
+            pos_scale: [p.x, base_y, p.y, wiz_scale],
+            rot_emissive: [pitch_x, yaw, 0.0, hat_emissive],
+            tint: if hat_uses_robe { robe_tint } else { detail_tint },
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+
+        // Articulated Left & Right 3D Boots striding cleanly beneath the cloak!
+        if p.alive {
+            let side_off = 0.13 * wiz_scale;
+            let stride_len = 0.19 * wiz_scale;
+            let idle_fwd = 0.04 * wiz_scale;
+            for &(side_sign, s_val) in &[(1.0_f32, stride_s), (-1.0_f32, -stride_s)] {
+                let fwd_disp = if moving { stride_len * s_val } else { idle_fwd };
+                let bx = p.x + left_x * (side_sign * side_off) + fwd_x * fwd_disp;
+                let bz = p.y + left_z * (side_sign * side_off) + fwd_z * fwd_disp;
+                let by = if moving {
+                    0.095 * s_val.max(0.0) + 0.045 * (-s_val).max(0.0)
+                } else {
+                    0.0
+                };
+                let bpitch = if moving { -0.36 * s_val } else { 0.0 };
+                self.char_insts[CharModel::WizardBoot as usize].push(PropInstance {
+                    pos_scale: [bx, by, bz, wiz_scale],
+                    rot_emissive: [bpitch, yaw, 0.0, 0.0],
+                    tint: detail_tint,
+                    scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+                });
+            }
+        }
+
+        // Articulated Counter-Swinging 3D Oak Staff pivoted at the wizard's right hand (`-0.31, 0.50, 0.22`)!
+        let staff_pitch = if !p.alive {
+            std::f32::consts::FRAC_PI_2
+        } else if p.channeling.is_some() {
+            0.46
+        } else if moving {
+            0.24 * stride_s + 0.14
+        } else {
+            0.08
+        };
+        let (hx_off, hz_off) = rotate_xz_yaw(-0.31 * wiz_scale, 0.22 * wiz_scale, yaw);
+        let hand_x = p.x + hx_off;
+        let hand_y = if !p.alive {
+            0.14
+        } else {
+            base_y + 0.50 * wiz_scale
+        };
+        let hand_z = p.y + hz_off;
+        self.char_insts[CharModel::WizardStaff as usize].push(PropInstance {
+            pos_scale: [hand_x, hand_y, hand_z, wiz_scale],
+            rot_emissive: [staff_pitch, yaw, 0.0, 0.0],
+            tint: detail_tint,
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+
+        if p.self_frozen > 0.05 {
+            self.ice_cube_insts.push(PropInstance {
+                pos_scale: [p.x, 0.0, p.y, 1.04],
+                rot_emissive: [0.0, yaw, 0.0, 0.45],
+                tint: [0.74, 0.96, 1.0, 0.56],
+                scale_xyz: [1.0, 1.15, 1.0, 0.0],
+            });
+        } else if p.alive {
+            let tip_ly = 0.55 * wiz_scale;
+            let tip_lz = 0.12 * wiz_scale;
+            let tip_y1 = tip_ly * staff_pitch.cos() - tip_lz * staff_pitch.sin();
+            let tip_z1 = tip_ly * staff_pitch.sin() + tip_lz * staff_pitch.cos();
+            let (tx_off, tz_off) = rotate_xz_yaw(0.0, tip_z1, yaw);
+            let staff_x = hand_x + tx_off;
+            let staff_y = hand_y + tip_y1;
+            let staff_z = hand_z + tz_off;
+            let pulse = 0.92 + 0.08 * (t * 8.5 + p.id as f32).sin();
+            if let Some((col, boost)) = wizard_magic_glow(&p.queue, p.channeling) {
+                let q_sz = 1.05 + boost * 0.45;
+                self.glow_insts.push(make_glow_halo(
+                    staff_x,
+                    staff_y,
+                    staff_z,
+                    q_sz * pulse,
+                    [col[0], col[1], col[2], (0.42 + boost * 0.16) * pulse],
+                    0.85,
+                    0.25,
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    p.x,
+                    0.032,
+                    p.y,
+                    2.3 + boost * 0.65,
+                    [col[0], col[1], col[2], (0.18 + boost * 0.08) * pulse],
+                    0.0,
+                ));
+            } else {
+                self.glow_insts.push(make_glow_halo(
+                    staff_x,
+                    staff_y,
+                    staff_z,
+                    0.95,
+                    [0.72, 0.94, 1.0, 0.22 * pulse],
+                    0.55,
+                    0.0,
+                ));
+            }
+        }
+    }
+
+    fn push_enemy_3d(
+        &mut self,
+        e: &EnemySnapshot,
+        snap: &WorldSnapshot,
+        focus_xz: Vec2,
+        t: f32,
+        dt: f32,
+    ) {
+        if e.hp <= 0.0 && e.kind != EnemyKind::TrainingDummy {
+            return;
+        }
+        if (e.x - focus_xz.x).abs() > 19.0 || (e.y - focus_xz.y).abs() > 19.0 {
+            return;
+        }
+
+        let vel_len_sq = e.vx * e.vx + e.vy * e.vy;
+        let face_len_sq = e.facing_x * e.facing_x + e.facing_y * e.facing_y;
+        let target_yaw = if e.kind == EnemyKind::TrainingDummy {
+            0.18
+        } else if face_len_sq > 0.02 {
+            e.facing_x.atan2(e.facing_y)
+        } else if vel_len_sq > 0.04 {
+            e.vx.atan2(e.vy)
+        } else {
+            0.0
+        };
+        let yaw_alpha = 1.0 - (-14.0 * dt).exp();
+        let yaw = match self.enemy_yaw.get_mut(&e.id) {
+            Some(cur) => {
+                *cur = lerp_angle(*cur, target_yaw, yaw_alpha);
+                *cur
+            }
+            None => {
+                self.enemy_yaw.insert(e.id, target_yaw);
+                target_yaw
+            }
+        };
+
+        let moving = vel_len_sq > 0.08;
+        let phase_seed = e.id as f32 * 1.73;
+        let is_boss = e.kind == EnemyKind::ReliquaryLich;
+        let hit_flash = e.hit_flash.clamp(0.0, 1.0);
+
+        let (model, scale, y_lift, pitch_x, sh_w, sh_h, stride_hz) = match e.kind {
+            EnemyKind::Skeleton => {
+                let ph = t * 10.5 + phase_seed;
+                let step = if moving { (2.0 * ph).sin().abs() * 0.035 } else { 0.0 };
+                let p_x = if hit_flash > 0.05 { -0.15 * hit_flash } else if moving { 0.08 } else { 0.0 };
+                (CharModel::Skeleton, 1.04, step, p_x, 0.80, 0.60, 10.5_f32)
+            }
+            EnemyKind::OilGoblin => {
+                let ph = t * 13.0 + phase_seed;
+                let step = if moving { (2.0 * ph).sin().abs() * 0.04 } else { 0.0 };
+                let p_x = if hit_flash > 0.05 { -0.15 * hit_flash } else if moving { 0.10 } else { 0.0 };
+                (CharModel::OilGoblin, 0.96, step, p_x, 0.76, 0.58, 13.0_f32)
+            }
+            EnemyKind::DreadKnight => {
+                let ph = t * 6.5 + phase_seed;
+                let step = if moving { (2.0 * ph).sin().abs() * 0.03 } else { 0.0 };
+                let p_x = if hit_flash > 0.05 { -0.10 * hit_flash } else if moving { 0.07 } else { 0.0 };
+                (CharModel::DreadKnight, 1.18, step, p_x, 1.06, 0.80, 6.5_f32)
+            }
+            EnemyKind::Necromancer => {
+                let hover = 0.06 + 0.045 * (t * 2.8 + phase_seed).sin();
+                let p_x = if hit_flash > 0.05 {
+                    -0.12 * hit_flash
+                } else if e.channeling_raise.is_some() {
+                    0.08
+                } else {
+                    0.0
+                };
+                (CharModel::Necromancer, 1.06, hover, p_x, 0.82, 0.62, 0.0)
+            }
+            EnemyKind::FrostWraith => {
+                let hover = 0.22 + 0.08 * (t * 3.5 + phase_seed).sin();
+                let p_x = if hit_flash > 0.05 { -0.12 * hit_flash } else if moving { 0.10 } else { 0.0 };
+                (CharModel::FrostWraith, 1.08, hover, p_x, 0.74, 0.56, 0.0)
+            }
+            EnemyKind::ReliquaryLich => {
+                let hover = 0.20 + 0.08 * (t * 2.4).sin();
+                let p_x = if hit_flash > 0.05 { -0.12 * hit_flash } else { 0.0 };
+                (CharModel::ReliquaryLich, 1.68, hover, p_x, 1.48, 1.12, 0.0)
+            }
+            EnemyKind::TrainingDummy => {
+                let wobble = if hit_flash > 0.01 { -(t * 36.0).sin() * 0.22 * hit_flash } else { 0.0 };
+                (CharModel::TrainingDummy, 1.02, 0.0, wobble, 0.78, 0.60, 0.0)
+            }
+            EnemyKind::FriendlySkull => {
+                let hover = 0.36 + 0.08 * (t * 5.0 + phase_seed).sin();
+                (CharModel::FriendlySkull, 0.92, hover, 0.0, 0.56, 0.44, 0.0)
+            }
+        };
+
+        self.bb_blend.push(make_shadow(e.x, e.y, sh_w, sh_h, 0.88));
+
+        if e.kind == EnemyKind::Necromancer {
+            let (ox, oz) = rotate_xz_yaw(-0.33 * scale, 0.25 * scale, yaw);
+            let pulse = 0.82 + 0.18 * (t * 7.5 + phase_seed).sin();
+            self.glow_insts.push(make_glow_halo(
+                e.x + ox,
+                y_lift + 1.34 * scale,
+                e.y + oz,
+                if e.channeling_raise.is_some() { 1.85 } else { 1.15 },
+                [
+                    0.82,
+                    0.40,
+                    1.0,
+                    (if e.channeling_raise.is_some() { 0.68 } else { 0.38 }) * pulse,
+                ],
+                0.80,
+                0.25,
+            ));
+            if e.channeling_raise.is_some() {
+                self.bb_blend.push(make_flat_xz(
+                    e.x,
+                    0.036,
+                    e.y,
+                    1.45,
+                    1.45,
+                    t * 2.2,
+                    SpriteId::RingCircle,
+                    [0.34, 0.98, 0.58, 0.85 * pulse],
+                    true,
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    e.x,
+                    0.038,
+                    e.y,
+                    2.0,
+                    [0.32, 0.96, 0.56, 0.28 * pulse],
+                    0.65,
+                ));
+            }
+        }
+
+        if e.kind == EnemyKind::OilGoblin {
+            let (jx, jz) = rotate_xz_yaw(0.0, 0.29 * scale, yaw);
+            let fsp = if (((t * 10.0) as u32) ^ e.id) & 1 == 0 {
+                SpriteId::OverlayFire0
+            } else {
+                SpriteId::OverlayFire1
+            };
+            self.bb_blend.push(make_upright(
+                e.x + jx,
+                y_lift + 0.64 * scale,
+                e.y + jz,
+                0.34,
+                0.38,
+                fsp,
+                [1.0, 0.86, 0.44, 0.95],
+                true,
+                true,
+                0.08,
+            ));
+            self.glow_insts.push(make_glow_torch(
+                e.x + jx,
+                y_lift + 0.78 * scale,
+                e.y + jz,
+                1.15,
+                [1.0, 0.56, 0.16, 0.44],
+            ));
+        }
+
+        if e.kind == EnemyKind::FriendlySkull {
+            let fsp = if (((t * 12.0) as u32) ^ e.id) & 1 == 0 {
+                SpriteId::OverlayFire0
+            } else {
+                SpriteId::OverlayFire1
+            };
+            self.bb_blend.push(make_upright(
+                e.x,
+                y_lift + 0.22,
+                e.y - 0.04,
+                0.56,
+                0.62,
+                fsp,
+                [1.0, 0.80, 0.36, 0.82],
+                true,
+                true,
+                0.08,
+            ));
+            self.glow_insts.push(make_glow_torch(
+                e.x,
+                y_lift + 0.36,
+                e.y,
+                1.35,
+                [1.0, 0.62, 0.20, 0.42],
+            ));
+        }
+
+        if e.ward_active {
+            let pulse = 0.78 + 0.22 * (t * 7.5).sin();
+            self.bb_blend.push(make_flat_xz(
+                e.x,
+                0.04,
+                e.y,
+                scale * 1.45,
+                scale * 1.45,
+                t * 1.2,
+                SpriteId::RingCircle,
+                [0.72, 0.36, 1.0, 0.88 * pulse],
+                true,
+            ));
+
+            if is_boss {
+                for k in 0..3 {
+                    let ang = t * 1.85 + k as f32 * (std::f32::consts::TAU / 3.0);
+                    let orbit_r = 1.18;
+                    let px = e.x + ang.cos() * orbit_r;
+                    let pz = e.y + ang.sin() * orbit_r;
+                    let py = 1.42 + (t * 3.6 + k as f32 * 2.1).sin() * 0.14;
+                    self.prism_insts.push(PropInstance {
+                        pos_scale: [px, py, pz, 0.68],
+                        rot_emissive: [0.20, -ang * 2.0, 0.0, 0.96],
+                        tint: [0.46, 1.0, 0.74, 0.90],
+                        scale_xyz: [1.0, 1.35, 1.0, 0.0],
+                    });
+                    self.glow_insts.push(make_glow_halo(
+                        px,
+                        py,
+                        pz,
+                        1.25,
+                        [0.42, 0.98, 0.72, 0.52 * pulse],
+                        0.82,
+                        0.30,
+                    ));
+                }
+            }
+        }
+
+        if let Some(bone_id) = e.channeling_raise {
+            if let Some(bone) = snap.props.iter().find(|pr| pr.id == bone_id) {
+                self.tethers.push((
+                    Vec3::new(e.x, 0.95, e.y),
+                    Vec3::new(bone.x, 0.18, bone.y),
+                ));
+            }
+        }
+
+        let mut tint = [1.0f32; 4];
+        if e.status_frozen > 0.05 {
+            tint = [0.64, 0.92, 1.0, 1.0];
+        } else if e.status_burn > 0.05 {
+            tint = [1.0, 0.72, 0.52, 1.0];
+        } else if e.status_wet > 0.05 {
+            tint = [0.76, 0.88, 1.0, 1.0];
+        }
+
+        let extra_emissive = match e.kind {
+            EnemyKind::FrostWraith => 0.16,
+            EnemyKind::FriendlySkull => 0.22,
+            EnemyKind::ReliquaryLich => 0.10,
+            _ => 0.0,
+        };
+
+        self.char_insts[model as usize].push(PropInstance {
+            pos_scale: [e.x, y_lift, e.y, scale],
+            rot_emissive: [pitch_x, yaw, 0.0, extra_emissive],
+            tint,
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+
+        // Articulated hip-pivoted 3D striding legs for walking mobs (Skeleton, OilGoblin, DreadKnight)!
+        if let Some((hip_y, hip_sep, leg_scale_xz, leg_scale_y, leg_col)) = match e.kind {
+            EnemyKind::Skeleton => Some((0.36, 0.10, 0.72, 1.0, [0.92, 0.89, 0.82])),
+            EnemyKind::OilGoblin => Some((0.28, 0.11, 0.92, 0.78, [0.38, 0.62, 0.24])),
+            EnemyKind::DreadKnight => Some((0.38, 0.14, 1.24, 1.06, [0.38, 0.42, 0.54])),
+            _ => None,
+        } {
+            let leg_s = if moving { (t * stride_hz + phase_seed).sin() } else { 0.0 };
+            let leg_tint = [
+                leg_col[0] * tint[0],
+                leg_col[1] * tint[1],
+                leg_col[2] * tint[2],
+                1.0,
+            ];
+            let left_x = yaw.cos();
+            let left_z = -yaw.sin();
+            for &(side_sign, swing) in &[(1.0_f32, -0.58 * leg_s), (-1.0_f32, 0.58 * leg_s)] {
+                let lx = e.x + left_x * (side_sign * hip_sep * scale);
+                let lz = e.y + left_z * (side_sign * hip_sep * scale);
+                self.char_insts[CharModel::MobLeg as usize].push(PropInstance {
+                    pos_scale: [lx, y_lift + hip_y * scale, lz, scale],
+                    rot_emissive: [swing, yaw, 0.0, 0.0],
+                    tint: leg_tint,
+                    scale_xyz: [leg_scale_xz, leg_scale_y, leg_scale_xz, hit_flash],
+                });
+            }
+        }
+
+        if is_boss {
+            let pulse = 0.88 + 0.12 * (t * 5.0).sin();
+            self.glow_insts.push(make_glow_halo(
+                e.x,
+                1.35 + y_lift,
+                e.y,
+                3.2,
+                [0.42, 0.96, 0.72, 0.36 * pulse],
+                0.45,
+                0.55,
+            ));
+        }
+    }
+
+    fn push_beam_3d(&mut self, beam: &BeamSegment, focus_xz: Vec2, t: f32) {
+        if (beam.x1 - focus_xz.x).abs() > 22.0
+            && (beam.x2 - focus_xz.x).abs() > 22.0
+            && (beam.y1 - focus_xz.y).abs() > 22.0
+            && (beam.y2 - focus_xz.y).abs() > 22.0
+        {
+            return;
+        }
+        let p1 = Vec3::new(beam.x1, 0.56, beam.y1);
+        let p2 = Vec3::new(beam.x2, 0.56, beam.y2);
+        let delta = p2 - p1;
+        let len = delta.length();
+        if len < 0.08 {
+            return;
+        }
+        let dir = delta / len;
+        let perp = Vec3::new(-dir.z, 0.0, dir.x);
+        let base_w = beam.width.clamp(0.18, 0.65);
+
+        match beam.kind {
+            ChannelKind::ShockBeam => {
+                let segs = ((len / 0.55).ceil() as usize).clamp(4, 20);
+                let step_seed = (t * 24.0).floor();
+                let mut prev = p1;
+                let mut prev_fork = p1;
+                for i in 1..=segs {
+                    let frac = i as f32 / segs as f32;
+                    let base_pt = p1.lerp(p2, frac);
+                    let mut pt = base_pt;
+                    let mut fork_pt = base_pt;
+                    if i < segs {
+                        let jitter = ((i as f32 * 19.7 + step_seed * 7.3).sin()) * 0.34;
+                        let jitter2 = ((i as f32 * 31.3 + step_seed * 11.1).cos()) * 0.46;
+                        pt += perp * jitter;
+                        fork_pt += perp * jitter2;
+                    }
+                    push_beam_segment_3d(&mut self.bb_blend, prev, pt, base_w * 1.45, [0.38, 0.90, 1.0, 0.62]);
+                    push_beam_segment_3d(&mut self.bb_blend, prev, pt, base_w * 0.72, [1.0, 0.94, 0.34, 0.96]);
+                    push_beam_segment_3d(&mut self.bb_blend, prev, pt, 0.11, [1.0, 1.0, 0.98, 1.0]);
+                    push_beam_segment_3d(&mut self.bb_blend, prev_fork, fork_pt, base_w * 0.42, [0.56, 0.96, 1.0, 0.78]);
+                    push_beam_segment_3d(&mut self.bb_blend, prev_fork, fork_pt, 0.06, [1.0, 1.0, 0.95, 0.92]);
+                    prev = pt;
+                    prev_fork = fork_pt;
+                }
+                for pt in [p1, p2] {
+                    self.bb_blend.push(make_upright(
+                        pt.x,
+                        pt.y - 0.38,
+                        pt.z,
+                        0.78,
+                        0.78,
+                        SpriteId::SparkStar,
+                        [1.0, 0.96, 0.45, 0.98],
+                        true,
+                        true,
+                        0.04,
+                    ));
+                    self.glow_insts.push(make_glow_halo(
+                        pt.x,
+                        pt.y,
+                        pt.z,
+                        2.15,
+                        [1.0, 0.95, 0.38, 0.64],
+                        0.90,
+                        0.38,
+                    ));
+                }
+                let mid = (p1 + p2) * 0.5;
+                self.glow_insts.push(make_glow_pool(
+                    mid.x,
+                    0.04,
+                    mid.z,
+                    3.0,
+                    [0.48, 0.92, 1.0, 0.28],
+                    0.0,
+                ));
+            }
+            ChannelKind::CryoBeam => {
+                push_beam_segment_3d(&mut self.bb_blend, p1, p2, base_w * 1.65, [0.30, 0.84, 1.0, 0.52]);
+                push_beam_segment_3d(&mut self.bb_blend, p1, p2, base_w * 0.80, [0.74, 0.97, 1.0, 0.94]);
+                push_beam_segment_3d(&mut self.bb_blend, p1, p2, 0.12, [0.98, 1.0, 1.0, 1.0]);
+                let segs = ((len / 0.75).ceil() as usize).clamp(3, 14);
+                let step_seed = (t * 24.0).floor();
+                let mut prev = p1;
+                for i in 1..=segs {
+                    let frac = i as f32 / segs as f32;
+                    let mut pt = p1.lerp(p2, frac);
+                    if i < segs {
+                        pt += perp * ((i as f32 * 13.1 + step_seed * 4.7).sin() * 0.18);
+                    }
+                    push_beam_segment_3d(&mut self.bb_blend, prev, pt, 0.08, [0.90, 0.99, 1.0, 0.85]);
+                    prev = pt;
+                }
+                for pt in [p1, (p1 + p2) * 0.5, p2] {
+                    self.glow_insts.push(make_glow_halo(
+                        pt.x,
+                        pt.y,
+                        pt.z,
+                        1.75,
+                        [0.42, 0.94, 1.0, 0.48],
+                        0.76,
+                        0.25,
+                    ));
+                }
+                let glints = ((len / 0.95) as usize).clamp(2, 12);
+                for i in 0..glints {
+                    let frac = ((i as f32 / glints as f32) + (t * 2.2).fract()).fract();
+                    let pt = p1.lerp(p2, frac);
+                    self.bb_blend.push(make_upright(
+                        pt.x,
+                        pt.y - 0.24,
+                        pt.z,
+                        0.50,
+                        0.50,
+                        SpriteId::SparkStar,
+                        [0.88, 0.99, 1.0, 0.95],
+                        true,
+                        true,
+                        0.04,
+                    ));
+                }
+            }
+            ChannelKind::Flamethrower => {
+                push_beam_segment_3d(&mut self.bb_blend, p1, p1.lerp(p2, 0.65), 0.24, [1.0, 0.96, 0.56, 0.82]);
+                push_beam_segment_3d(&mut self.bb_blend, p1, p2, 0.52, [1.0, 0.54, 0.14, 0.42]);
+
+                let puffs = ((len / 0.38).ceil() as usize).clamp(6, 20);
+                for i in 0..puffs {
+                    let frac = i as f32 / puffs.max(1) as f32;
+                    let cone_w = 0.12 + frac * 0.85;
+                    let wave = (t * 20.0 + i as f32 * 1.9).sin() * cone_w * 0.55;
+                    let pt = p1.lerp(p2, frac) + perp * wave;
+                    let d = 0.48 + frac * 1.38;
+                    let col = if frac < 0.30 {
+                        [1.0, 0.96, 0.48, 0.95]
+                    } else if frac < 0.68 {
+                        [1.0, 0.58, 0.16, 0.88]
+                    } else {
+                        [0.92, 0.24, 0.10, 0.72]
+                    };
+                    let sp = if (i + ((t * 14.0) as usize)) & 1 == 0 {
+                        SpriteId::OverlayFire0
+                    } else {
+                        SpriteId::SoftCircle
+                    };
+                    self.bb_blend.push(make_upright(
+                        pt.x,
+                        (pt.y - d * 0.38).max(0.05),
+                        pt.z,
+                        d,
+                        d,
+                        sp,
+                        col,
+                        true,
+                        true,
+                        0.04,
+                    ));
+                }
+
+                for k in 0..6 {
+                    let frac = (k as f32 + 0.35) / 6.0;
+                    let pt = p1.lerp(p2, frac);
+                    let halo_sz = 1.05 + frac * 2.15;
+                    let col = if frac < 0.4 {
+                        [1.0, 0.72, 0.22, 0.56]
+                    } else {
+                        [1.0, 0.42, 0.12, 0.48]
+                    };
+                    self.glow_insts.push(make_glow_torch(pt.x, 0.56 + frac * 0.18, pt.z, halo_sz, col));
+                }
+                let mid = p1.lerp(p2, 0.55);
+                self.glow_insts.push(make_glow_pool(
+                    mid.x,
+                    0.04,
+                    mid.z,
+                    3.6,
+                    [1.0, 0.46, 0.12, 0.34],
+                    0.0,
+                ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn make_upright(
+    x: f32,
+    y_base: f32,
+    z: f32,
+    w: f32,
+    h: f32,
+    sprite: SpriteId,
+    tint: [f32; 4],
+    emissive: bool,
+    unlit: bool,
+    cutoff: f32,
+) -> BillboardInstance {
+    let mut flags = 0.0;
+    if emissive {
+        flags += FLAG_EMISSIVE;
+    }
+    if unlit {
+        flags += FLAG_UNLIT;
+    }
+    BillboardInstance {
+        pos_rot: [x, y_base, z, 0.0],
+        size_flip: [w, h, 0.0, flags],
+        uv_rect: sprite.uv_rect(),
+        tint,
+        fx_params: [0.0, cutoff, 0.0, 0.0],
+    }
+}
+
+#[inline]
+pub fn make_shadow(x: f32, z: f32, w: f32, h: f32, alpha: f32) -> BillboardInstance {
+    BillboardInstance {
+        pos_rot: [x, 0.015, z, 0.0],
+        size_flip: [w, h, 0.0, FLAG_FLAT_XZ + FLAG_SHADOW],
+        uv_rect: SpriteId::ShadowOval.uv_rect(),
+        tint: [1.0, 1.0, 1.0, alpha],
+        fx_params: [0.0, 0.04, 0.0, 0.0],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn make_flat_xz(
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    h: f32,
+    yaw: f32,
+    sprite: SpriteId,
+    tint: [f32; 4],
+    emissive: bool,
+) -> BillboardInstance {
+    let flags = FLAG_FLAT_XZ + if emissive { FLAG_EMISSIVE } else { 0.0 };
+    BillboardInstance {
+        pos_rot: [x, y, z, yaw],
+        size_flip: [w, h, 0.0, flags],
+        uv_rect: sprite.uv_rect(),
+        tint,
+        fx_params: [0.0, 0.04, 0.0, 0.0],
+    }
+}
+
+pub fn push_beam_segment_3d(
+    out: &mut Vec<BillboardInstance>,
+    p1: Vec3,
+    p2: Vec3,
+    width: f32,
+    color: [f32; 4],
+) {
+    let dx = p2.x - p1.x;
+    let dz = p2.z - p1.z;
+    let len = (dx * dx + dz * dz).sqrt();
+    if len < 0.04 {
+        return;
+    }
+    let mid = (p1 + p2) * 0.5;
+    let rot = dz.atan2(dx);
+    out.push(BillboardInstance {
+        pos_rot: [mid.x, mid.y, mid.z, rot],
+        size_flip: [len, width, 0.0, FLAG_FLAT_XZ + FLAG_EMISSIVE + FLAG_UNLIT],
+        uv_rect: SpriteId::WhitePixel.uv_rect(),
+        tint: color,
+        fx_params: [0.0, 0.04, 0.0, 0.0],
+    });
+}
+
+#[inline]
+pub fn make_glow_halo(
+    x: f32,
+    y: f32,
+    z: f32,
+    size: f32,
+    color_alpha: [f32; 4],
+    core: f32,
+    ring: f32,
+) -> GlowInstance {
+    GlowInstance {
+        pos_mode: [x, y, z, 0.0],
+        size_core: [size, size, core, ring],
+        color_alpha,
+    }
+}
+
+#[inline]
+pub fn make_glow_pool(
+    x: f32,
+    y: f32,
+    z: f32,
+    size: f32,
+    color_alpha: [f32; 4],
+    ring: f32,
+) -> GlowInstance {
+    GlowInstance {
+        pos_mode: [x, y, z, 1.0],
+        size_core: [size, size, 0.25, ring],
+        color_alpha,
+    }
+}
+
+#[inline]
+pub fn make_glow_torch(x: f32, y: f32, z: f32, size: f32, color_alpha: [f32; 4]) -> GlowInstance {
+    GlowInstance {
+        pos_mode: [x, y, z, 2.0],
+        size_core: [size, size, 0.72, 0.0],
+        color_alpha,
+    }
+}
+
+/// Shortest-arc angular interpolation for silky 360-degree 3D character/mob turning.
+#[inline]
+fn lerp_angle(cur: f32, target: f32, alpha: f32) -> f32 {
+    let mut diff = (target - cur).rem_euclid(std::f32::consts::TAU);
+    if diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    cur + diff * alpha
+}
+
+/// Rotate local `(lx, lz)` around `+Y` by `yaw` matching `world.wgsl::rotate_euler_yxz`.
+#[inline]
+fn rotate_xz_yaw(lx: f32, lz: f32, yaw: f32) -> (f32, f32) {
+    let cy = yaw.cos();
+    let sy = yaw.sin();
+    (lx * cy + lz * sy, -lx * sy + lz * cy)
+}

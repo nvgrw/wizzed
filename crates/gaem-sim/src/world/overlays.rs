@@ -1,0 +1,337 @@
+use std::collections::VecDeque;
+
+use gaem_proto::{Element, EnemyKind, PlayerId, RelicKind, SimEvent, TileKind, TileOverlayKind};
+use glam::Vec2;
+
+use crate::dungeon::PuzzleTriggerKind;
+
+use super::{DamageKind, World, STEAM_DETONATOR_COOLDOWN};
+
+impl World {
+    // -------------------------------------------------------------------------
+    // Elemental Tile Alchemy & Overlays
+    // -------------------------------------------------------------------------
+    pub(super) fn paint_overlay_circle(
+        &mut self,
+        center: Vec2,
+        radius: f32,
+        kind: TileOverlayKind,
+        ttl: f32,
+        owner: Option<PlayerId>,
+    ) {
+        let min_x = (center.x - radius).floor().max(1.0) as u16;
+        let max_x = (center.x + radius).ceil().min((self.map.width - 2) as f32) as u16;
+        let min_y = (center.y - radius).floor().max(1.0) as u16;
+        let max_y = (center.y + radius).ceil().min((self.map.height - 2) as f32) as u16;
+        for ty in min_y..=max_y {
+            for tx in min_x..=max_x {
+                let p = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+                if p.distance(center) <= radius {
+                    self.paint_tile_overlay(tx, ty, kind, ttl, owner);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_overlay_circle_outside(
+        &mut self,
+        center: Vec2,
+        radius: f32,
+        exclude_center: Vec2,
+        exclude_radius: f32,
+        kind: TileOverlayKind,
+        ttl: f32,
+        owner: Option<PlayerId>,
+    ) {
+        let min_x = (center.x - radius).floor().max(1.0) as u16;
+        let max_x = (center.x + radius).ceil().min((self.map.width - 2) as f32) as u16;
+        let min_y = (center.y - radius).floor().max(1.0) as u16;
+        let max_y = (center.y + radius).ceil().min((self.map.height - 2) as f32) as u16;
+        for ty in min_y..=max_y {
+            for tx in min_x..=max_x {
+                let p = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+                if p.distance(center) <= radius && p.distance(exclude_center) >= exclude_radius {
+                    self.paint_tile_overlay(tx, ty, kind, ttl, owner);
+                }
+            }
+        }
+    }
+
+    pub(super) fn paint_tile_overlay(
+        &mut self,
+        tx: u16,
+        ty: u16,
+        kind: TileOverlayKind,
+        ttl: f32,
+        owner: Option<PlayerId>,
+    ) {
+        let base = self.map.tile(tx as i32, ty as i32);
+        if base.is_solid() || base == TileKind::Pit {
+            return;
+        }
+        let existing = self.map.overlay(tx as i32, ty as i32);
+        let tile_pos = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+
+        match (existing, kind) {
+            // Fire + Ice -> Steam (and throttled SteamDetonator explosion!)
+            (TileOverlayKind::Ice, TileOverlayKind::Fire)
+            | (TileOverlayKind::Fire, TileOverlayKind::Ice) => {
+                self.map.set_overlay(tx, ty, TileOverlayKind::Steam, 6.5);
+                let trigger_detonator = if let Some(oid) = owner {
+                    if let Some(p) = self.players.iter_mut().find(|p| p.id == oid) {
+                        if p.has_relic(RelicKind::SteamDetonator) && p.steam_detonator_cd <= 0.0 {
+                            p.steam_detonator_cd = STEAM_DETONATOR_COOLDOWN;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if trigger_detonator {
+                    self.apply_aoe_burst(tile_pos, 2.5, 28.0, DamageKind::Steam, owner, 5.0, false);
+                    self.pending_events.push(SimEvent::Explosion {
+                        x: tile_pos.x,
+                        y: tile_pos.y,
+                        radius: 2.5,
+                        element: Element::Ice,
+                    });
+                }
+            }
+            // Fire onto Water -> Steam
+            (_, TileOverlayKind::Fire) if base == TileKind::Water => {
+                self.map.set_overlay(tx, ty, TileOverlayKind::Steam, 5.5);
+            }
+            // Shock onto Water/Steam/Electrified -> Electrify connected conductive channel
+            (_, TileOverlayKind::Electrified)
+                if base == TileKind::Water
+                    || existing == TileOverlayKind::Steam
+                    || existing == TileOverlayKind::Electrified =>
+            {
+                self.electrify_water_from(tx, ty);
+            }
+            _ => {
+                self.map.set_overlay(tx, ty, kind, ttl);
+            }
+        }
+    }
+
+    pub(super) fn electrify_water_from(&mut self, start_x: u16, start_y: u16) {
+        // Fast short-circuit before allocating VecDeque!
+        let start_base = self.map.tile(start_x as i32, start_y as i32);
+        let start_ov = self.map.overlay(start_x as i32, start_y as i32);
+        if start_base != TileKind::Water
+            && start_ov != TileOverlayKind::Steam
+            && start_ov != TileOverlayKind::Electrified
+        {
+            return;
+        }
+        let mut q = VecDeque::with_capacity(48);
+        let mut visited: Vec<(u16, u16)> = Vec::with_capacity(40);
+        let mut conductive_sensors: Vec<(u16, u16)> = Vec::new();
+        q.push_back((start_x, start_y));
+        visited.push((start_x, start_y));
+        let mut count = 0usize;
+        while let Some((cx, cy)) = q.pop_front() {
+            if count >= 36 {
+                break;
+            }
+            let base = self.map.tile(cx as i32, cy as i32);
+            let ov = self.map.overlay(cx as i32, cy as i32);
+            if base == TileKind::Water
+                || ov == TileOverlayKind::Steam
+                || ov == TileOverlayKind::Electrified
+            {
+                self.map.set_overlay(cx, cy, TileOverlayKind::Electrified, 1.2);
+                count += 1;
+                for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if !self.map.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let ncoord = (nx as u16, ny as u16);
+                    let nbase = self.map.tile(nx, ny);
+                    if nbase == TileKind::BeamSensor {
+                        if !conductive_sensors.contains(&ncoord) {
+                            conductive_sensors.push(ncoord);
+                        }
+                        continue;
+                    }
+                    let nov = self.map.overlay(nx, ny);
+                    if (nbase == TileKind::Water
+                        || nov == TileOverlayKind::Steam
+                        || nov == TileOverlayKind::Electrified)
+                        && !visited.contains(&ncoord)
+                    {
+                        visited.push(ncoord);
+                        q.push_back(ncoord);
+                    }
+                }
+            }
+        }
+        for sensor_tile in conductive_sensors {
+            self.trigger_puzzle_tile(PuzzleTriggerKind::ConductiveChannel, sensor_tile);
+        }
+    }
+
+    pub(super) fn step_overlays(&mut self, dt: f32) {
+        let w = self.map.width as usize;
+        let h = self.map.height as usize;
+
+        // Fire propagation through adjacent Oil tiles (sparse O(active_overlays), never scans 4,368 tiles!)
+        self.fire_spread_timer -= dt;
+        if self.fire_spread_timer <= 0.0 {
+            self.fire_spread_timer = 0.14;
+            if !self.map.active_overlays.is_empty() {
+                let mut ignite_coords = Vec::new();
+                for &idx in &self.map.active_overlays {
+                    if self.map.overlays[idx] != TileOverlayKind::Fire {
+                        continue;
+                    }
+                    let x = idx % w;
+                    let y = idx / w;
+                    if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h {
+                        continue;
+                    }
+                    for (dx, dy) in [(1isize, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = (x as isize + dx) as usize;
+                        let ny = (y as isize + dy) as usize;
+                        let nidx = ny * w + nx;
+                        if self.map.overlays[nidx] == TileOverlayKind::Oil {
+                            ignite_coords.push((nx as u16, ny as u16));
+                        }
+                    }
+                }
+                for (ix, iy) in ignite_coords {
+                    self.map.set_overlay(ix, iy, TileOverlayKind::Fire, 5.5);
+                }
+            }
+        }
+
+        // Decay overlay timers sparsely in O(active_overlays) with zero duplicate entries
+        let mut idx_pos = 0;
+        while idx_pos < self.map.active_overlays.len() {
+            let i = self.map.active_overlays[idx_pos];
+            if self.map.overlays[i] == TileOverlayKind::None {
+                self.map.overlay_timers[i] = 0.0;
+                self.map.overlay_queued[i] = false;
+                self.map.active_overlays.swap_remove(idx_pos);
+                continue;
+            }
+            self.map.overlay_timers[i] -= dt;
+            if self.map.overlay_timers[i] <= 0.0 {
+                self.map.overlays[i] = TileOverlayKind::None;
+                self.map.overlay_timers[i] = 0.0;
+                self.map.overlay_queued[i] = false;
+                self.map.active_overlays.swap_remove(idx_pos);
+            } else {
+                idx_pos += 1;
+            }
+        }
+
+        // Apply overlay hazards to enemies
+        let enemy_count = self.enemies.len();
+        for eidx in 0..enemy_count {
+            if self.enemies[eidx].hp <= 0.0 || self.enemies[eidx].kind == EnemyKind::FriendlySkull {
+                continue;
+            }
+            let pos = self.enemies[eidx].pos;
+            let tx = pos.x.floor() as i32;
+            let ty = pos.y.floor() as i32;
+            let base = self.map.tile(tx, ty);
+            let ov = self.map.overlay(tx, ty);
+            if base == TileKind::Water && ov != TileOverlayKind::Ice {
+                self.enemies[eidx].status_wet = self.enemies[eidx].status_wet.max(2.5);
+            }
+            match ov {
+                TileOverlayKind::Fire => {
+                    self.enemies[eidx].status_burn = self.enemies[eidx].status_burn.max(2.0);
+                    self.damage_enemy(
+                        eidx,
+                        14.0 * dt,
+                        DamageKind::Fire,
+                        pos,
+                        None,
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                TileOverlayKind::Steam => {
+                    self.enemies[eidx].status_wet = self.enemies[eidx].status_wet.max(5.0);
+                }
+                TileOverlayKind::Electrified => {
+                    self.damage_enemy(
+                        eidx,
+                        32.0 * dt,
+                        DamageKind::Shock,
+                        pos,
+                        None,
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                TileOverlayKind::GlassShards => {
+                    if self.enemies[eidx].kind != EnemyKind::FrostWraith
+                        && self.enemies[eidx].vel.length() > 0.4
+                    {
+                        self.damage_enemy(
+                            eidx,
+                            16.0 * dt,
+                            DamageKind::Physical,
+                            pos,
+                            None,
+                            false,
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Apply overlay effects to players
+        let pids: Vec<PlayerId> = self.players.iter().filter(|p| p.alive).map(|p| p.id).collect();
+        for pid in pids {
+            let Some(pidx) = self.players.iter().position(|p| p.id == pid) else {
+                continue;
+            };
+            let pos = self.players[pidx].pos;
+            let tx = pos.x.floor() as i32;
+            let ty = pos.y.floor() as i32;
+            let base = self.map.tile(tx, ty);
+            let ov = self.map.overlay(tx, ty);
+            if base == TileKind::Water && ov != TileOverlayKind::Ice {
+                self.players[pidx].status_wet = self.players[pidx].status_wet.max(2.5);
+            }
+            match ov {
+                TileOverlayKind::Fire => {
+                    if self.players[pidx].self_frozen <= 0.0
+                        && self.players[pidx].flame_grace_timer <= 0.0
+                    {
+                        self.players[pidx].status_burn = self.players[pidx].status_burn.max(1.5);
+                        self.damage_player(pid, 10.0 * dt, DamageKind::Fire, None, true);
+                    }
+                }
+                TileOverlayKind::Steam => {
+                    self.players[pidx].status_wet = self.players[pidx].status_wet.max(4.5);
+                }
+                TileOverlayKind::Electrified => {
+                    self.damage_player(pid, 20.0 * dt, DamageKind::Shock, None, true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+}
