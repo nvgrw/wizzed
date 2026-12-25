@@ -1995,22 +1995,22 @@ impl FrameLists {
             let staff_z = hand_z + tz_off;
             let pulse = 0.92 + 0.08 * (t * 8.5 + p.id as f32).sin();
             if let Some((col, boost)) = wizard_magic_glow(&p.queue, p.channeling) {
-                let q_sz = 1.05 + boost * 0.45;
+                let q_sz = 0.68 + boost * 0.28;
                 self.glow_insts.push(make_glow_halo(
                     staff_x,
                     staff_y,
                     staff_z,
                     q_sz * pulse,
-                    [col[0], col[1], col[2], (0.42 + boost * 0.16) * pulse],
-                    0.85,
-                    0.25,
+                    [col[0], col[1], col[2], (0.24 + boost * 0.10) * pulse],
+                    0.65,
+                    0.18,
                 ));
                 self.glow_insts.push(make_glow_pool(
                     p.x,
                     0.032,
                     p.y,
-                    2.3 + boost * 0.65,
-                    [col[0], col[1], col[2], (0.18 + boost * 0.08) * pulse],
+                    1.75 + boost * 0.40,
+                    [col[0], col[1], col[2], (0.12 + boost * 0.05) * pulse],
                     0.0,
                 ));
             } else {
@@ -2018,9 +2018,9 @@ impl FrameLists {
                     staff_x,
                     staff_y,
                     staff_z,
-                    0.95,
-                    [0.72, 0.94, 1.0, 0.22 * pulse],
-                    0.55,
+                    0.62,
+                    [0.72, 0.94, 1.0, 0.16 * pulse],
+                    0.45,
                     0.0,
                 ));
             }

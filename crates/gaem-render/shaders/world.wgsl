@@ -43,6 +43,7 @@ struct WorldOut {
     @location(3) color_ao: vec4<f32>,
     @location(4) @interpolate(flat) tint: vec4<f32>,
     @location(5) @interpolate(flat) hit_flash: f32,
+    @location(6) fow_xz: vec2<f32>,
 };
 
 fn rotate_euler_yxz(v: vec3<f32>, rot: vec3<f32>) -> vec3<f32> {
@@ -74,6 +75,7 @@ fn vs_static(in: StaticVertexIn) -> WorldOut {
     out.color_ao = vec4<f32>(srgb_to_linear(in.color_ao.rgb), in.color_ao.a);
     out.tint = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     out.hit_flash = 0.0;
+    out.fow_xz = in.pos.xz;
     out.clip_pos = u_scene.view_proj * vec4<f32>(in.pos, 1.0);
     return out;
 }
@@ -99,6 +101,7 @@ fn vs_prop(in: PropVertexIn) -> WorldOut {
     out.color_ao = vec4<f32>(srgb_to_linear(in.color_ao.rgb), mat_a);
     out.tint = vec4<f32>(srgb_to_linear(in.inst_tint.rgb), in.inst_tint.a);
     out.hit_flash = clamp(in.inst_scale_xyz.w, 0.0, 1.0);
+    out.fow_xz = in.inst_pos_scale.xz;
     out.clip_pos = u_scene.view_proj * vec4<f32>(world_p, 1.0);
     return out;
 }
@@ -196,7 +199,7 @@ fn shade_world_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {
 fn fs_opaque(in: WorldOut) -> @location(0) vec4<f32> {
     // Sample BOTH textures in uniform control flow before any discard!
     let tex = textureSample(t_atlas, s_atlas, in.uv);
-    let fow_uv = clamp(in.world_pos.xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let fow_uv = clamp(in.fow_xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let fow_vis = textureSample(t_fow, s_fow, fow_uv).r;
     if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < 0.02) {
         discard;
@@ -263,7 +266,7 @@ fn shade_alpha_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {
 @fragment
 fn fs_alpha(in: WorldOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_atlas, s_atlas, in.uv);
-    let fow_uv = clamp(in.world_pos.xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let fow_uv = clamp(in.fow_xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let fow_vis = textureSample(t_fow, s_fow, fow_uv).r;
     if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < 0.02) {
         discard;

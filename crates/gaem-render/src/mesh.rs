@@ -459,6 +459,10 @@ pub fn build_dungeon_chunks(
         if !pal.outdoor {
             return pal.interior_wall_h;
         }
+        if tile == TileKind::CrackedWall {
+            // Keep cracked secret wall blocks flush & even (no jagged random stair-steps!)
+            return pal.perimeter_wall_h + 0.04;
+        }
         // In outdoor biomes, ALL natural stone walls are low mossy/grassy ruined embankments
         // so the sunlit open-air world & 3D forest canopy remain completely visible!
         let h_var = (((tx.wrapping_mul(37) ^ ty.wrapping_mul(73)) as u32) & 3) as f32 * 0.04;
@@ -593,7 +597,7 @@ pub fn build_dungeon_chunks(
                     // 2. Solid walls, cracked secret walls, closed portcullises
                     if is_wall_block(tile) {
                         let (top_uv, side_uv, em) = match tile {
-                            TileKind::CrackedWall => (cracked_uv, cracked_uv, 0.36),
+                            TileKind::CrackedWall => (wall_top_uv, cracked_uv, 0.14),
                             TileKind::PortcullisClosed => (portcullis_uv, portcullis_uv, 0.0),
                             _ => (wall_top_uv, brick_uv, 0.0),
                         };
@@ -1166,8 +1170,13 @@ pub fn build_dungeon_chunks(
                             );
                         }
 
-                        // Tiny glowing wax candle clusters / lantern embers tucked against north wall edges
-                        if !near_door && adj_wall_n && !is_isolated_pillar(tx, ty - 1) && (hash == 11 || hash == 23) {
+                        // Tiny glowing wax candle clusters tucked against indoor crypt north walls only
+                        if !pal.outdoor
+                            && !near_door
+                            && adj_wall_n
+                            && !is_isolated_pillar(tx, ty - 1)
+                            && (hash == 11 || hash == 23)
+                        {
                             let wax_hi = [0.96, 0.92, 0.82, 0.0];
                             let wax_lo = [0.68, 0.62, 0.56, 0.0];
                             let flame = [1.0, 0.78, 0.28, 0.98];

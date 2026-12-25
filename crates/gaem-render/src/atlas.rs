@@ -434,37 +434,37 @@ fn paint_tiles(c: &mut Canvas) {
         "dkdddddkdddddkdd",
     ], stone_pal);
 
-    // Neutral weathered stone cracked wall with vivid glowing ember fissures (tints cleanly per biome!)
+    // Weathered fractured masonry wall with crisp branching cracks & subtle warm ember seams
     let cracked_pal = |ch: u8| -> [u8; 4] {
         match ch {
-            b'k' => [96, 94, 92, 255],
-            b'd' => [136, 134, 128, 255],
-            b'm' => [168, 166, 158, 255],
-            b'l' => [196, 194, 184, 255],
-            b'h' => [218, 216, 206, 255],
-            b'f' => [255, 134, 32, 255],  // blazing magma fissure
-            b'a' => [255, 214, 92, 255],  // hot golden crack core
-            b'v' | b'V' => [72, 28, 18, 255], // deep charred crack edge
-            _ => [168, 166, 158, 255],
+            b'k' => [96, 98, 94, 255],
+            b'd' => [144, 148, 140, 255],
+            b'm' => [178, 182, 174, 255],
+            b'l' => [206, 210, 202, 255],
+            b'h' => [226, 230, 222, 255],
+            b'v' => [54, 46, 42, 255],    // crisp dark fractured stone fissure
+            b'f' => [216, 112, 34, 255],  // subtle warm amber glow deep inside crack
+            b'a' => [246, 188, 76, 255],  // faint golden fracture glint
+            _ => [178, 182, 174, 255],
         }
     };
     let (x, y, _, _) = SpriteId::CrackedWall.pixel_rect();
     c.blit_grid(x, y, &[
         "hhhhhhhhhhhhhhhh",
-        "lmmmlkllfmmmlmmm",
-        "lmmmlkafvmmmlmmm",
-        "llmmmlkfvmmmmlmm",
-        "llllllafvlllllll",
-        "kkkkkkfavkkkkkkk",
-        "lmmmmkafmmmmmmdk",
-        "lmmmmmfammmmmmdk",
-        "lmmmmmafmmmmmmmd",
-        "dddddkfavkdddddd",
-        "kkkkkfamkkkkkkkk",
-        "mmmmkafmmmmmdlmk",
-        "mmmkafmmmmmmdlmk",
-        "dddkfvddddddkddk",
-        "kkkkakkkkkkkkkkk",
+        "lllllllvllllllll",
+        "mmmmmmvfmmmmmmmm",
+        "mmmmmvfmmmmmmmmm",
+        "dddddvvddddddddd",
+        "kkkkvafkkkkkkkkk",
+        "llmmmvmmmmmvllll",
+        "mmmmvafmmmvmmmmm",
+        "mmmmmvvmmvfmmmmm",
+        "ddddmmvfvvdddddd",
+        "kkkkkkvafkkkkkkk",
+        "llmmmmmvmmmmllll",
+        "mmmmmmvfmmmmmmmm",
+        "ddddmvvmmmmddddd",
+        "kkkkvkkkkkkkkkkk",
         "dddddddddddddddd",
     ], cracked_pal);
 
