@@ -1681,7 +1681,7 @@ function updateHud(data) {
   if (showSummon) {
     const sText =
       data.players_on_summon > 0
-        ? `SUMMONING CRYPT... (${data.players_on_summon}/${Math.max(1, data.player_count)})`
+        ? `SUMMONING RUN... (${data.players_on_summon}/${Math.max(1, data.player_count)})`
         : "STEP ON THE CENTER SUMMON CIRCLE TO START A RUN";
     if (hudCache.summonText !== sText) {
       hudCache.summonText = sText;
@@ -1782,9 +1782,9 @@ function connectWebSocket() {
   const wsUrl = `${proto}//${location.host}${basePath}ws${guest ? `?guest=${encodeURIComponent(guest)}` : ""}`;
 
   if (!firstSnapshotReceived) {
-    setBootProgress(82, "Connecting to Midnight Crypt...");
+    setBootProgress(82, "Connecting to Wizzed...");
   } else {
-    showToast("Connecting to Midnight Crypt...");
+    showToast("Connecting to Wizzed...");
   }
 
   if (ws) {
@@ -1809,7 +1809,7 @@ function connectWebSocket() {
     connToast.classList.remove("clickable");
     showToast(null);
     if (!firstSnapshotReceived) {
-      setBootProgress(94, "Entering Midnight Crypt...");
+      setBootProgress(94, "Entering Wizzed...");
     }
     flushInput(true);
     if (livenessTimer !== null) clearInterval(livenessTimer);
@@ -1899,7 +1899,7 @@ function connectWebSocket() {
     if (firstSnapshotReceived) {
       showToast(`Disconnected — reconnecting in ${secs}...`);
     } else {
-      setBootProgress(80, `Reconnecting to Midnight Crypt (${secs})...`);
+      setBootProgress(80, `Reconnecting to Wizzed (${secs})...`);
     }
     reconnectTimer = setTimeout(connectWebSocket, delay);
   };
@@ -2096,7 +2096,7 @@ function bindIosZoomGuards() {
 
 async function main() {
   bindIosZoomGuards();
-  setBootProgress(20, "Downloading Crypt...");
+  setBootProgress(20, "Downloading Wizzed...");
   await init({
     module_or_path: new URL(`./pkg/gaem_web_bg.wasm?v=${ASSET_VER}`, import.meta.url),
   });
@@ -2218,7 +2218,7 @@ async function main() {
 
 main().catch((err) => {
   const msg = `Renderer boot error: ${formatErr(err)}`;
-  console.error("Failed to boot GAEM:", err);
+  console.error("Failed to boot Wizzed:", err);
   if (bootLoader) bootLoader.classList.remove("hidden");
   setBootProgress(100, msg, true);
   showToast(msg);

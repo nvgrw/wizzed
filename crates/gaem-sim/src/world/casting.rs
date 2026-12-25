@@ -861,7 +861,17 @@ impl World {
                     breaks_boss_ward: false,
                 });
                 if bonus == Some(Element::Fire) {
-                    self.paint_overlay_circle(p_pos, 1.5, TileOverlayKind::Fire, 4.0, Some(pid));
+                    self.players[pidx].flame_grace_timer =
+                        self.players[pidx].flame_grace_timer.max(0.75);
+                    self.paint_overlay_circle_outside(
+                        p_pos,
+                        1.7,
+                        p_pos,
+                        1.15,
+                        TileOverlayKind::Fire,
+                        2.4,
+                        Some(pid),
+                    );
                 } else if bonus == Some(Element::Ice) {
                     self.paint_overlay_circle(p_pos, 1.5, TileOverlayKind::Ice, 10.0, Some(pid));
                 }
@@ -1032,7 +1042,19 @@ impl World {
                         Element::Shock => TileOverlayKind::Electrified,
                         Element::Shield => TileOverlayKind::None,
                     };
-                    if ov != TileOverlayKind::None {
+                    if ov == TileOverlayKind::Fire {
+                        self.players[pidx].flame_grace_timer =
+                            self.players[pidx].flame_grace_timer.max(0.75);
+                        self.paint_overlay_circle_outside(
+                            p_pos,
+                            radius * 0.85,
+                            p_pos,
+                            1.15,
+                            ov,
+                            2.4,
+                            Some(pid),
+                        );
+                    } else if ov != TileOverlayKind::None {
                         self.paint_overlay_circle(p_pos, radius * 0.8, ov, 6.0, Some(pid));
                     }
                 }
@@ -1053,7 +1075,7 @@ impl World {
                 let radius = 2.6 + power as f32 * 0.55;
                 let base_dmg = (24.0 + power as f32 * 12.0) * dmg_mult;
                 let (dkind, ev_elem, ov, ttl) = match element {
-                    NovaElement::Fire => (DamageKind::Fire, Element::Fire, TileOverlayKind::Fire, 5.5),
+                    NovaElement::Fire => (DamageKind::Fire, Element::Fire, TileOverlayKind::Fire, 2.6),
                     NovaElement::Ice => (DamageKind::Ice, Element::Ice, TileOverlayKind::Ice, 14.0),
                     NovaElement::Shock => (DamageKind::Shock, Element::Shock, TileOverlayKind::Electrified, 1.4),
                     NovaElement::Steam => (DamageKind::Steam, Element::Ice, TileOverlayKind::Steam, 6.5),
@@ -1096,7 +1118,21 @@ impl World {
                         self.spray_brazier_embers(bpos, d, pid, dmg_mult);
                     }
                 }
-                self.paint_overlay_circle(p_pos, radius * 0.85, ov, ttl, Some(pid));
+                if ov == TileOverlayKind::Fire {
+                    self.players[pidx].flame_grace_timer =
+                        self.players[pidx].flame_grace_timer.max(0.85);
+                    self.paint_overlay_circle_outside(
+                        p_pos,
+                        radius * 0.85,
+                        p_pos,
+                        1.2,
+                        ov,
+                        ttl,
+                        Some(pid),
+                    );
+                } else {
+                    self.paint_overlay_circle(p_pos, radius * 0.85, ov, ttl, Some(pid));
+                }
                 self.pending_events.push(SimEvent::Explosion {
                     x: p_pos.x,
                     y: p_pos.y,

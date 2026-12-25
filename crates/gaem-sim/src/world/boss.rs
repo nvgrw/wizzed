@@ -491,7 +491,8 @@ impl World {
             return;
         }
 
-        // Discover rooms players enter and trigger encounter-on-entry spawn portals!
+        // Discover rooms players enter (or cross the corridor midpoint toward via an open passage)
+        // and trigger encounter-on-entry spawn portals strictly upon stepping inside the room!
         let player_positions: Vec<Vec2> = self.players.iter().filter(|p| p.alive).map(|p| p.pos).collect();
         let mut entered_non_boss_rooms: Vec<u8> = Vec::new();
         for pos in &player_positions {
@@ -504,6 +505,31 @@ impl World {
                         entered_non_boss_rooms.push(rid);
                     }
                     self.map.biome = rbiome;
+                }
+            } else {
+                // Stepping past the midpoint of an open 6-tile corridor (within 3.2 tiles of the
+                // neighbor room's entrance with clear walkable LOS) discovers that room cleanly
+                // right as its half of the corridor emerges from Fog of War — zero biome popping!
+                let mut discover_ids: Vec<u8> = Vec::new();
+                for room in &self.map.rooms {
+                    if room.discovered {
+                        continue;
+                    }
+                    let x0 = room.x as f32;
+                    let y0 = room.y as f32;
+                    let x1 = (room.x + room.w) as f32;
+                    let y1 = (room.y + room.h) as f32;
+                    let cx = pos.x.clamp(x0 + 0.5, x1 - 0.5);
+                    let cy = pos.y.clamp(y0 + 0.5, y1 - 0.5);
+                    let nearest = Vec2::new(cx, cy);
+                    if pos.distance(nearest) <= 3.2 && self.has_line_of_sight(*pos, nearest) {
+                        discover_ids.push(room.id);
+                    }
+                }
+                for rid in discover_ids {
+                    if let Some(room) = self.map.rooms.iter_mut().find(|r| r.id == rid) {
+                        room.discovered = true;
+                    }
                 }
             }
         }

@@ -10,7 +10,8 @@ use gaem_proto::{
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::VecDeque;
 
-/// Fast per-tile Fog-of-War visibility check against the CPU `fow_mask` (`> 0` = visible).
+/// Fast per-tile Fog-of-War visibility check against the CPU `fow_mask` (`>= 128` = revealed).
+/// Requiring `>= 128` keeps 3D trees/props from popping in on soft-feathered fog rim tiles.
 /// Treats an empty `fow_mask` as all-visible so simple headless unit tests work seamlessly.
 #[inline]
 pub fn fow_visible(fow_mask: &[u8], map_w: u16, map_h: u16, tx: i32, ty: i32) -> bool {
@@ -21,7 +22,7 @@ pub fn fow_visible(fow_mask: &[u8], map_w: u16, map_h: u16, tx: i32, ty: i32) ->
         return false;
     }
     let idx = (ty as usize) * (map_w as usize) + (tx as usize);
-    fow_mask.get(idx).copied().unwrap_or(0) > 0
+    fow_mask.get(idx).copied().unwrap_or(0) >= 128
 }
 
 /// Resolve the active room's biome theme (falling back to `snap.map.biome` if no active room exists).
@@ -242,9 +243,11 @@ pub fn build_fow_mask(snap: &WorldSnapshot, out: &mut Vec<u8>) {
         }
     }
 
-    // 2. Flood-fill connecting trails/corridors outside undiscovered rooms (capped at 6 tiles so
-    //    even with server-culled undiscovered rooms, corridor fill stops cleanly at the doorway!)
-    const MAX_CORRIDOR_DEPTH: u8 = 6;
+    // 2. Flood-fill strictly THIS discovered room's half of each 6-tile connecting corridor
+    //    (depth 1..=2 + 1-tile wall halo reaches depth 3, the exact biome midpoint!).
+    //    This guarantees structures & doorways belonging to an undiscovered neighbor room NEVER
+    //    render in the wrong biome before that neighbor room is discovered!
+    const MAX_CORRIDOR_DEPTH: u8 = 2;
     let has_tiles = snap.map.tiles.len() == total;
     let mut visited_corridor = vec![false; total];
     while let Some((cx, cy, depth)) = queue.pop_front() {

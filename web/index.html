@@ -7,10 +7,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="GAEM" />
+  <meta name="apple-mobile-web-app-title" content="Wizzed" />
   <link rel="manifest" href="./manifest.webmanifest?v=__GAEM_BUILD_VER__" />
   <link rel="apple-touch-icon" href="./icon-192.png?v=__GAEM_BUILD_VER__" />
-  <title>GAEM — Midnight Crypt</title>
+  <title>Wizzed</title>
   <link rel="stylesheet" href="./style.css?v=__GAEM_BUILD_VER__" />
 </head>
 <body>
@@ -20,12 +20,11 @@
   <!-- Immediate Boot Loading Overlay (hidden once first world snapshot arrives) -->
   <div id="boot-loader" class="boot-loader">
     <div class="boot-card">
-      <div class="boot-title">GAEM</div>
-      <div class="boot-sub">MIDNIGHT CRYPT</div>
+      <div class="boot-title">WIZZED</div>
       <div class="boot-bar-wrap">
         <div id="boot-bar-fill" class="boot-bar-fill"></div>
       </div>
-      <div id="boot-status" class="boot-status">Downloading Crypt...</div>
+      <div id="boot-status" class="boot-status">Downloading Wizzed...</div>
     </div>
   </div>
 
@@ -33,8 +32,8 @@
   <div id="hud-left-stack" class="hud-left-stack">
     <div id="hud-top-left" class="hud-panel">
       <div class="hud-title-row">
-        <span class="game-logo">GAEM</span>
-        <span id="room-label" class="room-badge">Midnight Crypt</span>
+        <span class="game-logo">WIZZED</span>
+        <span id="room-label" class="room-badge">Camp</span>
         <span id="backend-badge" class="backend-badge">...</span>
       </div>
       <div class="hp-bar-wrap">
@@ -61,7 +60,7 @@
       <button id="btn-menu-toggle" class="icon-btn menu-toggle-btn" title="Menu" aria-expanded="false">☰ MENU</button>
       <div id="hud-toolbar-items" class="hud-toolbar-items">
         <button id="btn-cheatsheet" class="icon-btn" title="Spell Guide (Tab)">? SPELLS</button>
-        <button id="btn-hub" class="icon-btn" title="Wizard &amp; Leaderboard">CRYPT</button>
+        <button id="btn-hub" class="icon-btn" title="Wizard &amp; Leaderboard">WIZARD</button>
         <button id="btn-bgm" class="icon-btn" title="Toggle BGM">BGM OFF</button>
         <button id="btn-mute" class="icon-btn" title="Mute Audio">SFX ON</button>
         <button id="btn-touch-toggle" class="icon-btn" title="Toggle Touch Controls">TOUCH</button>
@@ -224,11 +223,11 @@
     </div>
   </div>
 
-  <!-- Hub Loadout & Crypt Leaderboard Modal -->
+  <!-- Hub Loadout & Leaderboard Modal -->
   <div id="hub-modal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <h2>MIDNIGHT CRYPT — WIZARD &amp; LEADERBOARD</h2>
+        <h2>WIZZED — WIZARD &amp; LEADERBOARD</h2>
         <button class="close-btn" data-close="hub-modal">X</button>
       </div>
       <div class="hub-grid">
@@ -250,7 +249,7 @@
           </div>
         </div>
         <div class="hub-col">
-          <h3>CRYPT MONOLITH (LEADERBOARD)</h3>
+          <h3>LEADERBOARD</h3>
           <div id="leaderboard-table" class="lb-table">Loading...</div>
         </div>
       </div>
@@ -261,7 +260,7 @@
   <div id="relic-modal" class="modal hidden">
     <div class="modal-card narrow">
       <div class="modal-head">
-        <h2>CHOOSE A CRYPT RELIC</h2>
+        <h2>CHOOSE A RELIC</h2>
         <span id="relic-timer" class="timer-pill">12s</span>
       </div>
       <div id="relic-choices" class="relic-choices"></div>
@@ -271,16 +270,16 @@
   <!-- Victory / Game Over Modal -->
   <div id="end-modal" class="modal hidden">
     <div class="modal-card narrow center">
-      <h2 id="end-title">CRYPT CLEARED!</h2>
+      <h2 id="end-title">FLOOR CLEARED!</h2>
       <p id="end-subtitle"></p>
       <div class="btn-row center">
-        <button id="btn-endless" class="primary-btn">DESCEND ENDLESS CRYPT</button>
+        <button id="btn-endless" class="primary-btn">DESCEND NEXT FLOOR</button>
         <button id="btn-end-hub" class="ghost-btn">BACK TO CAMPFIRE HUB</button>
       </div>
     </div>
   </div>
 
-  <div id="conn-toast" class="conn-toast hidden">Connecting to Midnight Crypt...</div>
+  <div id="conn-toast" class="conn-toast hidden">Connecting to Wizzed...</div>
 
   <script type="module" src="./main.js?v=__GAEM_BUILD_VER__"></script>
 </body>

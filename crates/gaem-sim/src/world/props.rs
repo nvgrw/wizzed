@@ -11,7 +11,7 @@ use super::physics::{dist_sq_point_to_segment, exp_lerp_factor};
 use super::tables::{
     MAGMA_MINE_BLAST_DAMAGE, MAGMA_MINE_BLAST_RADIUS, MAGMA_MINE_TRIGGER_RANGE,
     MOLTEN_BELL_BLAST_DAMAGE, MOLTEN_BELL_PULSE_DAMAGE, OIL_CASK_BLAST_DAMAGE,
-    OIL_CASK_BLAST_RADIUS, OIL_CASK_FUSE_SECS, OIL_CASK_OIL_ZONE_RADIUS,
+    OIL_CASK_BLAST_RADIUS, OIL_CASK_FUSE_SECS,
     TESLA_TURRET_BASE_DAMAGE, TESLA_TURRET_PULSE_SECS, TESLA_TURRET_RANGE,
 };
 use super::{DamageKind, Projectile, World, PRISM_RESPAWN_SECS};
@@ -878,9 +878,8 @@ impl World {
             ignores_armor: true,
             breaks_boss_ward: true,
         });
-        // Paint generous sticky burning oil zone (2.6t oil + inner 2.0t fire)
-        self.paint_overlay_circle(pos, OIL_CASK_OIL_ZONE_RADIUS, TileOverlayKind::Oil, 14.0, attacker);
-        self.paint_overlay_circle(pos, 2.0, TileOverlayKind::Fire, 7.0, attacker);
+        // Paint compact burning blast zone (without carpeting the whole room in 7s fire!)
+        self.paint_overlay_circle(pos, 1.4, TileOverlayKind::Fire, 2.6, attacker);
         self.break_cracked_walls_in_radius(pos, radius);
         self.pending_events.push(SimEvent::Explosion {
             x: pos.x,
@@ -910,7 +909,7 @@ impl World {
             ignores_armor: false,
             breaks_boss_ward: false,
         });
-        self.paint_overlay_circle(pos, radius * 0.8, TileOverlayKind::Fire, 5.5, owner);
+        self.paint_overlay_circle(pos, 1.2, TileOverlayKind::Fire, 2.2, owner);
         self.pending_events.push(SimEvent::Explosion {
             x: pos.x,
             y: pos.y,

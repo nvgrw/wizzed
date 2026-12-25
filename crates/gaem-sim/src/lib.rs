@@ -3365,4 +3365,36 @@ mod tests {
             b.y
         );
     }
+
+    #[test]
+    fn test_fire_nova_and_fireballs_never_self_damage_caster() {
+        let mut world = World::new_hub();
+        let pid = world.add_player("pyro".into(), "Pyro".into(), RobeColor::Crimson, WizardHat::PointedHood);
+        world.debug_teleport_player(pid, 13.5, 7.5);
+        world.debug_spawn_enemy(EnemyKind::TrainingDummy, 14.8, 7.5);
+
+        // 1. Fire Area Nova (FFF AoE) must NOT paint Fire under the caster's feet or damage caster!
+        push_and_cast(&mut world, pid, &[Element::Fire, Element::Fire, Element::Fire], (1.0, 0.0), CastMode::AoE);
+        for _ in 0..20 {
+            world.step(0.05);
+        }
+        let s1 = world.snapshot();
+        let p1 = s1.players.iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(p1.hp, p1.max_hp, "Fire Area Nova must never self-damage caster (hp={})", p1.hp);
+        assert_eq!(p1.status_burn, 0.0, "Fire Area Nova must never self-burn caster");
+        assert_ne!(
+            world.map().overlay(13, 7),
+            TileOverlayKind::Fire,
+            "Fire Area Nova must not paint Fire directly under the caster's feet"
+        );
+
+        // 2. Close-range FF Cluster Mortar hitting nearby dummy must NOT self-damage caster!
+        push_and_cast(&mut world, pid, &[Element::Fire, Element::Fire], (1.0, 0.0), CastMode::Forward);
+        for _ in 0..25 {
+            world.step(0.05);
+        }
+        let s2 = world.snapshot();
+        let p2 = s2.players.iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(p2.hp, p2.max_hp, "Close-range FF Cluster Mortar must not self-damage caster (hp={})", p2.hp);
+    }
 }

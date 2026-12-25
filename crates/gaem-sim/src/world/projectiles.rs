@@ -247,10 +247,7 @@ impl World {
             }
             if self.projectiles[i].ttl <= 0.0 {
                 to_remove[i] = true;
-                if matches!(
-                    kind,
-                    ProjectileKind::SteamOrb | ProjectileKind::OilPot | ProjectileKind::Fireball
-                ) {
+                if matches!(kind, ProjectileKind::SteamOrb | ProjectileKind::OilPot) {
                     impacts.push((i, step_pos));
                 }
                 continue;
@@ -262,12 +259,15 @@ impl World {
             let proj = self.projectiles[i].clone();
             match proj.kind {
                 ProjectileKind::Fireball => {
-                    let (r, kb) = if proj.power >= 3 {
-                        (2.8, 6.5)
+                    let is_cluster_sub = proj.power == 1 && proj.brazier_boosted;
+                    let (r, kb, fire_r, fire_ttl) = if proj.power >= 3 {
+                        (2.4, 6.0, 1.25, 2.6)
                     } else if proj.power == 2 {
-                        (2.0, 4.5)
+                        (1.55, 4.0, 0.85, 2.2)
+                    } else if is_cluster_sub {
+                        (0.85, 2.0, 0.0, 0.0)
                     } else {
-                        (1.65, 3.2)
+                        (1.20, 2.8, 0.55, 2.0)
                     };
                     self.apply_aoe_burst(AoeBurstSpec {
                         center: pos,
@@ -279,12 +279,34 @@ impl World {
                         ignores_armor: false,
                         breaks_boss_ward: false,
                     });
-                    self.paint_overlay_circle(pos, r * 0.85, TileOverlayKind::Fire, 5.5, proj.owner);
+                    if fire_r > 0.0 {
+                        if let Some(owner_pos) = proj.owner.and_then(|oid| {
+                            self.players.iter().find(|p| p.id == oid).map(|p| p.pos)
+                        }) {
+                            self.paint_overlay_circle_outside(
+                                pos,
+                                fire_r,
+                                owner_pos,
+                                1.05,
+                                TileOverlayKind::Fire,
+                                fire_ttl,
+                                proj.owner,
+                            );
+                        } else {
+                            self.paint_overlay_circle(
+                                pos,
+                                fire_r,
+                                TileOverlayKind::Fire,
+                                fire_ttl,
+                                proj.owner,
+                            );
+                        }
+                    }
                     if proj.power >= 3 {
                         self.break_cracked_walls_in_radius(pos, r);
-                        self.shake_intensity = self.shake_intensity.max(0.6);
+                        self.shake_intensity = self.shake_intensity.max(0.5);
                     }
-                    // FF = Cluster Ember Mortar: bursts into 4 fiery sub-munitions (power = 1, no recursion!)
+                    // FF = Cluster Ember Mortar: bursts into 4 compact fiery sub-embers (no extra floor fire spam!)
                     if proj.power == 2 {
                         for k in 0..4 {
                             let ang = (k as f32 + 0.5) * std::f32::consts::FRAC_PI_2;
@@ -296,7 +318,7 @@ impl World {
                                 pos: pos + sdir * 0.45,
                                 vel: sdir * 6.5,
                                 radius: 0.24,
-                                ttl: 0.36,
+                                ttl: 0.32,
                                 damage: 22.0,
                                 power: 1,
                                 owner: proj.owner,

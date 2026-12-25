@@ -444,7 +444,7 @@ impl World {
                     if self.players[pidx].self_frozen <= 0.0
                         && self.players[pidx].flame_grace_timer <= 0.0
                     {
-                        self.players[pidx].status_burn = self.players[pidx].status_burn.max(1.5);
+                        self.players[pidx].status_burn = self.players[pidx].status_burn.max(0.6);
                         self.damage_player(pid, OVERLAY_FIRE_PLAYER_DPS * dt, DamageKind::Fire, None, true);
                     }
                 }

@@ -1,6 +1,6 @@
 {
-  "name": "GAEM — Midnight Crypt",
-  "short_name": "GAEM",
+  "name": "Wizzed",
+  "short_name": "Wizzed",
   "description": "Co-op spell-weaving elemental dungeon crawler",
   "start_url": "./",
   "scope": "./",

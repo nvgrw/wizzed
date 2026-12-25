@@ -243,7 +243,7 @@ impl World {
                         .unwrap_or_else(|| "Wizard".to_string());
                     (name, true)
                 }
-                None => ("The Crypt".to_string(), false),
+                None => ("The Dungeon".to_string(), false),
             };
             self.handle_player_down(target_id, killer_name, attacker, is_ff);
         }
@@ -528,7 +528,7 @@ impl World {
             self.shatter_ice_wall(idx, owner);
         }
 
-        // Friendly fire on players (respects wall LOS!)
+        // Friendly fire on OTHER players (respects wall LOS; casters never blow themselves up!)
         if self.friendly_fire {
             let targets: Vec<PlayerId> = self
                 .players
@@ -536,14 +536,13 @@ impl World {
                 .filter(|p| {
                     p.alive
                         && p.pos.distance(center) <= radius
-                        && (Some(p.id) != owner || damage >= 50.0)
+                        && Some(p.id) != owner
                         && self.aoe_reaches(center, p.pos)
                 })
                 .map(|p| p.id)
                 .collect();
             for tid in targets {
-                let scale = if Some(tid) == owner { 0.35 } else { 0.55 };
-                self.damage_player(tid, damage * scale, kind, owner, false);
+                self.damage_player(tid, damage * 0.55, kind, owner, false);
             }
         }
     }
