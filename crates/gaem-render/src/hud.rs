@@ -289,7 +289,7 @@ pub fn build_hud_overlay(
                         let rx = rx.clamp(8.0, (virt_w - 8.0).max(8.0)).round();
                         let ry = ry.clamp(8.0, (virt_h - 8.0).max(8.0)).round();
                         let ret_col = [1.0, 0.98, 0.82, 0.98];
-                        // Crisp dark charcoal halo behind all 4 crosshair ticks + center pip for daylight legibility!
+                        // Crisp dark charcoal halo behind all 4 crosshair ticks for daylight legibility!
                         out.push(make_hud(rx - 5.0, ry - 1.0, 5.0, 3.0, SpriteId::WhitePixel, outline));
                         out.push(make_hud(rx + 1.0, ry - 1.0, 5.0, 3.0, SpriteId::WhitePixel, outline));
                         out.push(make_hud(rx - 1.0, ry - 5.0, 3.0, 5.0, SpriteId::WhitePixel, outline));
@@ -299,6 +299,64 @@ pub fn build_hud_overlay(
                         out.push(make_hud(rx + 2.0, ry, 3.0, 1.0, SpriteId::WhitePixel, ret_col));
                         out.push(make_hud(rx, ry - 4.0, 1.0, 3.0, SpriteId::WhitePixel, ret_col));
                         out.push(make_hud(rx, ry + 2.0, 1.0, 3.0, SpriteId::WhitePixel, ret_col));
+                    }
+
+                    // Crisp target lock-on corner brackets when aim points straight at a puzzle prop or enemy!
+                    let mut lock_pos: Option<(f32, f32, f32, [f32; 4])> = None;
+                    let mut best_d = 12.0_f32;
+                    for pr in &snap.props {
+                        if !pr.active
+                            || !matches!(
+                                pr.kind,
+                                PropKind::StoneBoulder | PropKind::OilCask | PropKind::GlassPrism
+                            )
+                        {
+                            continue;
+                        }
+                        let dx = pr.x - p.x;
+                        let dy = pr.y - p.y;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let max_r = if pr.kind == PropKind::GlassPrism { 10.0 } else { 6.0 };
+                        if dist > 0.35 && dist < max_r && dist < best_d {
+                            let cos_a = (dx * aim.x + dy * aim.y) / dist;
+                            if cos_a > 0.985 {
+                                best_d = dist;
+                                lock_pos = Some((pr.x, 0.55, pr.y, [0.42, 0.96, 1.0, 0.96]));
+                            }
+                        }
+                    }
+                    for e in &snap.enemies {
+                        if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
+                            continue;
+                        }
+                        let dx = e.x - p.x;
+                        let dy = e.y - p.y;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist > 0.35 && dist < best_d {
+                            let cos_a = (dx * aim.x + dy * aim.y) / dist;
+                            if cos_a > 0.985 {
+                                best_d = dist;
+                                lock_pos = Some((e.x, 0.65, e.y, [1.0, 0.86, 0.36, 0.96]));
+                            }
+                        }
+                    }
+                    if let Some((lx, ly, lz, lcol)) = lock_pos {
+                        if let Some((bx, by)) = camera.project_world_to_hud(Vec3::new(lx, ly, lz), virt_w, virt_h) {
+                            let bx = bx.round();
+                            let by = by.round();
+                            let r = 6.0_f32;
+                            // 4 crisp dark-outlined lock-on corner brackets
+                            for &(sx, sy) in &[(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                                let cx = bx + sx * r;
+                                let cy = by + sy * r;
+                                let hx = if sx < 0.0 { cx } else { cx - 3.0 };
+                                let vy = if sy < 0.0 { cy } else { cy - 3.0 };
+                                out.push(make_hud(hx - 1.0, cy - 1.0, 5.0, 3.0, SpriteId::WhitePixel, outline));
+                                out.push(make_hud(cx - 1.0, vy - 1.0, 3.0, 5.0, SpriteId::WhitePixel, outline));
+                                out.push(make_hud(hx, cy, 3.0, 1.0, SpriteId::WhitePixel, lcol));
+                                out.push(make_hud(cx, vy, 1.0, 3.0, SpriteId::WhitePixel, lcol));
+                            }
+                        }
                     }
                 }
             } else if !p.name.is_empty() {
@@ -867,10 +925,11 @@ pub fn push_corner_minimap(
         .find(|r| r.id == snap.map.active_room_id && minimap_room_visible(r))
     {
         if !active.label.is_empty() {
-            let scale = 0.70_f32;
-            let char_count = active.label.chars().count();
-            let glyph_w = (5.0 * scale).max(3.0);
-            let advance = (6.0 * scale).max(4.0);
+            let char_count = active.label.chars().count().max(1);
+            let max_label_w = panel_w + 10.0;
+            let raw_scale = (max_label_w / (char_count as f32 * 6.0)).clamp(0.46, 0.70);
+            let glyph_w = (5.0 * raw_scale).max(2.5);
+            let advance = (6.0 * raw_scale).max(3.2);
             let text_w = char_count as f32 * advance - (advance - glyph_w);
             let max_cx = (virt_w - safe_right_hud - 4.0 - text_w * 0.5).max(text_w * 0.5 + 4.0);
             let label_cx = (px + panel_w * 0.5).min(max_cx).round();
@@ -880,7 +939,7 @@ pub fn push_corner_minimap(
                 &active.label,
                 label_cx + 1.0,
                 label_y + 1.0,
-                scale,
+                raw_scale,
                 [0.04, 0.03, 0.08, 0.92],
             );
             push_pixel_text_centered(
@@ -888,7 +947,7 @@ pub fn push_corner_minimap(
                 &active.label,
                 label_cx,
                 label_y,
-                scale,
+                raw_scale,
                 [0.96, 0.94, 1.0, 0.98],
             );
         }

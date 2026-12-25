@@ -3,6 +3,7 @@ use gaem_proto::{
     PropKind, RelicKind, RobeColor, RoomKind, SimEvent, WizardHat,
 };
 use glam::Vec2;
+use rand::Rng;
 use rand_chacha::{rand_core::SeedableRng, ChaCha8Rng};
 use std::collections::VecDeque;
 
@@ -582,6 +583,8 @@ impl World {
         self.active_room_id = 0;
         self.summon_progress = 0.0;
         self.players_on_summon = 0;
+        self.floating_texts.clear();
+        self.flow_timer = 0.0;
 
         self.map = generate_procedural_floor(seed, floor);
         self.total_combat_rooms = self
@@ -595,7 +598,11 @@ impl World {
         let solo = self.players.len() == 1;
         let spawns = self.map.spawn_points.clone();
         for (i, p) in self.players.iter_mut().enumerate() {
-            let (sx, sy) = spawns[i % spawns.len().max(1)];
+            let (sx, sy) = if spawns.is_empty() {
+                (8.5, 6.5)
+            } else {
+                spawns[i % spawns.len()]
+            };
             p.pos = Vec2::new(sx, sy);
             p.vel = Vec2::ZERO;
             p.hp = p.max_hp;
@@ -628,11 +635,14 @@ impl World {
 
     pub fn continue_endless(&mut self) {
         let next_floor = self.current_floor.saturating_add(1).max(1);
-        let next_seed = self
-            .current_seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(next_floor as u64 + 17);
-        self.start_floor(next_seed, next_floor, true);
+        // Preserve the run's root seed across floors so `pick_biome_for_floor(seed, floor)`
+        // steps through its non-repeating 6-biome permutation without accidental repeats!
+        let run_seed = if self.current_seed == 0 {
+            self.rng.gen::<u64>()
+        } else {
+            self.current_seed
+        };
+        self.start_floor(run_seed, next_floor, true);
     }
 
     pub fn return_to_hub(&mut self) {
@@ -648,12 +658,18 @@ impl World {
         self.active_room_id = 0;
         self.summon_progress = 0.0;
         self.players_on_summon = 0;
+        self.floating_texts.clear();
+        self.flow_timer = 0.0;
         self.phase = GamePhase::Hub;
         self.populate_entities_from_map(0);
 
         let spawns = self.map.spawn_points.clone();
         for (i, p) in self.players.iter_mut().enumerate() {
-            let (sx, sy) = spawns[i % spawns.len().max(1)];
+            let (sx, sy) = if spawns.is_empty() {
+                (7.5, 6.5)
+            } else {
+                spawns[i % spawns.len()]
+            };
             p.pos = Vec2::new(sx, sy);
             p.vel = Vec2::ZERO;
             p.hp = p.max_hp;

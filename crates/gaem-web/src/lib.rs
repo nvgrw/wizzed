@@ -3,8 +3,7 @@ use std::collections::VecDeque;
 use gaem_audio::{event_to_sfx, spatial_pan, AudioEngine, BgmMode};
 use gaem_proto::movement::{
     collides_solid_tile, is_server_teleport, is_solid_prop, reconcile_player_timeline,
-    resolve_circle_against_props, step_player_motion, PendingMoveInput, PlayerMotionParams,
-    PlayerMotionState, PLAYER_RADIUS,
+    step_player_motion, PendingMoveInput, PlayerMotionParams, PlayerMotionState, PLAYER_RADIUS,
 };
 use gaem_proto::{
     BiomeKind, ChannelKind, Element, EnemyKind, EntityId, GamePhase, PlayerId, PropKind, RelicKind,
@@ -243,6 +242,7 @@ pub struct GaemWebClient {
     server_snapshot_age: f32,
     last_snapshot_arrival_time: f32,
     jitter_est: f32,
+    smooth_interp_delay: f32,
     rtt_est: f32,
     last_acked_seq: u32,
     last_acked_server_tick: u64,
@@ -269,14 +269,15 @@ fn init_wasm_diagnostics() {
 #[cfg(target_arch = "wasm32")]
 fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
     let sr = sample_rate.max(8000.0);
-    let audio = AudioEngine::new(sr);
+    let mut audio = AudioEngine::new(sr);
+    audio.set_bgm_enabled(false);
     GaemWebClient {
         renderer,
         audio,
         sample_rate: sr,
         muted: false,
         sfx_enabled: true,
-        bgm_enabled: true,
+        bgm_enabled: false,
         fallback_audio_active: false,
         reload_needed: false,
         pending_audio_cmds: Vec::with_capacity(64),
@@ -317,6 +318,7 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         server_snapshot_age: 0.0,
         last_snapshot_arrival_time: 0.0,
         jitter_est: 0.0,
+        smooth_interp_delay: MIN_INTERP_DELAY_SECS,
         rtt_est: 0.06,
         last_acked_seq: 0,
         last_acked_server_tick: 0,
@@ -532,11 +534,42 @@ impl GaemWebClient {
         self.reload_needed
     }
 
+    /// Fast zero-allocation check so JS skips `drain_audio_commands()` when idle at 60/120Hz.
+    pub fn has_audio_commands(&self) -> bool {
+        !self.pending_audio_cmds.is_empty()
+    }
+
     /// Drain queued stride-5 audio commands (`[kind, a, b, c, d, ...]`) for transfer
     /// to the dedicated-thread stereo `AudioWorkletProcessor`.
     pub fn drain_audio_commands(&mut self) -> js_sys::Int32Array {
         let arr = js_sys::Int32Array::from(self.pending_audio_cmds.as_slice());
         self.pending_audio_cmds.clear();
+        arr
+    }
+
+    /// Smart magnetic aim-assist for touch walk-to-aim: snaps smoothly onto the best clear-LOS
+    /// physical puzzle prop (`StoneBoulder`, `OilCask`, `GlassPrism`) or live enemy within a
+    /// generous forward cone of `(raw_ax, raw_ay)`. Returns `[ax, ay]`.
+    pub fn compute_aim_assist(&self, raw_ax: f32, raw_ay: f32) -> js_sys::Float32Array {
+        let arr = js_sys::Float32Array::new_with_length(2);
+        let (ax, ay) = if let Some(snap) = self.latest_snap.as_ref() {
+            let (px, py) = if self.pred_initialized {
+                (self.pred_x, self.pred_y)
+            } else if let Some(pid) = self.local_player_id {
+                snap.players
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| (p.x, p.y))
+                    .unwrap_or((0.0, 0.0))
+            } else {
+                (0.0, 0.0)
+            };
+            compute_aim_assist_dir(px, py, raw_ax, raw_ay, snap)
+        } else {
+            (raw_ax, raw_ay)
+        };
+        arr.set_index(0, ax);
+        arr.set_index(1, ay);
         arr
     }
 
@@ -572,7 +605,18 @@ impl GaemWebClient {
                 self.pred_initialized = false;
                 self.pred_vx = 0.0;
                 self.pred_vy = 0.0;
+                self.vis_err_x = 0.0;
+                self.vis_err_y = 0.0;
                 self.prev_server_local_pos = None;
+                self.prev_server_tiles_rev = None;
+                self.last_acked_seq = 0;
+                self.last_acked_server_tick = 0;
+                self.last_acked_sent_time = None;
+                self.last_acked_move = (0.0, 0.0);
+                self.last_snapshot_arrival_time = 0.0;
+                self.jitter_est = 0.0;
+                self.smooth_interp_delay = MIN_INTERP_DELAY_SECS;
+                self.rtt_est = 0.06;
                 self.aim_active_timer = 0.0;
                 self.explicit_aim_initialized = false;
                 self.auth_solid_props.clear();
@@ -828,32 +872,42 @@ impl GaemWebClient {
             .map(|prev| server_time > prev.server_time + 1e-4)
             .unwrap_or(true);
         if should_push {
-            if self.interp_frames.len() >= MAX_INTERP_FRAMES {
-                self.interp_frames.pop_front();
-            }
-            self.interp_frames.push_back(EntityPoseFrame {
-                server_time,
-                players: snap
-                    .players
-                    .iter()
-                    .map(|p| (p.id, p.x, p.y, p.aim_x, p.aim_y))
-                    .collect(),
-                enemies: snap
-                    .enemies
-                    .iter()
-                    .map(|e| (e.id, e.x, e.y, e.facing_x, e.facing_y))
-                    .collect(),
-                props: snap
-                    .props
-                    .iter()
-                    .map(|pr| (pr.id, pr.x, pr.y, pr.angle))
-                    .collect(),
-                projectiles: snap
-                    .projectiles
-                    .iter()
-                    .map(|pr| (pr.id, pr.x, pr.y))
-                    .collect(),
-            });
+            // Recycle popped frame allocations when buffer is full to avoid per-tick Vec churn!
+            let mut frame = if self.interp_frames.len() >= MAX_INTERP_FRAMES {
+                let mut reused = self.interp_frames.pop_front().unwrap();
+                reused.players.clear();
+                reused.enemies.clear();
+                reused.props.clear();
+                reused.projectiles.clear();
+                reused
+            } else {
+                EntityPoseFrame {
+                    server_time,
+                    players: Vec::with_capacity(snap.players.len()),
+                    enemies: Vec::with_capacity(snap.enemies.len()),
+                    props: Vec::with_capacity(snap.props.len()),
+                    projectiles: Vec::with_capacity(snap.projectiles.len()),
+                }
+            };
+            frame.server_time = server_time;
+            frame
+                .players
+                .extend(snap.players.iter().map(|p| (p.id, p.x, p.y, p.aim_x, p.aim_y)));
+            frame
+                .enemies
+                .extend(snap.enemies.iter().map(|e| (e.id, e.x, e.y, e.facing_x, e.facing_y)));
+            frame
+                .props
+                .extend(snap.props.iter().map(|pr| (pr.id, pr.x, pr.y, pr.angle)));
+            frame
+                .projectiles
+                .extend(snap.projectiles.iter().map(|pr| (pr.id, pr.x, pr.y)));
+            // Keep sorted by ID so 60/120Hz interpolation uses O(log N) binary search instead of O(N^2)!
+            frame.players.sort_unstable_by_key(|x| x.0);
+            frame.enemies.sort_unstable_by_key(|x| x.0);
+            frame.props.sort_unstable_by_key(|x| x.0);
+            frame.projectiles.sort_unstable_by_key(|x| x.0);
+            self.interp_frames.push_back(frame);
         }
 
         // 3. Authoritative input-history replay reconciliation (RTT-independent even on 500–1500ms cellular!)
@@ -1174,9 +1228,12 @@ impl GaemWebClient {
                 // Gentle phase lock absorbs cellular packet jitter without warping entity speed.
                 self.server_clock += clock_err * (1.0 - (-4.0 * clamped_dt).exp());
             }
-            let interp_delay = (MIN_INTERP_DELAY_SECS + self.jitter_est * 1.4)
+            let target_delay = (MIN_INTERP_DELAY_SECS + self.jitter_est * 1.4)
                 .clamp(MIN_INTERP_DELAY_SECS, MAX_INTERP_DELAY_SECS);
-            let render_time = self.server_clock - interp_delay;
+            // Smoothly slew interp_delay (never faster than +0.45x wall time) so render_time never rewinds!
+            let max_step = clamped_dt * 0.45;
+            self.smooth_interp_delay += (target_delay - self.smooth_interp_delay).clamp(-max_step, max_step);
+            let render_time = self.server_clock - self.smooth_interp_delay;
             apply_entity_interpolation(
                 snap,
                 &self.interp_frames,
@@ -1266,22 +1323,6 @@ impl GaemWebClient {
                         }
                         if self.vis_err_y.abs() < 0.002 {
                             self.vis_err_y = 0.0;
-                        }
-
-                        // Final solid-prop + tile clamp ensures prediction never clips into boulders/torches.
-                        if p.alive {
-                            (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
-                                resolve_circle_against_props(
-                                    self.pred_x,
-                                    self.pred_y,
-                                    self.pred_vx,
-                                    self.pred_vy,
-                                    PLAYER_RADIUS,
-                                    true,
-                                    p.self_frozen > 0.0,
-                                    &snap.map,
-                                    &self.auth_solid_props,
-                                );
                         }
                     }
 
@@ -1529,8 +1570,10 @@ fn apply_entity_interpolation(
             if Some(p.id) == local_player_id {
                 continue;
             }
-            if let Some(&(_, bx, by, bax, bay)) = b.players.iter().find(|e| e.0 == p.id) {
-                if let Some(&(_, ax, ay, aax, aay)) = a.players.iter().find(|e| e.0 == p.id) {
+            if let Ok(bi) = b.players.binary_search_by_key(&p.id, |e| e.0) {
+                let (_, bx, by, bax, bay) = b.players[bi];
+                if let Ok(ai) = a.players.binary_search_by_key(&p.id, |e| e.0) {
+                    let (_, ax, ay, aax, aay) = a.players[ai];
                     let (nx, ny) = lerp_pos_clamped(ax, ay, bx, by, alpha);
                     p.x = nx;
                     p.y = ny;
@@ -1544,8 +1587,10 @@ fn apply_entity_interpolation(
         }
 
         for e in &mut snap.enemies {
-            if let Some(&(_, bx, by, bfx, bfy)) = b.enemies.iter().find(|x| x.0 == e.id) {
-                if let Some(&(_, ax, ay, afx, afy)) = a.enemies.iter().find(|x| x.0 == e.id) {
+            if let Ok(bi) = b.enemies.binary_search_by_key(&e.id, |x| x.0) {
+                let (_, bx, by, bfx, bfy) = b.enemies[bi];
+                if let Ok(ai) = a.enemies.binary_search_by_key(&e.id, |x| x.0) {
+                    let (_, ax, ay, afx, afy) = a.enemies[ai];
                     let (nx, ny) = lerp_pos_clamped(ax, ay, bx, by, alpha);
                     e.x = nx;
                     e.y = ny;
@@ -1559,8 +1604,10 @@ fn apply_entity_interpolation(
         }
 
         for pr in &mut snap.props {
-            if let Some(&(_, bx, by, bang)) = b.props.iter().find(|x| x.0 == pr.id) {
-                if let Some(&(_, ax, ay, aang)) = a.props.iter().find(|x| x.0 == pr.id) {
+            if let Ok(bi) = b.props.binary_search_by_key(&pr.id, |x| x.0) {
+                let (_, bx, by, bang) = b.props[bi];
+                if let Ok(ai) = a.props.binary_search_by_key(&pr.id, |x| x.0) {
+                    let (_, ax, ay, aang) = a.props[ai];
                     let (nx, ny) = lerp_pos_clamped(ax, ay, bx, by, alpha);
                     pr.x = nx;
                     pr.y = ny;
@@ -1573,8 +1620,10 @@ fn apply_entity_interpolation(
         }
 
         for proj in &mut snap.projectiles {
-            if let Some(&(_, bx, by)) = b.projectiles.iter().find(|x| x.0 == proj.id) {
-                if let Some(&(_, ax, ay)) = a.projectiles.iter().find(|x| x.0 == proj.id) {
+            if let Ok(bi) = b.projectiles.binary_search_by_key(&proj.id, |x| x.0) {
+                let (_, bx, by) = b.projectiles[bi];
+                if let Ok(ai) = a.projectiles.binary_search_by_key(&proj.id, |x| x.0) {
+                    let (_, ax, ay) = a.projectiles[ai];
                     let (nx, ny) = lerp_pos_clamped(ax, ay, bx, by, alpha);
                     proj.x = nx;
                     proj.y = ny;
@@ -1771,10 +1820,99 @@ fn ray_circle_hit_dist(
     }
 }
 
+/// Pure-Rust smart cone aim-assist: snaps `(raw_ax, raw_ay)` smoothly onto the best clear-LOS
+/// physical puzzle prop (`StoneBoulder`, `OilCask`, `GlassPrism`) or live enemy within a generous
+/// forward cone, making walk-to-aim puzzles & combat effortless on mobile!
+fn compute_aim_assist_dir(
+    px: f32,
+    py: f32,
+    raw_ax: f32,
+    raw_ay: f32,
+    snap: &WorldSnapshot,
+) -> (f32, f32) {
+    let raw_len = (raw_ax * raw_ax + raw_ay * raw_ay).sqrt();
+    if raw_len < 1e-4 {
+        return (raw_ax, raw_ay);
+    }
+    let rx = raw_ax / raw_len;
+    let ry = raw_ay / raw_len;
+
+    let mut best_score = f32::MAX;
+    let mut best_dir: Option<(f32, f32)> = None;
+
+    // 1. Physical puzzle props (StoneBoulder, OilCask, GlassPrism): generous close-range snap!
+    for pr in &snap.props {
+        if !pr.active {
+            continue;
+        }
+        let max_range = match pr.kind {
+            PropKind::GlassPrism => 9.5,
+            PropKind::StoneBoulder | PropKind::OilCask => 5.5,
+            _ => continue,
+        };
+        let dx = pr.x - px;
+        let dy = pr.y - py;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 0.35 || dist > max_range {
+            continue;
+        }
+        let ux = dx / dist;
+        let uy = dy / dist;
+        let cos_a = ux * rx + uy * ry;
+        let min_cos = if dist < 4.0 { 0.56 } else { 0.72 };
+        if cos_a < min_cos {
+            continue;
+        }
+        let wall_d = raycast_solid_tile_dda(px, py, ux, uy, dist, &snap.map);
+        if wall_d + 0.45 < dist {
+            continue;
+        }
+        let angle_pen = (1.0 - cos_a) * 9.0;
+        let score = dist * 0.65 + angle_pen - 1.2;
+        if score < best_score {
+            best_score = score;
+            best_dir = Some((ux, uy));
+        }
+    }
+
+    // 2. Live hostile enemies & Boss within 11.5 tiles
+    for e in &snap.enemies {
+        if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
+            continue;
+        }
+        let dx = e.x - px;
+        let dy = e.y - py;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 0.35 || dist > 11.5 {
+            continue;
+        }
+        let ux = dx / dist;
+        let uy = dy / dist;
+        let cos_a = ux * rx + uy * ry;
+        let min_cos = if dist < 4.2 { 0.64 } else { 0.78 };
+        if cos_a < min_cos {
+            continue;
+        }
+        let wall_d = raycast_solid_tile_dda(px, py, ux, uy, dist, &snap.map);
+        if wall_d + 0.45 < dist {
+            continue;
+        }
+        let angle_pen = (1.0 - cos_a) * 11.0;
+        let score = dist * 0.72 + angle_pen;
+        if score < best_score {
+            best_score = score;
+            best_dir = Some((ux, uy));
+        }
+    }
+
+    best_dir.unwrap_or((rx, ry))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gaem_proto::TileOverlayKind;
+    use gaem_proto::movement::resolve_circle_against_props;
+    use gaem_proto::{PropSnapshot, TileOverlayKind};
 
     #[test]
     fn ortho_screen_to_world_dir_cardinals() {
@@ -1797,6 +1935,8 @@ mod tests {
             width: 8,
             height: 8,
             tiles_rev: 1,
+            biome: BiomeKind::default(),
+            biome_seed: 0,
             tiles: {
                 let mut t = vec![TileKind::Floor; 64];
                 for i in 0..8 {
@@ -1835,6 +1975,8 @@ mod tests {
             width: 8,
             height: 8,
             tiles_rev: 1,
+            biome: BiomeKind::default(),
+            biome_seed: 0,
             tiles: {
                 let mut t = vec![TileKind::Floor; 64];
                 for i in 0..8 {
@@ -1856,5 +1998,66 @@ mod tests {
         // Short max_reach stops before wall.
         let d_short = raycast_solid_tile_dda(2.5, 3.5, 1.0, 0.0, 2.0, &map);
         assert!((d_short - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn aim_assist_snaps_to_boulder_in_cone_and_ignores_wall_occluded() {
+        let mut tiles = vec![TileKind::Floor; 64];
+        for i in 0..8 {
+            tiles[i] = TileKind::Wall;
+            tiles[56 + i] = TileKind::Wall;
+            tiles[i * 8] = TileKind::Wall;
+            tiles[i * 8 + 7] = TileKind::Wall;
+        }
+        let snap = WorldSnapshot {
+            tick: 1,
+            time: 0.05,
+            friendly_fire: true,
+            phase: GamePhase::Hub,
+            map: TileMapSnapshot {
+                width: 8,
+                height: 8,
+                tiles_rev: 1,
+                biome: BiomeKind::default(),
+                biome_seed: 0,
+                tiles,
+                overlays: vec![TileOverlayKind::None; 64],
+                rooms: vec![],
+                active_room_id: 0,
+            },
+            players: vec![],
+            enemies: vec![],
+            props: vec![PropSnapshot {
+                id: 1,
+                kind: PropKind::StoneBoulder,
+                x: 5.0,
+                y: 4.5,
+                vx: 0.0,
+                vy: 0.0,
+                radius: 0.48,
+                hp: 100.0,
+                max_hp: 100.0,
+                heat: 0.0,
+                charge: 0.0,
+                angle: 0.0,
+                active: true,
+                owner: None,
+                relic_kind: None,
+            }],
+            projectiles: vec![],
+            beams: vec![],
+            singularities: vec![],
+            spawn_telegraphs: vec![],
+            floating_texts: vec![],
+            events: vec![],
+            summon_progress: 0.0,
+            players_on_summon: 0,
+            hitstop_secs: 0.0,
+            shake_intensity: 0.0,
+        };
+        let (ax, ay) = compute_aim_assist_dir(2.5, 3.5, 1.0, 0.0, &snap);
+        let expected_dx = 2.5_f32 / (2.5_f32.hypot(1.0));
+        let expected_dy = 1.0_f32 / (2.5_f32.hypot(1.0));
+        assert!((ax - expected_dx).abs() < 1e-4 && (ay - expected_dy).abs() < 1e-4);
     }
 }

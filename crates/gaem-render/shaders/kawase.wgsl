@@ -60,6 +60,10 @@ fn fs_up(in: FullOut) -> @location(0) vec4<f32> {
     let s6 = textureSample(t_src, s_lin, in.uv + vec2<f32>(0.0, -hp.y * 2.0)).rgb;
     let s7 = textureSample(t_src, s_lin, in.uv + vec2<f32>(-hp.x, -hp.y)).rgb * 2.0;
     let up = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) / 12.0;
-    let base = textureSample(t_add, s_add, in.uv).rgb;
-    return vec4<f32>(base * u_kawase.step_params.w + up * 0.78, 1.0);
+    let add_w = u_kawase.step_params.w;
+    if (add_w > 0.001) {
+        let base = textureSample(t_add, s_add, in.uv).rgb;
+        return vec4<f32>(base * add_w + up * 0.78, 1.0);
+    }
+    return vec4<f32>(up * 0.78, 1.0);
 }

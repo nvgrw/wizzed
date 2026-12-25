@@ -109,46 +109,53 @@ fn shade_world_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {
     let to_cam = u_scene.camera_pos_time.xyz - in.world_pos;
     let cam_dist = length(to_cam);
     let v_dir = to_cam / max(cam_dist, 0.0001);
-    let n = normalize(in.normal);
+    let n = safe_normalize3(in.normal, vec3<f32>(0.0, 1.0, 0.0));
 
     // Strictly non-overloaded material channels: emissives NEVER receive Blinn-Phong specular!
     let mat_a = in.color_ao.a;
     let emissive = max(mat_a, 0.0);
     let shiny = select(clamp(-mat_a, 0.0, 1.0), 0.0, emissive > 0.01);
 
-    let light_res = eval_lighting_3d(in.world_pos, n, v_dir, shiny);
-
-    // Biome-aware shadow band: cooler purple-indigo in crypts, airy teal/violet outdoors!
-    let direct_luma = dot(light_res.diffuse, vec3<f32>(0.299, 0.587, 0.114));
-    let shadow_t = 1.0 - smoothstep(0.05, 0.36, direct_luma);
-    let is_outdoor = u_scene.sun_color_mist.w > 0.5;
-    let shadow_tint = select(vec3<f32>(0.82, 0.76, 1.26), vec3<f32>(0.86, 0.92, 1.14), is_outdoor);
-    let cool_ambient = u_scene.ambient_hdr.rgb * mix(
-        vec3<f32>(1.0, 1.0, 1.0),
-        shadow_tint,
-        shadow_t
-    );
-
-    var lit = base * (cool_ambient + light_res.diffuse);
-
-    // Crisp cel specular dot (non-emissive shiny materials only)
-    if (shiny > 0.01) {
-        lit = lit + light_res.specular * mix(vec3<f32>(0.86, 0.90, 1.0), base + vec3<f32>(0.22), 0.36);
-    }
-
-    // Single crisp Fresnel rim band on vertical 3D silhouettes & shiny edges (never on pure emissives)
-    let fresnel = clamp(1.0 - max(dot(n, v_dir), 0.0), 0.0, 1.0);
-    let rim_band = smoothstep(0.62, 0.72, fresnel);
-    let non_floor = 1.0 - smoothstep(0.84, 0.96, n.y);
-    let non_emissive = 1.0 - smoothstep(0.05, 0.20, emissive);
-    let base_rim = select(vec3<f32>(0.042, 0.060, 0.18), u_scene.sun_color_mist.rgb * 0.22, is_outdoor);
-    let rim_col = base_rim + min(light_res.diffuse, vec3<f32>(1.0)) * 0.24;
-    lit = lit + rim_col * (rim_band * non_emissive * (0.28 * non_floor + 0.36 * shiny));
-
-    // Pure linear HDR emissive radiance (>1.0 naturally crosses bloom threshold while stone stays <1.0!)
-    if (emissive > 0.01) {
+    var lit: vec3<f32>;
+    if (emissive >= 0.85) {
+        // Fast-path for pure emissive flames/crystals/eyes: skip 12-light + 96-occluder loop!
         let em_hdr = mix(0.85, 1.45 + emissive * 1.40, smoothstep(0.05, 0.95, emissive));
-        lit = max(lit, base * em_hdr);
+        lit = base * em_hdr;
+    } else {
+        let light_res = eval_lighting_3d(in.world_pos, n, v_dir, shiny);
+
+        // Biome-aware shadow band: cooler purple-indigo in crypts, airy teal/violet outdoors!
+        let direct_luma = dot(light_res.diffuse, vec3<f32>(0.299, 0.587, 0.114));
+        let shadow_t = 1.0 - smoothstep(0.05, 0.36, direct_luma);
+        let is_outdoor = u_scene.sun_color_mist.w > 0.5;
+        let shadow_tint = select(vec3<f32>(0.82, 0.76, 1.26), vec3<f32>(0.86, 0.92, 1.14), is_outdoor);
+        let cool_ambient = u_scene.ambient_hdr.rgb * mix(
+            vec3<f32>(1.0, 1.0, 1.0),
+            shadow_tint,
+            shadow_t
+        );
+
+        lit = base * (cool_ambient + light_res.diffuse);
+
+        // Crisp cel specular dot (non-emissive shiny materials only)
+        if (shiny > 0.01) {
+            lit = lit + light_res.specular * mix(vec3<f32>(0.86, 0.90, 1.0), base + vec3<f32>(0.22), 0.36);
+        }
+
+        // Single crisp Fresnel rim band on vertical 3D silhouettes & shiny edges (never on pure emissives)
+        let fresnel = clamp(1.0 - max(dot(n, v_dir), 0.0), 0.0, 1.0);
+        let rim_band = smoothstep(0.62, 0.72, fresnel);
+        let non_floor = 1.0 - smoothstep(0.84, 0.96, n.y);
+        let non_emissive = 1.0 - smoothstep(0.05, 0.20, emissive);
+        let base_rim = select(vec3<f32>(0.042, 0.060, 0.18), u_scene.sun_color_mist.rgb * 0.22, is_outdoor);
+        let rim_col = base_rim + min(light_res.diffuse, vec3<f32>(1.0)) * 0.24;
+        lit = lit + rim_col * (rim_band * non_emissive * (0.28 * non_floor + 0.36 * shiny));
+
+        // Pure linear HDR emissive radiance (>1.0 naturally crosses bloom threshold while stone stays <1.0!)
+        if (emissive > 0.01) {
+            let em_hdr = mix(0.85, 1.45 + emissive * 1.40, smoothstep(0.05, 0.95, emissive));
+            lit = max(lit, base * em_hdr);
+        }
     }
 
     // Biome atmospheric depth fog
@@ -185,7 +192,7 @@ fn fs_opaque(in: WorldOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_atlas, s_atlas, in.uv);
     let fow_uv = clamp(in.world_pos.xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let fow_vis = textureSample(t_fow, s_fow, fow_uv).r;
-    if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < -0.14) {
+    if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < 0.02) {
         discard;
     }
     let lit = shade_world_linear(in, tex, fow_vis);
@@ -196,18 +203,66 @@ fn fs_opaque(in: WorldOut) -> @location(0) vec4<f32> {
     return vec4<f32>(lit, out_a);
 }
 
+/// Fast shadow-free 4-light shading for translucent 3D volumes (`SteamPuff`, `ShieldDome`, `IceCube`, `Prism`)
+/// — cuts mobile GPU fill cost dramatically while keeping crisp Fresnel glass/vapor sheen!
+fn shade_alpha_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {
+    let base = tex.rgb * in.color_ao.rgb * in.tint.rgb;
+    let to_cam = u_scene.camera_pos_time.xyz - in.world_pos;
+    let cam_dist = length(to_cam);
+    let v_dir = to_cam / max(cam_dist, 0.0001);
+    let n = safe_normalize3(in.normal, vec3<f32>(0.0, 1.0, 0.0));
+
+    let emissive = max(in.color_ao.a, 0.0);
+    var accum = u_scene.ambient_hdr.rgb;
+    let sun_strength = u_scene.sun_dir_strength.w;
+    if (sun_strength > 0.01) {
+        let sun_dir = safe_normalize3(u_scene.sun_dir_strength.xyz, vec3<f32>(0.0, 1.0, 0.0));
+        let ndotl = max(dot(n, sun_dir), 0.22);
+        accum = accum + u_scene.sun_color_mist.rgb * (sun_strength * ndotl * 0.88);
+    }
+
+    let light_count = min(u32(u_scene.counts_flags.x + 0.5), 4u);
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        if (i >= light_count) {
+            break;
+        }
+        let light = u_scene.lights[i];
+        let to_l = light.pos_radius.xyz - in.world_pos;
+        let d2 = dot(to_l, to_l);
+        let r = light.pos_radius.w;
+        if (d2 < r * r) {
+            let d = sqrt(max(d2, 0.0001));
+            let nd = clamp(1.0 - d / max(r, 0.1), 0.0, 1.0);
+            accum = accum + light.color_kind.rgb * (nd * nd * 0.85);
+        }
+    }
+
+    var lit = base * accum;
+    let fresnel = clamp(1.0 - max(dot(n, v_dir), 0.0), 0.0, 1.0);
+    lit = lit + (base + vec3<f32>(0.25)) * (fresnel * fresnel * 0.32);
+    if (emissive > 0.01) {
+        let em_hdr = mix(0.85, 1.45 + emissive * 1.40, smoothstep(0.05, 0.95, emissive));
+        lit = max(lit, base * em_hdr);
+    }
+    if (u_scene.mist_color_params.w > 0.5) {
+        let mist_factor = 1.0 - smoothstep(0.08, 0.88, fow_vis);
+        lit = mix(lit, u_scene.mist_color_params.rgb, mist_factor);
+    }
+    return clamp(lit * u_scene.ambient_hdr.w, vec3<f32>(0.0), vec3<f32>(64.0));
+}
+
 @fragment
 fn fs_alpha(in: WorldOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_atlas, s_atlas, in.uv);
     let fow_uv = clamp(in.world_pos.xz * u_scene.map_inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let fow_vis = textureSample(t_fow, s_fow, fow_uv).r;
-    if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < -0.14) {
+    if (u_scene.counts_flags.w > 0.5 && in.world_pos.y < 0.02) {
         discard;
     }
     let alpha = tex.a * in.tint.a;
     if (alpha < 0.04) {
         discard;
     }
-    let lit = shade_world_linear(in, tex, fow_vis);
+    let lit = shade_alpha_linear(in, tex, fow_vis);
     return vec4<f32>(lit, alpha);
 }

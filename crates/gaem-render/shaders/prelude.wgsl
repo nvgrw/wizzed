@@ -97,12 +97,21 @@ fn eval_shadow_vis(lpos_xz: vec2<f32>, sp_xz: vec2<f32>, occ_count: u32, dark_vi
     return 1.0;
 }
 
+/// Guarded unit-vector normalization preventing `0 / 0` NaNs from poisoning HDR Kawase bloom!
+fn safe_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 1e-8) {
+        return v * inverseSqrt(l2);
+    }
+    return fallback;
+}
+
 /// 3-band stepped cel lighting + crisp cel specular dot (non-emissive shiny surfaces only)
 /// unified across BOTH 3D dungeon geometry & sculpted 3D character/mob models!
 fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, shiny: f32) -> LightingResult {
     let light_count = u32(u_scene.counts_flags.x + 0.5);
     let occ_count = u32(u_scene.counts_flags.y + 0.5);
-    let n = normalize(normal);
+    let n = safe_normalize3(normal, vec3<f32>(0.0, 1.0, 0.0));
     // Texel-snapped world lighting position (16-px tile grid) unifying 3D cel lighting & shadows with pixel tiles!
     let lp = (floor(world_pos * 16.0) + vec3<f32>(0.5)) / 16.0;
     // Push shadow sample slightly off wall faces along XZ normal so lit faces don't self-shadow
@@ -116,7 +125,7 @@ fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, s
     // Directional outdoor sun/moon (or faint vault rim) 3-band cel light
     let sun_strength = u_scene.sun_dir_strength.w;
     if (sun_strength > 0.01) {
-        let sun_dir = normalize(u_scene.sun_dir_strength.xyz);
+        let sun_dir = safe_normalize3(u_scene.sun_dir_strength.xyz, vec3<f32>(0.0, 1.0, 0.0));
         let sun_raw = clamp(dot(n, sun_dir), 0.0, 1.0);
         let sun_mid = smoothstep(0.16, 0.25, sun_raw);
         let sun_hi = smoothstep(0.58, 0.68, sun_raw);
@@ -124,7 +133,7 @@ fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, s
         let sun_col = u_scene.sun_color_mist.rgb * sun_strength;
         diff_accum = diff_accum + sun_col * sun_cel;
         if (shiny > 0.01) {
-            let h_sun = normalize(sun_dir + v_dir);
+            let h_sun = safe_normalize3(sun_dir + v_dir, n);
             let sun_ndoth = max(dot(n, h_sun), 0.0);
             let sun_spec = smoothstep(spec_thresh, spec_thresh + 0.05, sun_ndoth) * spec_gain;
             spec_accum = spec_accum + sun_col * (sun_spec * 0.85);
@@ -166,7 +175,7 @@ fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, s
         diff_accum = diff_accum + ramped_col * (atten * cel_ndotl * vis);
 
         if (shiny > 0.01) {
-            let h_vec = normalize(ldir + v_dir);
+            let h_vec = safe_normalize3(ldir + v_dir, n);
             let ndoth = max(dot(n, h_vec), 0.0);
             let spec_dot = smoothstep(spec_thresh, spec_thresh + 0.05, ndoth) * spec_gain;
             spec_accum = spec_accum + ramped_col * (spec_dot * atten * vis);
@@ -187,7 +196,7 @@ fn eval_billboard_light(world_pos: vec3<f32>, flat_xz: bool) -> vec3<f32> {
     var accum = u_scene.ambient_hdr.rgb;
     let sun_strength = u_scene.sun_dir_strength.w;
     if (sun_strength > 0.01) {
-        let sun_ndotl = max(dot(n, normalize(u_scene.sun_dir_strength.xyz)), 0.36);
+        let sun_ndotl = max(dot(n, safe_normalize3(u_scene.sun_dir_strength.xyz, vec3<f32>(0.0, 1.0, 0.0))), 0.36);
         accum = accum + u_scene.sun_color_mist.rgb * (sun_strength * sun_ndotl * 0.85);
     }
     for (var i: u32 = 0u; i < MAX_LIGHTS; i = i + 1u) {

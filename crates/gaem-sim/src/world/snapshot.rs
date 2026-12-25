@@ -1,8 +1,8 @@
 use gaem_proto::{
-    public_id_for_account, EnemyKind, EnemySnapshot, EntityId, GamePhase, PlayerId,
-    PlayerSnapshot, ProjectileSnapshot, PropKind, PropSnapshot, RelicKind, SimEvent,
-    SingularitySnapshot, SpawnTelegraph, TileKind, TileMapSnapshot, TileOverlayKind,
-    WorldSnapshot,
+    public_id_for_account, CompactTileMap, CompactWorldSnapshot, EnemyKind, EnemySnapshot,
+    EntityId, GamePhase, PlayerId, PlayerSnapshot, ProjectileSnapshot, PropKind, PropSnapshot,
+    RelicKind, SimEvent, SingularitySnapshot, SpawnTelegraph, TileKind, TileMapSnapshot,
+    TileOverlayKind, WorldSnapshot,
 };
 use glam::Vec2;
 
@@ -15,10 +15,211 @@ impl World {
     // -------------------------------------------------------------------------
     // Snapshot & ASCII Debug Renderer
     // -------------------------------------------------------------------------
-    /// Produce a snapshot AND drain `pending_events` (intended for the authoritative tick broadcast).
+    /// Produce a snapshot AND drain `pending_events` (intended for headless inspection/tests).
     pub fn snapshot(&mut self) -> WorldSnapshot {
         let events = std::mem::take(&mut self.pending_events);
         self.build_snapshot(events)
+    }
+
+    /// Encode base tiles directly into RLE without cloning the full `10,800`-tile array.
+    pub fn rle_encode_tiles(&self) -> Vec<(u8, u16)> {
+        CompactWorldSnapshot::rle_encode_tiles(&self.map.tiles)
+    }
+
+    /// Current base-tile revision number (for server-side RLE caching).
+    #[inline]
+    pub fn map_tiles_rev(&self) -> u32 {
+        self.map.tiles_rev
+    }
+
+    /// Build a wire-ready `CompactWorldSnapshot` directly from `&mut World` (drains `pending_events`),
+    /// avoiding per-tick `tiles`/`overlays` clones & full-grid overlay scans, and strictly FoW-culling
+    /// both undiscovered `rooms` and overlays inside undiscovered rooms!
+    pub fn snapshot_compact(&mut self, include_tiles: bool) -> CompactWorldSnapshot {
+        let events = std::mem::take(&mut self.pending_events);
+        let tiles_rle = if include_tiles {
+            Some(CompactWorldSnapshot::rle_encode_tiles(&self.map.tiles))
+        } else {
+            None
+        };
+        let w = self.map.width as usize;
+        let mut overlays_sparse = Vec::with_capacity(self.map.active_overlays.len());
+        for &idx in &self.map.active_overlays {
+            if let Some(&ov) = self.map.overlays.get(idx) {
+                if ov != TileOverlayKind::None && w > 0 {
+                    let tx = (idx % w) as f32 + 0.5;
+                    let ty = (idx / w) as f32 + 0.5;
+                    if self.is_pos_visible_in_snapshot(Vec2::new(tx, ty)) {
+                        overlays_sparse.push((idx as u16, ov as u8));
+                    }
+                }
+            }
+        }
+        let rooms = if matches!(self.phase, GamePhase::Hub) {
+            self.map.rooms.clone()
+        } else {
+            self.map
+                .rooms
+                .iter()
+                .filter(|r| r.discovered)
+                .cloned()
+                .collect()
+        };
+
+        CompactWorldSnapshot {
+            tick: self.tick,
+            time: self.time,
+            friendly_fire: self.friendly_fire,
+            phase: self.phase.clone(),
+            map: CompactTileMap {
+                width: self.map.width,
+                height: self.map.height,
+                tiles_rev: self.map.tiles_rev,
+                biome: self.map.biome,
+                biome_seed: self.map.biome_seed,
+                tiles_rle,
+                overlays_sparse,
+                rooms,
+                active_room_id: self.active_room_id,
+            },
+            players: self
+                .players
+                .iter()
+                .map(|p| PlayerSnapshot {
+                    id: p.id,
+                    public_id: public_id_for_account(&p.account_id),
+                    name: p.name.clone(),
+                    last_acked_seq: p.last_acked_seq,
+                    x: p.pos.x,
+                    y: p.pos.y,
+                    vx: p.vel.x,
+                    vy: p.vel.y,
+                    aim_x: p.aim.x,
+                    aim_y: p.aim.y,
+                    hp: p.hp,
+                    max_hp: p.max_hp,
+                    alive: p.alive,
+                    second_wind_ready: p.second_wind_ready,
+                    robe: p.robe,
+                    hat: p.hat,
+                    relics: p.relics.clone(),
+                    queue: p.queue.clone(),
+                    status_wet: p.status_wet,
+                    status_burn: p.status_burn,
+                    status_frozen: p.status_frozen,
+                    self_frozen: p.self_frozen,
+                    ward_element: p.ward_element,
+                    ward_hp: p.ward_hp,
+                    channeling: p.channeling,
+                    anim_frame: ((p.anim_time as u32) % 4) as u8,
+                    facing_left: p.facing_left,
+                    hit_flash: p.hit_flash,
+                    heal_cd: p.heal_cd,
+                    heal_max_cd: PLAYER_HEAL_COOLDOWN,
+                    speed_boost: p.speed_boost_timer > 0.0,
+                    invuln_timer: p.invuln_timer,
+                })
+                .collect(),
+            enemies: self
+                .enemies
+                .iter()
+                .filter(|e| self.is_pos_visible_in_snapshot(e.pos))
+                .map(|e| EnemySnapshot {
+                    id: e.id,
+                    kind: e.kind,
+                    x: e.pos.x,
+                    y: e.pos.y,
+                    vx: e.vel.x,
+                    vy: e.vel.y,
+                    facing_x: e.facing.x,
+                    facing_y: e.facing.y,
+                    hp: e.hp,
+                    max_hp: e.max_hp,
+                    radius: e.radius,
+                    ward_active: e.ward_active,
+                    ward_hp: e.ward_hp,
+                    boss_phase: e.boss_phase,
+                    status_wet: e.status_wet,
+                    status_burn: e.status_burn,
+                    status_frozen: e.status_frozen,
+                    channeling_raise: e.channeling_raise,
+                    hit_flash: e.hit_flash,
+                    anim_frame: ((e.anim_time as u32) % 4) as u8,
+                    melee_windup: e.melee_windup,
+                })
+                .collect(),
+            props: self
+                .props
+                .iter()
+                .filter(|p| self.is_pos_visible_in_snapshot(p.pos))
+                .map(|p| PropSnapshot {
+                    id: p.id,
+                    kind: p.kind,
+                    x: p.pos.x,
+                    y: p.pos.y,
+                    vx: p.vel.x,
+                    vy: p.vel.y,
+                    radius: p.radius,
+                    hp: p.hp,
+                    max_hp: p.max_hp,
+                    heat: p.heat,
+                    charge: p.charge,
+                    angle: p.angle,
+                    active: p.active,
+                    owner: p.owner,
+                    relic_kind: p.relic_kind,
+                })
+                .collect(),
+            projectiles: self
+                .projectiles
+                .iter()
+                .map(|p| ProjectileSnapshot {
+                    id: p.id,
+                    kind: p.kind,
+                    x: p.pos.x,
+                    y: p.pos.y,
+                    vx: p.vel.x,
+                    vy: p.vel.y,
+                    radius: p.radius,
+                    ttl: p.ttl,
+                    owner: p.owner,
+                })
+                .collect(),
+            beams: self
+                .active_beams
+                .iter()
+                .map(|b| b.segment.clone())
+                .chain(self.transient_beams.iter().map(|(seg, _)| seg.clone()))
+                .collect(),
+            singularities: self
+                .singularities
+                .iter()
+                .map(|s| SingularitySnapshot {
+                    id: s.id,
+                    x: s.pos.x,
+                    y: s.pos.y,
+                    radius: s.radius,
+                    ttl: s.ttl,
+                })
+                .collect(),
+            spawn_telegraphs: self
+                .active_telegraphs
+                .iter()
+                .filter(|t| self.is_pos_visible_in_snapshot(t.pos))
+                .map(|t| SpawnTelegraph {
+                    x: t.pos.x,
+                    y: t.pos.y,
+                    progress: (t.elapsed / t.duration.max(0.001)).clamp(0.0, 1.0),
+                    is_boss: t.is_boss,
+                })
+                .collect(),
+            floating_texts: self.floating_texts.clone(),
+            events,
+            summon_progress: self.summon_progress,
+            players_on_summon: self.players_on_summon,
+            hitstop_secs: self.hitstop_secs,
+            shake_intensity: self.shake_intensity,
+        }
     }
 
     /// Discard accumulated `pending_events` when no clients are connected so stale SFX/VFX never pile up.

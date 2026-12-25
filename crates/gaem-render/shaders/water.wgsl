@@ -71,9 +71,11 @@ fn fs_main(in: WaterOut) -> @location(0) vec4<f32> {
     var ripple = 0.0;
     var wave_slope = 0.0;
     if (mode <= 1.5) {
-        let wave_raw = sin(pz * 0.58 + t * 4.2 + floor(px * 0.125) * 0.9);
-        ripple = floor(wave_raw * 1.4 + 0.5) * 0.0034;
-        wave_slope = wave_raw * 0.16;
+        let w1 = sin(in.world_pos.z * 4.2 + t * 3.1 + sin(in.world_pos.x * 2.3 - t * 1.4));
+        let w2 = cos(in.world_pos.x * 3.6 - in.world_pos.z * 2.1 + t * 2.4);
+        let wave_raw = w1 * 0.65 + w2 * 0.35;
+        ripple = wave_raw * 0.0042;
+        wave_slope = wave_raw * 0.075;
     }
 
     let ndc = in.proj_pos.xy / max(in.proj_pos.w, 0.0001);
@@ -90,8 +92,8 @@ fn fs_main(in: WaterOut) -> @location(0) vec4<f32> {
     }
     let refl_hdr = refl_raw.rgb * u_scene.cam_fwd_inv_hdr.w;
 
-    let v_dir = normalize(u_scene.camera_pos_time.xyz - in.world_pos);
-    let n_water = normalize(vec3<f32>(wave_slope * 0.5, 1.0, wave_slope));
+    let v_dir = safe_normalize3(u_scene.camera_pos_time.xyz - in.world_pos, vec3<f32>(0.0, 1.0, 0.0));
+    let n_water = safe_normalize3(vec3<f32>(wave_slope * 0.5, 1.0, wave_slope), vec3<f32>(0.0, 1.0, 0.0));
     let light_count = u32(u_scene.counts_flags.x + 0.5);
     var accum = u_scene.ambient_hdr.rgb;
     var spec_accum = vec3<f32>(0.0);
@@ -100,12 +102,12 @@ fn fs_main(in: WaterOut) -> @location(0) vec4<f32> {
     // Directional sun/moon reflection & crisp water sparkles in outdoor biomes!
     let sun_strength = u_scene.sun_dir_strength.w;
     if (sun_strength > 0.01) {
-        let sun_dir = normalize(u_scene.sun_dir_strength.xyz);
+        let sun_dir = safe_normalize3(u_scene.sun_dir_strength.xyz, vec3<f32>(0.0, 1.0, 0.0));
         let sun_col = u_scene.sun_color_mist.rgb * sun_strength;
-        accum = accum + sun_col * (max(dot(n_water, sun_dir), 0.35) * 0.78);
-        let h_sun = normalize(sun_dir + v_dir);
-        let sp_sun = smoothstep(spec_thresh, spec_thresh + 0.04, max(dot(n_water, h_sun), 0.0));
-        spec_accum = spec_accum + sun_col * (sp_sun * 0.90);
+        accum = accum + sun_col * (max(dot(n_water, sun_dir), 0.35) * 0.72);
+        let h_sun = safe_normalize3(sun_dir + v_dir, n_water);
+        let sp_sun = smoothstep(0.955, 0.985, max(dot(n_water, h_sun), 0.0));
+        spec_accum = spec_accum + sun_col * (sp_sun * 0.36);
     }
 
     for (var i: u32 = 0u; i < MAX_LIGHTS; i = i + 1u) {
@@ -122,7 +124,7 @@ fn fs_main(in: WaterOut) -> @location(0) vec4<f32> {
             let atten = nd * nd;
             let ldir = to_l / d;
             accum = accum + light.color_kind.rgb * (atten * 0.82);
-            let h_vec = normalize(ldir + v_dir);
+            let h_vec = safe_normalize3(ldir + v_dir, n_water);
             let ndoth = max(dot(n_water, h_vec), 0.0);
             let sp = smoothstep(spec_thresh, spec_thresh + 0.05, ndoth);
             spec_accum = spec_accum + light.color_kind.rgb * (sp * atten * 0.95);

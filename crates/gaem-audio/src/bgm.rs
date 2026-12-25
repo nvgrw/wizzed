@@ -1245,8 +1245,12 @@ impl BgmSequencer {
         self.lead_env = flush_denormal(self.lead_env * self.lead_decay_mul);
         if self.lead_hz > 0.0 && self.lead_env > 0.003 {
             let atk = (self.lead_age * 500.0).min(1.0);
-            let vib_amt = ((self.lead_age - 0.12).max(0.0) * 6.0).min(1.0);
-            let vib = (self.lead_age * 6.2 * TAU).sin() * 0.008 * vib_amt;
+            let vib = if self.lead_age > 0.12 {
+                let vib_amt = ((self.lead_age - 0.12) * 6.0).min(1.0);
+                (self.lead_age * 6.2 * TAU).sin() * 0.008 * vib_amt
+            } else {
+                0.0
+            };
             let hz = self.lead_hz * (1.0 + vib);
             let s = self
                 .lead_osc

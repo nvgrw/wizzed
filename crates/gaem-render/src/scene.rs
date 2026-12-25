@@ -939,6 +939,10 @@ impl FrameLists {
                 ));
             }
             TileOverlayKind::Fire => {
+                // Cap active 3D flame plumes per frame to protect mobile GPU fill in massive firestorms
+                if self.char_insts[CharModel::FlamePlume as usize].len() >= 48 {
+                    return;
+                }
                 // Dark charred-scorch ground decal beneath fire so flames read sharply even on bright outdoor biomes!
                 self.bb_blend.push(make_shadow(cx, cz, 0.96, 0.96, 0.76));
                 // Sculpted 3D twisting Flame Plumes (moderate instance emissive so crimson/orange hue stays rich!)
@@ -973,6 +977,10 @@ impl FrameLists {
                 ));
             }
             TileOverlayKind::Steam => {
+                // Cap translucent 3D steam puffs per frame to prevent mobile TBDR overdraw spikes
+                if self.steam_puff_insts.len() >= 28 {
+                    return;
+                }
                 // Sculpted multi-lobe translucent 3D billowing Steam Puff (sorted back-to-front!)
                 let seed = ((tx.wrapping_mul(53) ^ ty.wrapping_mul(97)) & 255) as f32;
                 let billow = 0.5 + 0.5 * (t * 2.4 + seed * 0.19).sin();
@@ -2606,7 +2614,8 @@ pub fn make_flat_xz(
     tint: [f32; 4],
     emissive: bool,
 ) -> BillboardInstance {
-    let flags = FLAG_FLAT_XZ + if emissive { FLAG_EMISSIVE } else { 0.0 };
+    // Emissive flat XZ decals/rings skip the 12-light + 96-occluder billboard lighting loop!
+    let flags = FLAG_FLAT_XZ + if emissive { FLAG_EMISSIVE + FLAG_UNLIT } else { 0.0 };
     BillboardInstance {
         pos_rot: [x, y, z, yaw],
         size_flip: [w, h, 0.0, flags],

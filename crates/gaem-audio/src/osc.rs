@@ -633,7 +633,8 @@ impl StereoDcBlocker {
 
 /// Fixed-capacity stereo 3ms lookahead peak limiter (~100ms release, ceiling `<= 0.96`).
 /// Uses an O(1) amortized monotonic sliding-window max deque — zero heap allocations.
-const LIMITER_BUF_CAP: usize = 320; // covers 3ms up to >96 kHz
+const LIMITER_BUF_CAP: usize = 512; // power-of-two bitmask, covers 3ms up to >160 kHz
+const LIMITER_BUF_MASK: usize = LIMITER_BUF_CAP - 1;
 pub const LIMITER_CEILING: f32 = 0.96;
 
 pub struct LookaheadLimiter {
@@ -704,21 +705,18 @@ impl LookaheadLimiter {
         self.ring_r[self.write_idx] = r;
 
         // Read sample delayed by `delay_samples`.
-        let read_idx = (self.write_idx + LIMITER_BUF_CAP - self.delay_samples) % LIMITER_BUF_CAP;
+        let read_idx = (self.write_idx + LIMITER_BUF_CAP - self.delay_samples) & LIMITER_BUF_MASK;
         let dl = self.ring_l[read_idx];
         let dr = self.ring_r[read_idx];
 
-        self.write_idx += 1;
-        if self.write_idx >= LIMITER_BUF_CAP {
-            self.write_idx = 0;
-        }
+        self.write_idx = (self.write_idx + 1) & LIMITER_BUF_MASK;
 
         // Maintain O(1) sliding window max over the lookahead window.
         let cur = self.sample_idx;
         self.sample_idx = self.sample_idx.wrapping_add(1);
 
         while self.deq_len > 0 {
-            let back = (self.deq_head + self.deq_len - 1) % LIMITER_BUF_CAP;
+            let back = (self.deq_head + self.deq_len - 1) & LIMITER_BUF_MASK;
             if self.deq_val[back] <= peak {
                 self.deq_len -= 1;
             } else {
@@ -726,7 +724,7 @@ impl LookaheadLimiter {
             }
         }
         if self.deq_len < LIMITER_BUF_CAP {
-            let push_pos = (self.deq_head + self.deq_len) % LIMITER_BUF_CAP;
+            let push_pos = (self.deq_head + self.deq_len) & LIMITER_BUF_MASK;
             self.deq_idx[push_pos] = cur;
             self.deq_val[push_pos] = peak;
             self.deq_len += 1;
@@ -736,7 +734,7 @@ impl LookaheadLimiter {
         while self.deq_len > 0 {
             let front_idx = self.deq_idx[self.deq_head];
             if cur.saturating_sub(front_idx) > win {
-                self.deq_head = (self.deq_head + 1) % LIMITER_BUF_CAP;
+                self.deq_head = (self.deq_head + 1) & LIMITER_BUF_MASK;
                 self.deq_len -= 1;
             } else {
                 break;

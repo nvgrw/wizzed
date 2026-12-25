@@ -265,6 +265,7 @@ fn spawn_world_actor(
         let mut cached_tiles_rle: Arc<Vec<(u8, u16)>> = Arc::new(Vec::new());
         let mut event_ring: VecDeque<(u64, Vec<SimEvent>)> =
             VecDeque::with_capacity(EVENT_RING_TICKS);
+        let mut cached_recent_events: Arc<Vec<(u64, Vec<SimEvent>)>> = Arc::new(Vec::new());
 
         loop {
             tokio::select! {
@@ -288,26 +289,25 @@ fn spawn_world_actor(
                     }
 
                     if tx_watch.receiver_count() > 0 {
-                        let snap = world.snapshot();
-                        friendly_fire.store(snap.friendly_fire, Ordering::Relaxed);
-
-                        let tiles_rev = snap.map.tiles_rev;
+                        let tiles_rev = world.map_tiles_rev();
                         let tiles_changed = tiles_rev != cached_tiles_rev || cached_tiles_rle.is_empty();
                         if tiles_changed {
-                            cached_tiles_rle =
-                                Arc::new(CompactWorldSnapshot::rle_encode_tiles(&snap.map.tiles));
+                            cached_tiles_rle = Arc::new(world.rle_encode_tiles());
                             cached_tiles_rev = tiles_rev;
                         }
 
-                        if !snap.events.is_empty() {
+                        // Build compact wire snapshot directly from `&mut World` (zero 21.6 KB tile/overlay clone!)
+                        let compact_base = world.snapshot_compact(false);
+                        friendly_fire.store(compact_base.friendly_fire, Ordering::Relaxed);
+
+                        let tick = compact_base.tick;
+                        if !compact_base.events.is_empty() {
                             if event_ring.len() >= EVENT_RING_TICKS {
                                 event_ring.pop_front();
                             }
-                            event_ring.push_back((snap.tick, snap.events.clone()));
+                            event_ring.push_back((tick, compact_base.events.clone()));
+                            cached_recent_events = Arc::new(event_ring.iter().cloned().collect());
                         }
-
-                        let tick = snap.tick;
-                        let compact_base = CompactWorldSnapshot::from_world(snap, false);
 
                         let delta_msg = match serde_json::to_string(&ServerMsg::SnapshotCompact(
                             compact_base.clone(),
@@ -336,7 +336,7 @@ fn spawn_world_actor(
                             full_msg,
                             compact_base: Arc::new(compact_base),
                             tiles_rle: cached_tiles_rle.clone(),
-                            recent_events: Arc::new(event_ring.iter().cloned().collect()),
+                            recent_events: cached_recent_events.clone(),
                         });
                         let _ = tx_watch.send(Some(frame));
                     } else {

@@ -40,6 +40,15 @@ pub fn chunk_visible_from_focus(chunk: &DungeonChunk, focus_xz: Vec2, cull_radiu
     dx * dx + dz * dz <= cull_radius * cull_radius
 }
 
+/// Fast AABB-to-AABB frustum visibility check against camera XZ bounds `[min_x, max_x, min_z, max_z]`.
+#[inline]
+pub fn chunk_visible_in_bounds(chunk: &DungeonChunk, bounds_xz: [f32; 4]) -> bool {
+    chunk.max_x >= bounds_xz[0]
+        && chunk.min_x <= bounds_xz[1]
+        && chunk.max_z >= bounds_xz[2]
+        && chunk.min_z <= bounds_xz[3]
+}
+
 #[derive(Clone, Copy)]
 struct BiomeMeshPalette {
     floor_primary: SpriteId,
@@ -589,8 +598,8 @@ pub fn build_dungeon_chunks(
                             _ => (wall_top_uv, brick_uv, 0.0),
                         };
                         let wh = wall_height_at(tx, ty, tile);
-                        let wtint = if tile == TileKind::CrackedWall {
-                            [1.0, 1.0, 1.0]
+                        let wtint = if tile == TileKind::CrackedWall && !pal.outdoor {
+                            [0.64, 0.56, 0.78]
                         } else {
                             pal.wall_tint
                         };

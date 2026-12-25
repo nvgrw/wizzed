@@ -31,50 +31,50 @@ let ELEMENTS = ["Fire", "Ice", "Shock", "Shield"];
 let RELIC_INFO = {
   SteamDetonator: {
     icon: "💨",
-    name: "Boilburst Core",
-    short: "Steam Blast",
+    name: "Kettle",
+    short: "Kettle",
     desc: "Melting Ice with Fire triggers a violent Steam explosion.",
   },
   BoneSpark: {
     icon: "💀",
-    name: "Ashskull Charm",
-    short: "Skull Minion",
-    desc: "Cremating Bone-Piles summons a friendly flaming skull.",
+    name: "Cinder",
+    short: "Cinder",
+    desc: "Cremating bones summons a friendly flaming skull.",
   },
   PrismSplit: {
     icon: "💎",
-    name: "Tri-Lens Shard",
-    short: "3-Way Prism",
-    desc: "Glass Prisms split beams into 3-way fans instead of 2.",
+    name: "Tri-Lens",
+    short: "Tri-Lens",
+    desc: "Prisms split beams into 3-way fans instead of 2.",
   },
   FrostSkates: {
     icon: "⛸️",
-    name: "Glaze Greaves",
-    short: "Ice +50%",
+    name: "Skates",
+    short: "Skates",
     desc: "Faster Ice sliding & +50% Self-Freeze Bowling impact.",
   },
   MoltenResonance: {
     icon: "🔔",
-    name: "Bellringer Wax",
-    short: "Bell Pull",
+    name: "Bellwax",
+    short: "Bellwax",
     desc: "Molten Bells pull foes inward and explode wider.",
   },
   StaticChain: {
     icon: "⚡",
-    name: "Copper Braid",
-    short: "+2 Zap Arc",
+    name: "Braid",
+    short: "Braid",
     desc: "Shock arcs jump +2 extra Wet/Steam targets.",
   },
   HeavyShove: {
     icon: "🥊",
-    name: "Ram's Knuckle",
-    short: "+60% Shove",
+    name: "Knuckle",
+    short: "Knuckle",
     desc: "Shield shove blasts boulders, casks & foes 60% harder.",
   },
   CursedOvercharge: {
     icon: "👑",
-    name: "Cracked Halo",
-    short: "+45% 3-Elem",
+    name: "Halo",
+    short: "Halo",
     desc: "3-element spells deal +45% dmg; you take +20% dmg.",
   },
 };
@@ -133,7 +133,7 @@ let audioWasInterrupted = false;
 let audioInitPending = false;
 let audioReady = false;
 let muted = false;
-let bgmEnabled = true;
+let bgmEnabled = false;
 let lastBiomeCmd = null;
 let lastBgmCmd = null;
 let lastBeamCmd = null;
@@ -347,6 +347,7 @@ function recoverResumedAudio() {
 
 function pumpAudioCommands() {
   if (!client || typeof client.drain_audio_commands !== "function") return;
+  if (typeof client.has_audio_commands === "function" && !client.has_audio_commands()) return;
   const cmds = client.drain_audio_commands();
   if (!cmds || cmds.length === 0) return;
 
@@ -648,9 +649,15 @@ function computeCurrentInput() {
     }
   }
 
-  // 2. Aim (respects lastInputMode so quick-tap touch casts never fall back to mouseAim)
+  // 2. Aim (touch walk-to-aim runs smart cone aim-assist on puzzle props & enemies!)
   const useTouchAim = lastInputMode === "touch" || castStickId !== null;
-  const aim = useTouchAim ? castStickAimWorld : mouseAimWorld;
+  let aim = useTouchAim ? castStickAimWorld : mouseAimWorld;
+  if (useTouchAim && client && typeof client.compute_aim_assist === "function") {
+    const snapped = client.compute_aim_assist(aim.x, aim.y);
+    if (snapped && snapped.length >= 2) {
+      aim = { x: snapped[0], y: snapped[1] };
+    }
+  }
   const down = mouseLeftDown || castStickDown;
 
   return { mx, my, ax: aim.x, ay: aim.y, down };
@@ -1709,9 +1716,22 @@ function connectWebSocket() {
     showToast("Connecting to Midnight Crypt...");
   }
 
-  ws = new WebSocket(wsUrl);
+  if (ws) {
+    // Detach stale handlers so an old closing socket can never clobber the new socket's timer/reconnect
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    try {
+      ws.close();
+    } catch {}
+  }
 
-  ws.onopen = () => {
+  const sock = new WebSocket(wsUrl);
+  ws = sock;
+
+  sock.onopen = () => {
+    if (ws !== sock) return;
     lastWsMsgMs = performance.now();
     reconnectAttempt = 0;
     sessionReplaced = false;
@@ -1735,7 +1755,8 @@ function connectWebSocket() {
     }, 4000);
   };
 
-  ws.onmessage = (ev) => {
+  sock.onmessage = (ev) => {
+    if (ws !== sock) return;
     lastWsMsgMs = performance.now();
     if (!client) return;
     try {
@@ -1783,7 +1804,8 @@ function connectWebSocket() {
     }
   };
 
-  ws.onclose = (ev) => {
+  sock.onclose = (ev) => {
+    if (ws !== sock) return;
     if (livenessTimer !== null) {
       clearInterval(livenessTimer);
       livenessTimer = null;
@@ -2060,9 +2082,12 @@ async function main() {
     const dt = lastDrawTs > 0 ? Math.min(0.05, Math.max(0.001, (now - lastDrawTs) / 1000)) : 1 / 60;
     lastDrawTs = now;
 
-    // Push live motion every rendered frame before prediction + keep 20Hz network cadence synced
-    syncLocalMotion();
-    flushInput(false);
+    // Coalesced per-frame input sync (flushInput already updates client.set_local_motion!)
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      flushInput(false);
+    } else {
+      syncLocalMotion();
+    }
     if (client) client.frame(dt);
     pumpAudioCommands();
     if (localHealCd > 0) {
@@ -2098,6 +2123,7 @@ async function main() {
         }
       }
     } else {
+      lastWsMsgMs = performance.now();
       lastDrawTs = 0;
       fpsFrames = 0;
       fpsStart = performance.now();

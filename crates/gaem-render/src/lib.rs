@@ -33,7 +33,9 @@ use camera::CameraState;
 use gaem_proto::{BiomeKind, PlayerId, WorldSnapshot};
 use glam::Mat4;
 use lighting::{build_fow_mask, fow_discovery_signature, LightingState};
-use mesh::{chunk_visible_from_focus, CpuMesh, DungeonChunk, WorldVertex};
+use mesh::{chunk_visible_in_bounds, CpuMesh, DungeonChunk, WorldVertex};
+#[cfg(test)]
+use mesh::chunk_visible_from_focus;
 use particles::ParticleSystem;
 use pipelines::{
     draw_instanced_mesh, safe_limits_for_adapter, BillboardInstance, CharMeshBatch,
@@ -769,12 +771,11 @@ impl Renderer {
         // 3. Rebuild static 16×16-chunked 3D dungeon mesh & wall occluders ONLY on change!
         self.ensure_dungeon_cached(snap);
 
-        let native_1to1 =
-            self.targets.hdr_w == self.config.width && self.targets.hdr_h == self.config.height;
-        let active_cam_pos = if native_1to1 { cam.smooth_cam_pos } else { cam.cam_pos };
-        let active_main_vp = if native_1to1 { cam.smooth_main_vp } else { cam.snapped_main_vp };
-        let active_refl_vp = if native_1to1 { cam.smooth_refl_vp } else { cam.snapped_refl_vp };
-        let active_subpixel = if native_1to1 { glam::Vec2::ZERO } else { cam.subpixel_uv };
+        // Always use smooth unsnapped camera (PIXEL mode removed) for crisp motion on all displays
+        let active_cam_pos = cam.smooth_cam_pos;
+        let active_main_vp = cam.smooth_main_vp;
+        let active_refl_vp = cam.smooth_refl_vp;
+        let active_subpixel = glam::Vec2::ZERO;
 
         // 4. Populate pure CPU 3D scene lists & native-res 2D HUD overlays
         self.frame_lists.build_scene_3d(
@@ -817,11 +818,13 @@ impl Renderer {
             clamped_dt,
         );
 
-        // 5. Upload uniforms & instance buffers
+        // 5. Upload uniforms & instance buffers (skip reflection uniform upload when no water is visible!)
         self.queue
             .write_buffer(&self.main_scene_uni_buf, 0, bytemuck::bytes_of(&main_scene_uni));
-        self.queue
-            .write_buffer(&self.refl_scene_uni_buf, 0, bytemuck::bytes_of(&refl_scene_uni));
+        if self.frame_lists.has_visible_water {
+            self.queue
+                .write_buffer(&self.refl_scene_uni_buf, 0, bytemuck::bytes_of(&refl_scene_uni));
+        }
         let sharp_band = if aspect < 0.8 { 0.125 } else { 0.105 };
         self.queue.write_buffer(
             &self.composite_uni_buf,
@@ -838,7 +841,7 @@ impl Renderer {
                     if self.surface_is_srgb { 1.0 } else { 0.0 },
                     0.40,
                     sharp_band,
-                    if native_1to1 { 1.0 } else { 0.0 },
+                    1.0,
                 ],
             }),
         );
@@ -919,7 +922,7 @@ impl Renderer {
                 rpass.set_vertex_buffer(0, self.dungeon_vb.buffer.slice(..));
                 rpass.set_index_buffer(self.dungeon_ib.buffer.slice(..), wgpu::IndexFormat::Uint32);
                 for chunk in &self.dungeon_chunks {
-                    if chunk_visible_from_focus(chunk, cam.focus_xz, 24.0) {
+                    if chunk_visible_in_bounds(chunk, cam.visible_xz) {
                         rpass.draw_indexed(
                             chunk.index_start..(chunk.index_start + chunk.index_count),
                             0,
@@ -936,8 +939,19 @@ impl Renderer {
             draw_instanced_mesh(&mut rpass, &self.mesh_cask, &self.inst_cask_buf.buffer, n_cask);
             draw_instanced_mesh(&mut rpass, &self.mesh_brazier, &self.inst_brazier_buf.buffer, n_brazier);
             draw_instanced_mesh(&mut rpass, &self.mesh_pillar, &self.inst_pillar_opaque_buf.buffer, n_pillar_op);
-            for batch in &self.char_batches {
-                draw_instanced_mesh(&mut rpass, &batch.mesh, &batch.buf.buffer, batch.uploaded);
+            // Skip ground-clinging tiny meshes (`WizardBoot`, `MobLeg`, `BonePile`, `Campfire`, `FlamePlume`) in planar reflection!
+            for (i, batch) in self.char_batches.iter().enumerate() {
+                let skip_refl = matches!(
+                    i,
+                    x if x == pipelines::CharModel::WizardBoot as usize
+                        || x == pipelines::CharModel::MobLeg as usize
+                        || x == pipelines::CharModel::BonePile as usize
+                        || x == pipelines::CharModel::Campfire as usize
+                        || x == pipelines::CharModel::FlamePlume as usize
+                );
+                if !skip_refl {
+                    draw_instanced_mesh(&mut rpass, &batch.mesh, &batch.buf.buffer, batch.uploaded);
+                }
             }
 
             if n_bb_cutout > 0 {
@@ -950,7 +964,8 @@ impl Renderer {
                 rpass.draw_indexed(0..6, 0, 0..n_bb_cutout);
             }
 
-            if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 || n_steam_puff > 0 {
+            // Skip heavy `SteamPuff` & `bb_blend` (particles/contact shadows) in planar water reflection!
+            if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 {
                 rpass.set_pipeline(&self.pipelines.prop_alpha_refl);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
                 rpass.set_bind_group(1, &self.fow.world_tex_bg, &[]);
@@ -958,17 +973,6 @@ impl Renderer {
                 draw_instanced_mesh(&mut rpass, &self.mesh_pillar, &self.inst_pillar_alpha_buf.buffer, n_pillar_al);
                 draw_instanced_mesh(&mut rpass, &self.mesh_ice_cube, &self.inst_ice_cube_buf.buffer, n_ice_cube);
                 draw_instanced_mesh(&mut rpass, &self.mesh_dome, &self.inst_dome_buf.buffer, n_dome);
-                draw_instanced_mesh(&mut rpass, &self.mesh_steam_puff, &self.inst_steam_puff_buf.buffer, n_steam_puff);
-            }
-
-            if n_bb_blend > 0 {
-                rpass.set_pipeline(&self.pipelines.bb_blend_refl);
-                rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
-                rpass.set_bind_group(1, &self.atlas_bg, &[]);
-                rpass.set_vertex_buffer(0, self.quad_vb.slice(..));
-                rpass.set_vertex_buffer(1, self.bb_blend_buf.buffer.slice(..));
-                rpass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
-                rpass.draw_indexed(0..6, 0, 0..n_bb_blend);
             }
 
             if n_glow > 0 {
@@ -1018,7 +1022,7 @@ impl Renderer {
                 mpass.set_vertex_buffer(0, self.dungeon_vb.buffer.slice(..));
                 mpass.set_index_buffer(self.dungeon_ib.buffer.slice(..), wgpu::IndexFormat::Uint32);
                 for chunk in &self.dungeon_chunks {
-                    if chunk_visible_from_focus(chunk, cam.focus_xz, 24.0) {
+                    if chunk_visible_in_bounds(chunk, cam.visible_xz) {
                         mpass.draw_indexed(
                             chunk.index_start..(chunk.index_start + chunk.index_count),
                             0,

@@ -944,25 +944,37 @@ pub fn compute_light_cap_fade(score: f32, cutoff_score: Option<f32>) -> f32 {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring match for per-frame room mood lookup.
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return n.is_empty();
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n.iter()).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
 /// Per-chamber atmospheric Midnight Crypt ambient color mood for procedural rooms & puzzles.
 pub fn room_mood_for(kind: RoomKind, label: &str, id: u8) -> Vec3 {
-    let lower = label.to_ascii_lowercase();
+    let has = |needle: &str| contains_ascii_ci(label, needle);
     match kind {
         RoomKind::BossSanctum => Vec3::new(0.24, 0.12, 0.22), // Crimson-obsidian cathedral
         RoomKind::SecretRoom => Vec3::new(0.16, 0.25, 0.21),  // Eerie emerald-gold secret vault
         RoomKind::RelicSide => Vec3::new(0.25, 0.20, 0.31),   // Warm mystical gold-purple reliquary
         RoomKind::Puzzle => {
-            if lower.contains("volt")
-                || lower.contains("sluice")
-                || lower.contains("conduit")
-                || lower.contains("shock")
-                || lower.contains("tesla")
+            if has("volt")
+                || has("sluice")
+                || has("conduit")
+                || has("shock")
+                || has("tesla")
             {
                 Vec3::new(0.12, 0.26, 0.35) // Volt Sluice: crisp arcane electric-teal
-            } else if lower.contains("frost")
-                || lower.contains("ice")
-                || lower.contains("glacial")
-                || lower.contains("boulder")
+            } else if has("frost")
+                || has("ice")
+                || has("glacial")
+                || has("boulder")
             {
                 Vec3::new(0.15, 0.24, 0.38) // Frostweight Gate: glacial blue
             } else {
@@ -970,31 +982,31 @@ pub fn room_mood_for(kind: RoomKind, label: &str, id: u8) -> Vec3 {
             }
         }
         RoomKind::Combat => {
-            if lower.contains("boss") || lower.contains("sanctum") {
+            if has("boss") || has("sanctum") {
                 Vec3::new(0.24, 0.12, 0.22)
-            } else if lower.contains("secret") {
+            } else if has("secret") {
                 Vec3::new(0.16, 0.25, 0.21)
-            } else if lower.contains("relic") || lower.contains("altar") {
+            } else if has("relic") || has("altar") {
                 Vec3::new(0.25, 0.20, 0.31)
-            } else if lower.contains("volt") || lower.contains("sluice") {
+            } else if has("volt") || has("sluice") {
                 Vec3::new(0.12, 0.26, 0.35)
-            } else if lower.contains("frost") || lower.contains("ice") || lower.contains("rink") {
+            } else if has("frost") || has("ice") || has("rink") {
                 Vec3::new(0.15, 0.24, 0.37) // Frost Rink / glacial combat chamber
-            } else if lower.contains("cistern")
-                || lower.contains("flood")
-                || lower.contains("basin")
-                || lower.contains("bridge")
-                || lower.contains("aqueduct")
+            } else if has("cistern")
+                || has("flood")
+                || has("basin")
+                || has("bridge")
+                || has("aqueduct")
             {
                 Vec3::new(0.14, 0.22, 0.33) // Flooded Cistern: cool deep teal-slate
-            } else if lower.contains("oil")
-                || lower.contains("brazier")
-                || lower.contains("pyre")
-                || lower.contains("ember")
-                || lower.contains("forge")
+            } else if has("oil")
+                || has("brazier")
+                || has("pyre")
+                || has("ember")
+                || has("forge")
             {
                 Vec3::new(0.24, 0.16, 0.24) // Brazier / Oil hall: warm ember-plum
-            } else if lower.contains("chasm") || lower.contains("pit") || lower.contains("abyss") {
+            } else if has("chasm") || has("pit") || has("abyss") {
                 Vec3::new(0.15, 0.16, 0.31) // Chasm pit-ring: deep abyssal indigo
             } else {
                 match id % 3 {
@@ -1005,11 +1017,11 @@ pub fn room_mood_for(kind: RoomKind, label: &str, id: u8) -> Vec3 {
             }
         }
         RoomKind::Hub => {
-            if lower.contains("boss") {
+            if has("boss") {
                 Vec3::new(0.24, 0.12, 0.22)
-            } else if lower.contains("relic") || lower.contains("altar") {
+            } else if has("relic") || has("altar") {
                 Vec3::new(0.25, 0.20, 0.31)
-            } else if lower.contains("secret") {
+            } else if has("secret") {
                 Vec3::new(0.16, 0.25, 0.21)
             } else {
                 Vec3::new(0.20, 0.17, 0.33) // Hub / Start Vestibule: warm torchlit crypt violet

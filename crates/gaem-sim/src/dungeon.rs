@@ -309,7 +309,7 @@ pub fn build_hub_map() -> DungeonMap {
         h: 18,
         discovered: true,
         cleared: true,
-        label: "Meadow Camp".to_string(),
+        label: "Camp".to_string(),
     });
 
     map
@@ -1046,33 +1046,33 @@ fn dress_combat_room(
 
     match (biome, template, hazard) {
         (BiomeKind::HighlandRuins, CombatTemplate::TwinBridgeCistern, _)
-        | (BiomeKind::HighlandRuins, _, HazardDressing::WaterBasin) => "Highland Ford".to_string(),
-        (BiomeKind::HighlandRuins, _, _) => "Mossy Ruins".to_string(),
-        (BiomeKind::AutumnSanctuary, _, HazardDressing::OilField) => "Amber Grove".to_string(),
-        (BiomeKind::AutumnSanctuary, _, _) => "Sunlit Courtyard".to_string(),
+        | (BiomeKind::HighlandRuins, _, HazardDressing::WaterBasin) => "The Ford".to_string(),
+        (BiomeKind::HighlandRuins, _, _) => "Brambles".to_string(),
+        (BiomeKind::AutumnSanctuary, _, HazardDressing::OilField) => "Orchard".to_string(),
+        (BiomeKind::AutumnSanctuary, _, _) => "Courtyard".to_string(),
         (BiomeKind::DesertOasis, CombatTemplate::TwinBridgeCistern, _)
-        | (BiomeKind::DesertOasis, _, HazardDressing::WaterBasin) => "Oasis Basin".to_string(),
+        | (BiomeKind::DesertOasis, _, HazardDressing::WaterBasin) => "The Well".to_string(),
         (BiomeKind::DesertOasis, CombatTemplate::PillarNave | CombatTemplate::CruciformButtresses | CombatTemplate::CentralDais, _) => {
-            "Mirage Steps".to_string()
+            "Steps".to_string()
         }
-        (BiomeKind::DesertOasis, _, _) => "Sunscorch Plaza".to_string(),
+        (BiomeKind::DesertOasis, _, _) => "Sands".to_string(),
         (BiomeKind::FrostTundra, CombatTemplate::ChasmPitRing, _)
-        | (BiomeKind::FrostTundra, _, HazardDressing::PitChasms) => "Frostbite Crossing".to_string(),
+        | (BiomeKind::FrostTundra, _, HazardDressing::PitChasms) => "The Cleft".to_string(),
         (BiomeKind::FrostTundra, _, HazardDressing::FrostRink | HazardDressing::WaterBasin) => {
-            "Glacier Shelf".to_string()
+            "Shelf".to_string()
         }
-        (BiomeKind::FrostTundra, _, _) => "Rime Hollow".to_string(),
+        (BiomeKind::FrostTundra, _, _) => "Rime".to_string(),
         (_, CombatTemplate::TwinBridgeCistern, _) | (_, _, HazardDressing::WaterBasin) => {
-            "Flooded Cistern".to_string()
+            "Cistern".to_string()
         }
         (_, CombatTemplate::ChasmPitRing, _) | (_, _, HazardDressing::PitChasms) => {
-            "Abyssal Crossing".to_string()
+            "The Drop".to_string()
         }
-        (_, _, HazardDressing::BoneYard) => "Charnel Nave".to_string(),
-        (_, _, HazardDressing::FrostRink) => "Frostbite Gallery".to_string(),
-        (_, _, HazardDressing::OilField) => "Oilslick Vault".to_string(),
-        (_, CombatTemplate::CruciformButtresses, _) => "Cruciform Crypt".to_string(),
-        _ => "Ossuary Hall".to_string(),
+        (_, _, HazardDressing::BoneYard) => "Barrows".to_string(),
+        (_, _, HazardDressing::FrostRink) => "Rink".to_string(),
+        (_, _, HazardDressing::OilField) => "Sump".to_string(),
+        (_, CombatTemplate::CruciformButtresses, _) => "Nave".to_string(),
+        _ => "Catacombs".to_string(),
     }
 }
 
@@ -1153,7 +1153,7 @@ fn dress_puzzle_room(
                 gate_tiles,
                 unlocked: false,
             });
-            "Frostweight Gate".to_string()
+            "The Gate".to_string()
         }
 
         PuzzleVariant::GlassPrism => {
@@ -1196,7 +1196,7 @@ fn dress_puzzle_room(
                 gate_tiles,
                 unlocked: false,
             });
-            "Prism Cloister".to_string()
+            "Hall of Mirrors".to_string()
         }
 
         PuzzleVariant::VoltSluice => {
@@ -1264,7 +1264,7 @@ fn dress_puzzle_room(
                 gate_tiles,
                 unlocked: false,
             });
-            "Volt Sluice".to_string()
+            "Sluice".to_string()
         }
     }
 }
@@ -1676,7 +1676,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         h: r5h,
         discovered: false,
         cleared: false,
-        label: "Sanctum of the Reliquary Lich".to_string(),
+        label: "Lich's Keep".to_string(),
     };
 
     let mut rooms = vec![r0, r1, r2, r3, r4, r5];
@@ -1734,7 +1734,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             h: sh,
             discovered: false,
             cleared: true,
-            label: "Hidden Reliquary".to_string(),
+            label: "The Vault".to_string(),
         });
     }
 
@@ -1789,7 +1789,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             h: bh,
             discovered: false,
             cleared: true,
-            label: "Altar Alcove".to_string(),
+            label: "Shrine".to_string(),
         });
     }
 

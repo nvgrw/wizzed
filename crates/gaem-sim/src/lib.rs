@@ -177,7 +177,7 @@ mod tests {
         // Verify Hub map is outdoor Meadow Camp and all spawns, props, and enemies are clear of walls
         let hub = build_hub_map();
         assert_eq!(hub.biome, BiomeKind::HighlandRuins);
-        assert_eq!(hub.rooms[0].label, "Meadow Camp");
+        assert_eq!(hub.rooms[0].label, "Camp");
         for &(sx, sy) in &hub.spawn_points {
             assert!(!hub.tile(sx.floor() as i32, sy.floor() as i32).is_solid());
         }

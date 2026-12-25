@@ -220,14 +220,14 @@ impl RelicKind {
 
     pub fn name(self) -> &'static str {
         match self {
-            RelicKind::SteamDetonator => "Boilburst Core",
-            RelicKind::BoneSpark => "Ashskull Charm",
-            RelicKind::PrismSplit => "Tri-Lens Shard",
-            RelicKind::FrostSkates => "Glaze Greaves",
-            RelicKind::MoltenResonance => "Bellringer Wax",
-            RelicKind::StaticChain => "Copper Braid",
-            RelicKind::HeavyShove => "Ram's Knuckle",
-            RelicKind::CursedOvercharge => "Cracked Halo",
+            RelicKind::SteamDetonator => "Kettle",
+            RelicKind::BoneSpark => "Cinder",
+            RelicKind::PrismSplit => "Tri-Lens",
+            RelicKind::FrostSkates => "Skates",
+            RelicKind::MoltenResonance => "Bellwax",
+            RelicKind::StaticChain => "Braid",
+            RelicKind::HeavyShove => "Knuckle",
+            RelicKind::CursedOvercharge => "Halo",
         }
     }
 
@@ -363,12 +363,12 @@ impl BiomeKind {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::HighlandRuins => "Sunlit Meadow",
-            Self::AutumnSanctuary => "Autumn Glade",
-            Self::DesertOasis => "Sunlit Oasis",
-            Self::FrostTundra => "Glacial Tundra",
-            Self::MidnightCrypt => "Midnight Crypt",
-            Self::ObsidianCitadel => "Obsidian Citadel",
+            Self::HighlandRuins => "Meadow",
+            Self::AutumnSanctuary => "The Glade",
+            Self::DesertOasis => "Dunes",
+            Self::FrostTundra => "Tundra",
+            Self::MidnightCrypt => "The Crypt",
+            Self::ObsidianCitadel => "Citadel",
         }
     }
 
@@ -412,26 +412,63 @@ pub struct CompactTileMap {
     pub active_room_id: u8,
 }
 
+#[inline]
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+#[inline]
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[inline]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[inline]
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+#[inline]
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactWorldSnapshot {
     pub tick: u64,
     pub time: f32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub friendly_fire: bool,
     pub phase: GamePhase,
     pub map: CompactTileMap,
     pub players: Vec<PlayerSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enemies: Vec<EnemySnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub props: Vec<PropSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projectiles: Vec<ProjectileSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beams: Vec<BeamSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub singularities: Vec<SingularitySnapshot>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spawn_telegraphs: Vec<SpawnTelegraph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floating_texts: Vec<FloatingText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<SimEvent>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub summon_progress: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub players_on_summon: u8,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub hitstop_secs: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub shake_intensity: f32,
 }
 
@@ -682,39 +719,55 @@ pub struct PlayerSnapshot {
     pub last_acked_seq: u32,
     pub x: f32,
     pub y: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub vx: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub vy: f32,
     pub aim_x: f32,
     pub aim_y: f32,
     pub hp: f32,
     pub max_hp: f32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub alive: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub second_wind_ready: bool,
     pub robe: RobeColor,
     pub hat: WizardHat,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relics: Vec<RelicKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<Element>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub status_wet: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub status_burn: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub status_frozen: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub self_frozen: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ward_element: Option<Element>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub ward_hp: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channeling: Option<ChannelKind>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub anim_frame: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub facing_left: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub hit_flash: f32,
     /// Remaining Mend/Heal cooldown in seconds (`0.0` when ready).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub heal_cd: f32,
     /// Maximum Mend/Heal cooldown duration in seconds (`4.5`).
     #[serde(default)]
     pub heal_max_cd: f32,
     /// Active Haste / Blink speed boost flag mirrored to client prediction.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub speed_boost: bool,
     /// Remaining post-hit invulnerability window in seconds.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub invuln_timer: f32,
 }
 
@@ -737,24 +790,35 @@ pub struct EnemySnapshot {
     pub kind: EnemyKind,
     pub x: f32,
     pub y: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub vx: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub vy: f32,
     pub facing_x: f32,
     pub facing_y: f32,
     pub hp: f32,
     pub max_hp: f32,
     pub radius: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub ward_active: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub ward_hp: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub boss_phase: u8,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub status_wet: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub status_burn: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub status_frozen: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channeling_raise: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub hit_flash: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub anim_frame: u8,
     /// Telegraphed melee wind-up progress in `0.0..=1.0` prior to an enemy strike.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub melee_windup: f32,
 }
 
@@ -782,16 +846,24 @@ pub struct PropSnapshot {
     pub kind: PropKind,
     pub x: f32,
     pub y: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub vx: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub vy: f32,
     pub radius: f32,
     pub hp: f32,
     pub max_hp: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub heat: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub charge: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub angle: f32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<PlayerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relic_kind: Option<RelicKind>,
 }
 
@@ -1252,12 +1324,12 @@ mod tests {
             hitstop_secs: 0.0,
             shake_intensity: 0.0,
         };
-        assert_eq!(BiomeKind::HighlandRuins.display_name(), "Sunlit Meadow");
-        assert_eq!(BiomeKind::AutumnSanctuary.display_name(), "Autumn Glade");
-        assert_eq!(BiomeKind::DesertOasis.display_name(), "Sunlit Oasis");
-        assert_eq!(BiomeKind::FrostTundra.display_name(), "Glacial Tundra");
-        assert_eq!(BiomeKind::MidnightCrypt.display_name(), "Midnight Crypt");
-        assert_eq!(BiomeKind::ObsidianCitadel.display_name(), "Obsidian Citadel");
+        assert_eq!(BiomeKind::HighlandRuins.display_name(), "Meadow");
+        assert_eq!(BiomeKind::AutumnSanctuary.display_name(), "The Glade");
+        assert_eq!(BiomeKind::DesertOasis.display_name(), "Dunes");
+        assert_eq!(BiomeKind::FrostTundra.display_name(), "Tundra");
+        assert_eq!(BiomeKind::MidnightCrypt.display_name(), "The Crypt");
+        assert_eq!(BiomeKind::ObsidianCitadel.display_name(), "Citadel");
         for (i, &b) in BiomeKind::ALL.iter().enumerate() {
             assert_eq!(b.index() as usize, i);
         }

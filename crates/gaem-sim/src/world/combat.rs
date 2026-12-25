@@ -538,6 +538,7 @@ impl World {
                 self.map.set_tile(gx, gy, TileKind::PortcullisOpen);
                 sum += Vec2::new(gx as f32 + 0.5, gy as f32 + 0.5);
             }
+            self.flow_timer = 0.0;
             let center = sum / opened_gates.len() as f32;
             self.pending_events.push(SimEvent::DoorOpened {
                 x: center.x,
@@ -569,6 +570,7 @@ impl World {
             return;
         }
         self.map.set_tile(tx, ty, TileKind::Floor);
+        self.flow_timer = 0.0;
         let pos = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
         if self.map.secret_wall_tiles.contains(&(tx, ty)) {
             // Clear the entire secret archway for easy passage

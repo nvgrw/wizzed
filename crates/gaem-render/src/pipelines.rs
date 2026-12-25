@@ -757,11 +757,7 @@ impl Pipelines {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     front_face,
-                    cull_mode: if translucent {
-                        None
-                    } else {
-                        Some(wgpu::Face::Back)
-                    },
+                    cull_mode: Some(wgpu::Face::Back),
                     ..Default::default()
                 },
                 depth_stencil: if translucent {

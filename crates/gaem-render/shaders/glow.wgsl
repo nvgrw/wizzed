@@ -34,8 +34,8 @@ fn vs_main(in: GlowIn) -> GlowOut {
             center.z + centered.y * half_sz.y
         );
     } else {
-        let to_cam = normalize(u_scene.camera_pos_time.xyz - center);
-        let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), to_cam));
+        let to_cam = safe_normalize3(u_scene.camera_pos_time.xyz - center, vec3<f32>(0.0, 0.7, 0.7));
+        let right = safe_normalize3(cross(vec3<f32>(0.0, 1.0, 0.0), to_cam), vec3<f32>(1.0, 0.0, 0.0));
         let up = cross(to_cam, right);
         world_p = center
             + right * (centered.x * half_sz.x)

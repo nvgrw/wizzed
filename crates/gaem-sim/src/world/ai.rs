@@ -30,6 +30,14 @@ impl World {
     }
 
     pub(super) fn update_flow_fields(&mut self, dt: f32) {
+        // Skip BFS completely when there are no active combat enemies (e.g. Hub with only TrainingDummy, or cleared rooms)
+        if !self
+            .enemies
+            .iter()
+            .any(|e| e.hp > 0.0 && e.kind != EnemyKind::TrainingDummy)
+        {
+            return;
+        }
         let len = (self.map.width as usize) * (self.map.height as usize);
         let resized = self.flow_walkers.len() != len || self.flow_floaters.len() != len;
         if resized {

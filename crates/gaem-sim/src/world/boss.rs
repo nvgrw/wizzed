@@ -239,6 +239,7 @@ impl World {
             for &(gx, gy) in &self.map.boss_gate_tiles.clone() {
                 self.map.set_tile(gx, gy, TileKind::PortcullisOpen);
             }
+            self.flow_timer = 0.0;
             let clear_secs = self.run_elapsed_secs;
             let floor = self.current_floor;
             let seed = self.current_seed;
@@ -334,13 +335,21 @@ impl World {
         players: &[Vec2],
         placed: &[Vec2],
     ) -> Vec2 {
-        let is_valid = |cand: Vec2, min_p_dist: f32, allow_water: bool| -> bool {
-            let tile = self.map.tile(cand.x.floor() as i32, cand.y.floor() as i32);
+        let is_valid = |cand: Vec2, min_p_dist: f32, allow_water: bool, allow_hazards: bool| -> bool {
+            let tx = cand.x.floor() as i32;
+            let ty = cand.y.floor() as i32;
+            let tile = self.map.tile(tx, ty);
             if tile.is_solid() || (avoid_pits && tile == TileKind::Pit) {
                 return false;
             }
             if !allow_water && tile == TileKind::Water {
                 return false;
+            }
+            if !allow_hazards {
+                let ov = self.map.overlay(tx, ty);
+                if matches!(ov, TileOverlayKind::Fire | TileOverlayKind::Electrified) {
+                    return false;
+                }
             }
             if self.collides_solid_tile(cand, radius, avoid_pits)
                 || self.collides_solid_prop(cand, radius + 0.1)
@@ -356,7 +365,7 @@ impl World {
             true
         };
 
-        if is_valid(desired, SPAWN_MIN_PLAYER_DIST, false) {
+        if is_valid(desired, SPAWN_MIN_PLAYER_DIST, false, false) {
             return desired;
         }
 
@@ -369,17 +378,18 @@ impl World {
             };
             let flank_dir = (room_center - mean_player).normalize_or_zero();
 
-            for &(min_p_dist, allow_water) in &[
-                (SPAWN_MIN_PLAYER_DIST, false),
-                (SPAWN_MIN_PLAYER_DIST, true),
-                (2.2, true),
-                (1.2, true),
+            for &(min_p_dist, allow_water, allow_hazards) in &[
+                (SPAWN_MIN_PLAYER_DIST, false, false),
+                (SPAWN_MIN_PLAYER_DIST, true, false),
+                (2.2, true, true),
+                (1.2, true, true),
+                (0.0, true, true),
             ] {
                 let mut best: Option<(f32, Vec2)> = None;
                 for ly in 1..rh.saturating_sub(1) {
                     for lx in 1..rw.saturating_sub(1) {
                         let cand = Vec2::new((rx + lx) as f32 + 0.5, (ry + ly) as f32 + 0.5);
-                        if !is_valid(cand, min_p_dist, allow_water) {
+                        if !is_valid(cand, min_p_dist, allow_water, allow_hazards) {
                             continue;
                         }
                         // Prefer spots close to the room's planned spawn while flanking away from the entry doorway
@@ -395,6 +405,7 @@ impl World {
                     return pos;
                 }
             }
+            return room_center;
         }
 
         desired
@@ -507,17 +518,27 @@ impl World {
                 if someone_in_boss {
                     self.boss_sealed = true;
                     let pull = Vec2::new(self.map.boss_entry_pull.0, self.map.boss_entry_pull.1);
+                    let gate_tiles = self.map.boss_gate_tiles.clone();
                     for p in &mut self.players {
-                        if p.alive && self.map.room_at(p.pos.x, p.pos.y) != Some(boss_id) {
+                        if !p.alive {
+                            continue;
+                        }
+                        let outside_boss = self.map.room_at(p.pos.x, p.pos.y) != Some(boss_id);
+                        let near_gate = gate_tiles.iter().any(|&(gx, gy)| {
+                            let gc = Vec2::new(gx as f32 + 0.5, gy as f32 + 0.5);
+                            p.pos.distance_squared(gc) <= 1.45 * 1.45
+                        });
+                        if outside_boss || near_gate {
                             p.pos = pull;
                             p.vel = Vec2::ZERO;
                         }
                     }
-                    for &(gx, gy) in &self.map.boss_gate_tiles.clone() {
+                    for &(gx, gy) in &gate_tiles {
                         self.map.set_tile(gx, gy, TileKind::PortcullisClosed);
                     }
+                    self.flow_timer = 0.0;
                     self.trigger_room_encounter(boss_id);
-                    self.spawn_floating_text(pull, "THE RELIQUARY LICH AWAKENS!", [210, 110, 255], 1.35);
+                    self.spawn_floating_text(pull, "THE LICH AWAKENS!", [210, 110, 255], 1.35);
                 }
             }
         }

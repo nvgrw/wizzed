@@ -434,25 +434,39 @@ fn paint_tiles(c: &mut Canvas) {
         "dkdddddkdddddkdd",
     ], stone_pal);
 
+    // Neutral weathered stone cracked wall with vivid glowing ember fissures (tints cleanly per biome!)
+    let cracked_pal = |ch: u8| -> [u8; 4] {
+        match ch {
+            b'k' => [96, 94, 92, 255],
+            b'd' => [136, 134, 128, 255],
+            b'm' => [168, 166, 158, 255],
+            b'l' => [196, 194, 184, 255],
+            b'h' => [218, 216, 206, 255],
+            b'f' => [255, 134, 32, 255],  // blazing magma fissure
+            b'a' => [255, 214, 92, 255],  // hot golden crack core
+            b'v' | b'V' => [72, 28, 18, 255], // deep charred crack edge
+            _ => [168, 166, 158, 255],
+        }
+    };
     let (x, y, _, _) = SpriteId::CrackedWall.pixel_rect();
     c.blit_grid(x, y, &[
         "hhhhhhhhhhhhhhhh",
-        "lppplkllfpppllll",
-        "lppplkafvpppllll",
-        "llppplkfvpppplll",
+        "lmmmlkllfmmmlmmm",
+        "lmmmlkafvmmmlmmm",
+        "llmmmlkfvmmmmlmm",
         "llllllafvlllllll",
         "kkkkkkfavkkkkkkk",
         "lmmmmkafmmmmmmdk",
-        "lmmpmmfaVmmmmmdk",
+        "lmmmmmfammmmmmdk",
         "lmmmmmafmmmmmmmd",
         "dddddkfavkdddddd",
-        "kkkkkfaVkkkkkkkk",
+        "kkkkkfamkkkkkkkk",
         "mmmmkafmmmmmdlmk",
         "mmmkafmmmmmmdlmk",
         "dddkfvddddddkddk",
         "kkkkakkkkkkkkkkk",
         "dddddddddddddddd",
-    ], stone_pal);
+    ], cracked_pal);
 
     let (x, y, _, _) = SpriteId::Water.pixel_rect();
     c.blit_grid(x, y, &[

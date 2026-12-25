@@ -29,6 +29,8 @@ pub struct CameraFrame {
     pub subpixel_uv: Vec2,
     pub focus_depth: f32,
     pub focus_xz: Vec2,
+    /// Conservative world-space XZ AABB `[min_x, max_x, min_z, max_z]` covered by the camera frustum + margin!
+    pub visible_xz: [f32; 4],
 }
 
 /// Persistent smooth camera tracking state (zero wgpu dependency, 100% headless-testable).
@@ -170,6 +172,41 @@ impl CameraState {
         self.last_view_proj = smooth_main_vp;
         self.last_inv_view_proj = smooth_main_vp.inverse();
 
+        // Compute tight ground-plane XZ frustum AABB (+3.5t margin for tall walls/trees/reflections)
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut min_z = f32::MAX;
+        let mut max_z = f32::MIN;
+        let mut hit_any = false;
+        for &(nx, ny) in &[(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let p_near = self.last_inv_view_proj.project_point3(Vec3::new(nx, ny, 0.0));
+            let p_far = self.last_inv_view_proj.project_point3(Vec3::new(nx, ny, 1.0));
+            let dir = p_far - p_near;
+            if dir.y.abs() > 1e-4 {
+                let t_hit = -p_near.y / dir.y;
+                if t_hit > 0.0 {
+                    let hit = p_near + dir * t_hit;
+                    if hit.x.is_finite() && hit.z.is_finite() {
+                        min_x = min_x.min(hit.x);
+                        max_x = max_x.max(hit.x);
+                        min_z = min_z.min(hit.z);
+                        max_z = max_z.max(hit.z);
+                        hit_any = true;
+                    }
+                }
+            }
+        }
+        let visible_xz = if hit_any {
+            [min_x - 4.0, max_x + 4.0, min_z - 5.0, max_z + 4.0]
+        } else {
+            [
+                self.camera_focus.x - 18.0,
+                self.camera_focus.x + 18.0,
+                self.camera_focus.y - 16.0,
+                self.camera_focus.y + 16.0,
+            ]
+        };
+
         CameraFrame {
             cam_pos: snapped_cam_pos,
             cam_fwd,
@@ -181,6 +218,7 @@ impl CameraState {
             subpixel_uv,
             focus_depth,
             focus_xz: self.camera_focus,
+            visible_xz,
         }
     }
 

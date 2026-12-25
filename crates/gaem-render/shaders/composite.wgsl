@@ -92,20 +92,14 @@ fn fs_main(in: FullOut) -> @location(0) vec4<f32> {
     );
 
     let inv_hdr = u_comp.hdr_bloom_dof.x;
-    var hdr_raw: vec4<f32>;
-    if (native_1to1) {
-        // Uniform branch: SHARP native 1:1 mode skips fwidth & crisp-subpixel coordinate work completely!
-        hdr_raw = textureSample(t_hdr, s_lin, in.uv);
-    } else {
-        hdr_raw = sample_crisp_subpixel(sample_uv, hdr_size);
-    }
+    let hdr_raw = textureSample(t_hdr, s_lin, sample_uv);
     let bloom_hdr = textureSample(t_bloom, s_lin, sample_uv).rgb * inv_hdr;
-    let dof_hdr = textureSample(t_dof, s_lin, sample_uv).rgb * inv_hdr;
 
     var col = hdr_raw.rgb * inv_hdr;
 
-    // Subtle toggleable Tilt-Shift DOF: keeps the center ~60% of the screen 100% tack-sharp
+    // Subtle toggleable Tilt-Shift DOF: uniform branch skips `t_dof` read completely when OFF!
     if (u_comp.hdr_bloom_dof.w > 0.5) {
+        let dof_hdr = textureSample(t_dof, s_lin, sample_uv).rgb * inv_hdr;
         let lin_depth = hdr_raw.a;
         let focus_depth = u_comp.hdr_bloom_dof.z;
         let sharp_band = u_comp.surface_params.z;

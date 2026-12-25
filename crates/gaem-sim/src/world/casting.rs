@@ -700,11 +700,8 @@ impl World {
                 // Smart monolith spawn: only raise a ShieldMonolith when no movable prop was pushed!
                 if !pushed_movable_prop {
                     let spawn_pos = p_pos + aim * 1.6;
-                    if !self
-                        .map
-                        .tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32)
-                        .is_solid()
-                    {
+                    let tile = self.map.tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32);
+                    if !tile.is_solid() && tile != TileKind::Pit && self.aoe_reaches(p_pos, spawn_pos) {
                         let id = self.alloc_entity_id();
                         self.props.push(Self::make_prop(
                             id,
@@ -724,7 +721,7 @@ impl World {
                     let d = rotate_vec2(aim, deg.to_radians());
                     let spawn_pos = p_pos + d * 1.8;
                     let tile = self.map.tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32);
-                    if !tile.is_solid() && tile != TileKind::Pit {
+                    if !tile.is_solid() && tile != TileKind::Pit && self.aoe_reaches(p_pos, spawn_pos) {
                         let id = self.alloc_entity_id();
                         let mut prop = Self::make_prop(
                             id,
@@ -743,7 +740,8 @@ impl World {
 
             SpellAction::ShieldDome { power } => {
                 let spawn_pos = p_pos + aim * 1.8;
-                if !self.map.tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32).is_solid() {
+                let tile = self.map.tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32);
+                if !tile.is_solid() && tile != TileKind::Pit && self.aoe_reaches(p_pos, spawn_pos) {
                     let id = self.alloc_entity_id();
                     let mut prop = Self::make_prop(
                         id,
@@ -763,7 +761,7 @@ impl World {
                 // Shield + Shock = Hovering Tesla Storm Turret automatically zapping enemies with lightning arcs!
                 let spawn_pos = p_pos + aim * 1.8;
                 let tile = self.map.tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32);
-                if !tile.is_solid() && tile != TileKind::Pit {
+                if !tile.is_solid() && tile != TileKind::Pit && self.aoe_reaches(p_pos, spawn_pos) {
                     let id = self.alloc_entity_id();
                     let mut prop = Self::make_prop(
                         id,
@@ -781,7 +779,8 @@ impl World {
 
             SpellAction::IceWall { power } => {
                 let spawn_pos = p_pos + aim * 1.6;
-                if !self.map.tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32).is_solid() {
+                let tile = self.map.tile(spawn_pos.x.floor() as i32, spawn_pos.y.floor() as i32);
+                if !tile.is_solid() && tile != TileKind::Pit && self.aoe_reaches(p_pos, spawn_pos) {
                     let id = self.alloc_entity_id();
                     let mut prop = Self::make_prop(
                         id,
