@@ -361,7 +361,7 @@ pub fn step_player_motion<Q: TileQuery>(
         return state;
     }
 
-    let steps = ((dt / MAX_MOTION_SUBSTEP_SECS).ceil() as usize).clamp(1, 16);
+    let steps = ((dt / MAX_MOTION_SUBSTEP_SECS).ceil() as usize).clamp(1, 32);
     let sub_dt = dt / steps as f32;
     let (mx, my) = clamp_move_dir(params.move_x, params.move_y);
 
@@ -452,6 +452,85 @@ pub fn step_player_motion<Q: TileQuery>(
     }
 
     state
+}
+
+/// Timestamped movement input sent to the server, kept for authoritative input-replay
+/// reconciliation across high-RTT / jittery cellular connections.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingMoveInput {
+    pub seq: u32,
+    pub sent_time: f32,
+    pub move_x: f32,
+    pub move_y: f32,
+}
+
+/// Returns `true` only when the server position jumped farther than physically possible
+/// over `delta_server_secs` (e.g., Blink teleport, floor transition, respawn, or boss pull),
+/// preventing normal walking during a slow cellular packet burst from falsely triggering a snap!
+pub fn is_server_teleport(
+    prev_x: f32,
+    prev_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    delta_server_secs: f32,
+) -> bool {
+    let dt = delta_server_secs.max(0.05);
+    let max_plausible = dt * (PLAYER_MAX_SPEED * SPEED_BOOST_MULT) * 1.45 + 2.4;
+    let dx = cur_x - prev_x;
+    let dy = cur_y - prev_y;
+    dx * dx + dy * dy > max_plausible * max_plausible
+}
+
+/// Replays unacknowledged movement inputs from the server's authoritative state at
+/// `acked_sent_time` up to `now` using [`step_player_motion`], producing an exact
+/// RTT-independent predicted state even on 500–1500ms slow cellular connections.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_player_timeline<Q: TileQuery>(
+    server_state: PlayerMotionState,
+    base_params: &PlayerMotionParams,
+    acked_sent_time: Option<f32>,
+    acked_move: (f32, f32),
+    unacked_inputs: &[PendingMoveInput],
+    now: f32,
+    current_move: (f32, f32),
+    fallback_rtt: f32,
+    query: &Q,
+    solid_props: &[(f32, f32, f32)],
+) -> PlayerMotionState {
+    let mut sim = server_state;
+    let mut params = *base_params;
+
+    // Server applies `last_acked_seq` and runs one 50ms tick before emitting the snapshot.
+    let mut cursor_t = acked_sent_time
+        .map(|t| t + 0.05)
+        .unwrap_or_else(|| now - fallback_rtt.clamp(0.0, 0.50));
+    let (mut mx, mut my) = acked_move;
+
+    for inp in unacked_inputs {
+        if inp.sent_time <= cursor_t {
+            mx = inp.move_x;
+            my = inp.move_y;
+            continue;
+        }
+        let seg_dt = (inp.sent_time - cursor_t).clamp(0.0, 0.50);
+        if seg_dt > 1e-4 {
+            params.move_x = mx;
+            params.move_y = my;
+            sim = step_player_motion(sim, &params, seg_dt, query, solid_props);
+        }
+        cursor_t = inp.sent_time;
+        mx = inp.move_x;
+        my = inp.move_y;
+    }
+
+    let tail_dt = (now - cursor_t).clamp(0.0, 0.50);
+    if tail_dt > 1e-4 {
+        params.move_x = current_move.0;
+        params.move_y = current_move.1;
+        sim = step_player_motion(sim, &params, tail_dt, query, solid_props);
+    }
+
+    sim
 }
 
 #[cfg(test)]
@@ -602,5 +681,159 @@ mod tests {
             "60Hz vs 20Hz self_frozen mismatch: {f60:?} vs {f20:?}"
         );
         assert!(f20.vx > 6.5, "ice bowling with skates should retain high slide velocity");
+    }
+
+    #[test]
+    fn high_rtt_and_cellular_burst_reconciliation_has_zero_glitching() {
+        let map = make_box_room(24, 24, TileOverlayKind::None);
+        let mut server = PlayerMotionState {
+            x: 2.0,
+            y: 5.0,
+            vx: 0.0,
+            vy: 0.0,
+        };
+        let mut pred = server;
+        let base_params = PlayerMotionParams::default();
+
+        // Simulate 600ms RTT (300ms up + 300ms down) + a 350ms TCP-ordered cellular downlink stall
+        // AND a 200ms uplink stall where `ack_seq` stays flat across multiple server ticks!
+        let mut sent_inputs: Vec<PendingMoveInput> = Vec::new();
+        let mut in_flight_to_srv: Vec<(f32, PendingMoveInput)> = Vec::new();
+        let mut in_flight_snaps: Vec<(f32, u32, PlayerMotionState, u64)> = Vec::new();
+        let mut srv_move = (0.0_f32, 0.0_f32);
+        let mut srv_last_seq = 0_u32;
+        let mut next_seq = 0_u32;
+        let mut last_send = -1.0_f32;
+        let mut max_reconcile_err = 0.0_f32;
+        let mut prev_snap_pos = (server.x, server.y, 0_u64);
+        let mut client_acked_seq = 0_u32;
+        let mut client_acked_sent_t: Option<f32> = None;
+        let mut client_acked_move = (0.0_f32, 0.0_f32);
+        let mut client_acked_srv_tick = 0_u64;
+
+        for tick in 0..90_u64 {
+            let t = tick as f32 * 0.05;
+            // Walk right for 1.5s, turn down for 1.0s, then stop cleanly for 2.0s
+            let (mx, my) = if t < 1.5 {
+                (1.0, 0.0)
+            } else if t < 2.5 {
+                (0.0, 1.0)
+            } else {
+                (0.0, 0.0)
+            };
+
+            // Client predicts locally
+            let p = PlayerMotionParams {
+                move_x: mx,
+                move_y: my,
+                ..base_params
+            };
+            pred = step_player_motion(pred, &p, 0.05, &map, &[]);
+
+            if t - last_send >= 0.049 {
+                next_seq += 1;
+                let inp = PendingMoveInput {
+                    seq: next_seq,
+                    sent_time: t,
+                    move_x: mx,
+                    move_y: my,
+                };
+                sent_inputs.push(inp);
+                // 300ms uplink + 200ms TCP head-of-line uplink stall between t=0.40..0.60
+                let uplink_deliver = if (0.40..0.60).contains(&t) {
+                    0.90
+                } else {
+                    t + 0.30
+                };
+                in_flight_to_srv.push((uplink_deliver, inp));
+                last_send = t;
+            }
+
+            // Deliver inputs to server in TCP order
+            in_flight_to_srv.retain(|(deliver_t, inp)| {
+                if *deliver_t <= t + 1e-4 {
+                    srv_move = (inp.move_x, inp.move_y);
+                    srv_last_seq = inp.seq;
+                    false
+                } else {
+                    true
+                }
+            });
+
+            // Server ticks authoritatively
+            let sp = PlayerMotionParams {
+                move_x: srv_move.0,
+                move_y: srv_move.1,
+                ..base_params
+            };
+            server = step_player_motion(server, &sp, 0.05, &map, &[]);
+            // 300ms downlink + 350ms TCP head-of-line cellular stall between t=1.00..1.35 (all arrive at t=1.65)
+            let downlink_deliver = if (1.00..1.35).contains(&t) {
+                1.65
+            } else {
+                t + 0.30
+            };
+            in_flight_snaps.push((downlink_deliver, srv_last_seq, server, tick));
+
+            // Deliver delayed snapshots to client and reconcile via timeline replay
+            let mut arrived = Vec::new();
+            in_flight_snaps.retain(|s| {
+                if s.0 <= t + 1e-4 {
+                    arrived.push(*s);
+                    false
+                } else {
+                    true
+                }
+            });
+            for (_, ack_seq, srv_st, srv_tick) in arrived {
+                let dt_srv = (srv_tick.saturating_sub(prev_snap_pos.2) as f32) * 0.05;
+                assert!(
+                    !is_server_teleport(prev_snap_pos.0, prev_snap_pos.1, srv_st.x, srv_st.y, dt_srv),
+                    "normal walk across cellular burst must NEVER trigger teleport snap"
+                );
+                prev_snap_pos = (srv_st.x, srv_st.y, srv_tick);
+
+                if ack_seq > client_acked_seq {
+                    client_acked_seq = ack_seq;
+                    client_acked_srv_tick = srv_tick;
+                    sent_inputs.retain(|inp| {
+                        if inp.seq <= ack_seq {
+                            client_acked_sent_t = Some(inp.sent_time);
+                            client_acked_move = (inp.move_x, inp.move_y);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+
+                let extra_srv_secs = (srv_tick.saturating_sub(client_acked_srv_tick) as f32) * 0.05;
+                let effective_acked_t = client_acked_sent_t.map(|at| at + extra_srv_secs);
+                let reconciled = reconcile_player_timeline(
+                    srv_st,
+                    &base_params,
+                    effective_acked_t,
+                    client_acked_move,
+                    &sent_inputs,
+                    t,
+                    (mx, my),
+                    0.60,
+                    &map,
+                    &[],
+                );
+                // Ignore initial pre-first-ack bootstrap snapshots (`ack_seq == 0`)
+                if ack_seq > 0 {
+                    let err =
+                        ((reconciled.x - pred.x).powi(2) + (reconciled.y - pred.y).powi(2)).sqrt();
+                    max_reconcile_err = max_reconcile_err.max(err);
+                }
+                pred = reconciled;
+            }
+        }
+
+        assert!(
+            max_reconcile_err < 0.50,
+            "600ms RTT + 200ms uplink stall + 350ms downlink burst should reconcile smoothly without glitching, got max_err={max_reconcile_err}"
+        );
     }
 }

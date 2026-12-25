@@ -19,22 +19,12 @@ pub fn compute_virtual_size(width: u32, height: u32) -> (u32, u32) {
     (vw, vh)
 }
 
-/// Crisp native-resolution `SHARP` 3D HDR target size using a 2,400,000-pixel area budget:
+/// Crisp native-resolution 3D HDR target size using a 2,400,000-pixel area budget:
 /// `1920×1080` (`2.07M`) and `1320×1818` (`2.40M`) render exact 1:1 native swapchain,
 /// while 4K/5K monitors scale both axes proportionally with zero harsh single-axis clipping.
 pub fn compute_hdr_size(swap_w: u32, swap_h: u32) -> (u32, u32) {
-    compute_hdr_size_for_mode(swap_w, swap_h, false)
-}
-
-/// Mode-aware 3D HDR target size:
-/// - `pixel_mode == false` (`SHARP`): 1:1 native swapchain up to 2.4M pixel-area budget.
-/// - `pixel_mode == true` (`PIXEL`): exact integer `swap / 2` for razor-sharp integer pixel-3D!
-pub fn compute_hdr_size_for_mode(swap_w: u32, swap_h: u32, pixel_mode: bool) -> (u32, u32) {
     let sw = swap_w.max(1);
     let sh = swap_h.max(1);
-    if pixel_mode {
-        return ((sw / 2).max(1), (sh / 2).max(1));
-    }
     let area = (sw as f32) * (sh as f32);
     if area <= MAX_SHARP_HDR_PIXELS {
         return (sw, sh);
@@ -188,7 +178,6 @@ pub fn create_render_targets(
     device: &wgpu::Device,
     swap_w: u32,
     swap_h: u32,
-    pixel_mode: bool,
     hdr_format: wgpu::TextureFormat,
     hdr_scale: f32,
     inv_hdr_scale: f32,
@@ -203,7 +192,7 @@ pub fn create_render_targets(
     let sw = swap_w.max(1);
     let sh = swap_h.max(1);
     let (virt_w, virt_h) = compute_virtual_size(sw, sh);
-    let (hdr_w, hdr_h) = compute_hdr_size_for_mode(sw, sh, pixel_mode);
+    let (hdr_w, hdr_h) = compute_hdr_size(sw, sh);
     let (rw, rh) = compute_post_base_size(hdr_w, hdr_h);
 
     let make_depth = |label: &str, w: u32, h: u32| {

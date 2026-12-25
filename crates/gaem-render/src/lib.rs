@@ -26,7 +26,7 @@ pub mod shaders;
 pub mod targets;
 
 pub use camera::screen_vec_to_world_dir;
-pub use targets::{compute_hdr_size, compute_hdr_size_for_mode, compute_virtual_size};
+pub use targets::{compute_hdr_size, compute_virtual_size};
 
 use atlas::ATLAS_SIZE;
 use camera::CameraState;
@@ -66,7 +66,6 @@ pub struct Renderer {
     hdr_scale: f32,
     inv_hdr_scale: f32,
     dof_enabled: bool,
-    pixel_mode: bool,
     minimized: bool,
 
     quad_vb: wgpu::Buffer,
@@ -461,7 +460,6 @@ impl Renderer {
             &device,
             w,
             h,
-            false,
             hdr_format,
             hdr_scale,
             inv_hdr_scale,
@@ -562,7 +560,6 @@ impl Renderer {
             hdr_scale,
             inv_hdr_scale,
             dof_enabled: true,
-            pixel_mode: false,
             minimized: false,
             quad_vb,
             quad_ib,
@@ -640,32 +637,6 @@ impl Renderer {
         self.dof_enabled = enabled;
     }
 
-    /// Toggle integer-clean `PIXEL` mode (`true`: HDR at exact integer `swap / 2` with sub-pixel
-    /// snapped camera & crisp center-aligned upscale) vs `SHARP` native HD mode (`false`, default:
-    /// 1:1 swapchain up to 2.4M pixel-area budget, skipping `fwidth` completely).
-    pub fn set_pixel_mode(&mut self, enabled: bool) {
-        if self.pixel_mode == enabled {
-            return;
-        }
-        self.pixel_mode = enabled;
-        self.targets = create_render_targets(
-            &self.device,
-            self.config.width,
-            self.config.height,
-            self.pixel_mode,
-            self.hdr_format,
-            self.hdr_scale,
-            self.inv_hdr_scale,
-            &self.atlas_view,
-            &self.nearest_sampler,
-            &self.linear_sampler,
-            &self.pipelines.uniform_bgl,
-            &self.pipelines.single_tex_bgl,
-            &self.pipelines.dual_tex_bgl,
-            &self.pipelines.composite_tex_bgl,
-        );
-    }
-
     /// Set platform safe-area insets `(top, right, bottom, left)` in physical swapchain pixels
     /// so top-right minimap and top-center Boss HUD stay clear of iOS status bar / Dynamic Island.
     pub fn set_safe_insets(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
@@ -698,7 +669,6 @@ impl Renderer {
                 &self.device,
                 width,
                 height,
-                self.pixel_mode,
                 self.hdr_format,
                 self.hdr_scale,
                 self.inv_hdr_scale,
@@ -1691,9 +1661,6 @@ mod tests {
         let (uw, uh) = compute_hdr_size(3840, 2160);
         assert!((uw as u64) * (uh as u64) <= 2_400_000);
         assert!(uw >= 2000 && uh >= 1120);
-        // PIXEL mode renders exact integer swap / 2
-        assert_eq!(compute_hdr_size_for_mode(1280, 720, true), (640, 360));
-        assert_eq!(compute_hdr_size_for_mode(1320, 1818, true), (660, 909));
 
         assert_eq!(compute_light_cap_fade(-20.0, Some(-19.5)), 1.0);
         assert_eq!(compute_light_cap_fade(5.0, None), 1.0);

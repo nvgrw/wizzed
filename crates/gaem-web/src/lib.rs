@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 
 use gaem_audio::{event_to_sfx, spatial_pan, AudioEngine, BgmMode};
 use gaem_proto::movement::{
-    collides_solid_tile, is_solid_prop, move_circle_against_tiles_and_props,
-    resolve_circle_against_props, step_player_motion, PlayerMotionParams, PlayerMotionState,
-    PLAYER_RADIUS,
+    collides_solid_tile, is_server_teleport, is_solid_prop, reconcile_player_timeline,
+    resolve_circle_against_props, step_player_motion, PendingMoveInput, PlayerMotionParams,
+    PlayerMotionState, PLAYER_RADIUS,
 };
 use gaem_proto::{
     BiomeKind, ChannelKind, Element, EnemyKind, EntityId, GamePhase, PlayerId, PropKind, RelicKind,
@@ -15,26 +15,19 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 const SERVER_TICK_SECS: f32 = 0.05;
-const INTERP_DELAY_SECS: f32 = 0.085;
-const MAX_EXTRAP_SECS: f32 = 0.06;
-const MAX_INTERP_FRAMES: usize = 6;
-const MAX_PENDING_INPUTS: usize = 64;
-const SNAP_TELEPORT_DIST: f32 = 2.4; // Hard-snap on Blink / room pull / respawn / hub return
-const SNAP_TELEPORT_DIST_SQ: f32 = SNAP_TELEPORT_DIST * SNAP_TELEPORT_DIST;
-const SERVER_JUMP_SNAP_DIST_SQ: f32 = 1.8 * 1.8; // Immediate per-tick Blink/teleport snap
+const MIN_INTERP_DELAY_SECS: f32 = 0.085;
+const MAX_INTERP_DELAY_SECS: f32 = 0.24;
+const MAX_EXTRAP_SECS: f32 = 0.08;
+const MAX_INTERP_FRAMES: usize = 24;
+const MAX_PENDING_INPUTS: usize = 160;
+const RECONCILE_HARD_SNAP_DIST: f32 = 4.5;
+const RECONCILE_HARD_SNAP_DIST_SQ: f32 = RECONCILE_HARD_SNAP_DIST * RECONCILE_HARD_SNAP_DIST;
+const MAX_VISUAL_ERR_DIST: f32 = 2.5;
 const REMOTE_TELEPORT_DIST_SQ: f32 = 16.0;
-const WALK_RECONCILE_DEADBAND: f32 = 0.25;
-const STOP_SETTLE_DELAY_SECS: f32 = 0.12;
 const AIM_ACTIVE_DURATION_SECS: f32 = 0.65;
 const AUTO_FACE_SMOOTH_RATE: f32 = 14.0;
 const BEAM_AIM_SMOOTH_RATE: f32 = 35.0;
 const BEAM_SERVER_HIT_COS_TOL: f32 = 0.9703; // cos(14 deg)
-
-#[derive(Clone, Copy)]
-struct SentInputStamp {
-    seq: u32,
-    sent_time: f32,
-}
 
 struct EntityPoseFrame {
     server_time: f32,
@@ -239,14 +232,23 @@ pub struct GaemWebClient {
     pred_y: f32,
     pred_vx: f32,
     pred_vy: f32,
-    prev_server_local_pos: Option<(f32, f32)>,
+    vis_err_x: f32,
+    vis_err_y: f32,
+    prev_server_local_pos: Option<(f32, f32, u64)>,
+    prev_server_tiles_rev: Option<u32>,
     target_server_x: f32,
     target_server_y: f32,
     target_server_vx: f32,
     target_server_vy: f32,
     server_snapshot_age: f32,
+    last_snapshot_arrival_time: f32,
+    jitter_est: f32,
     rtt_est: f32,
-    sent_inputs: VecDeque<SentInputStamp>,
+    last_acked_seq: u32,
+    last_acked_server_tick: u64,
+    last_acked_sent_time: Option<f32>,
+    last_acked_move: (f32, f32),
+    sent_inputs: VecDeque<PendingMoveInput>,
     server_clock_initialized: bool,
     server_clock: f32,
     latest_server_time: f32,
@@ -304,13 +306,22 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         pred_y: 0.0,
         pred_vx: 0.0,
         pred_vy: 0.0,
+        vis_err_x: 0.0,
+        vis_err_y: 0.0,
         prev_server_local_pos: None,
+        prev_server_tiles_rev: None,
         target_server_x: 0.0,
         target_server_y: 0.0,
         target_server_vx: 0.0,
         target_server_vy: 0.0,
         server_snapshot_age: 0.0,
+        last_snapshot_arrival_time: 0.0,
+        jitter_est: 0.0,
         rtt_est: 0.06,
+        last_acked_seq: 0,
+        last_acked_server_tick: 0,
+        last_acked_sent_time: None,
+        last_acked_move: (0.0, 0.0),
         sent_inputs: VecDeque::with_capacity(MAX_PENDING_INPUTS),
         server_clock_initialized: false,
         server_clock: 0.0,
@@ -408,10 +419,6 @@ impl GaemWebClient {
         self.renderer.set_dof_enabled(enabled);
     }
 
-    pub fn set_pixel_mode(&mut self, enabled: bool) {
-        self.renderer.set_pixel_mode(enabled);
-    }
-
     pub fn set_local_player_id(&mut self, id: u32) {
         self.local_player_id = Some(id);
     }
@@ -453,16 +460,18 @@ impl GaemWebClient {
     }
 
     /// Sequenced input hook called by `web/main.js` when sending an `Input` packet;
-    /// tracks send timestamps for smooth RTT estimation against `last_acked_seq`.
+    /// records timestamped movement inputs for exact timeline replay across high-RTT cellular links.
     pub fn record_sent_input(&mut self, seq: u32, move_x: f32, move_y: f32) {
         self.local_move_x = move_x;
         self.local_move_y = move_y;
         if self.sent_inputs.len() >= MAX_PENDING_INPUTS {
             self.sent_inputs.pop_front();
         }
-        self.sent_inputs.push_back(SentInputStamp {
+        self.sent_inputs.push_back(PendingMoveInput {
             seq,
             sent_time: self.local_time,
+            move_x,
+            move_y,
         });
     }
 
@@ -480,9 +489,11 @@ impl GaemWebClient {
         if self.sent_inputs.len() >= MAX_PENDING_INPUTS {
             self.sent_inputs.pop_front();
         }
-        self.sent_inputs.push_back(SentInputStamp {
+        self.sent_inputs.push_back(PendingMoveInput {
             seq,
             sent_time: self.local_time,
+            move_x,
+            move_y,
         });
     }
 
@@ -792,12 +803,20 @@ impl GaemWebClient {
             self.audio.set_bgm_intensity(active_enemies as u8);
         }
 
+        // Track snapshot arrival jitter for adaptive remote entity interpolation delay on cellular links.
+        if self.last_snapshot_arrival_time > 0.0 {
+            let arrival_gap = (self.local_time - self.last_snapshot_arrival_time).clamp(0.0, 1.5);
+            let jitter_sample = (arrival_gap - SERVER_TICK_SECS).abs();
+            self.jitter_est = self.jitter_est * 0.88 + jitter_sample * 0.12;
+        }
+        self.last_snapshot_arrival_time = self.local_time;
+
         // 2. Push authoritative entity pose frame stamped by server tick time
         //    (immune to mobile cellular packet arrival bursts).
         let server_time = (snap.tick as f32) * SERVER_TICK_SECS;
         if let Some(prev) = self.interp_frames.back() {
-            if server_time < prev.server_time || (server_time - prev.server_time) > 0.6 {
-                // World reset or long mobile stall: reset interpolation history cleanly.
+            if server_time < prev.server_time || (server_time - prev.server_time) > 2.0 {
+                // World reset or very long mobile stall: reset interpolation history cleanly.
                 self.interp_frames.clear();
                 self.server_clock_initialized = false;
             }
@@ -842,32 +861,45 @@ impl GaemWebClient {
             });
         }
 
-        // 3. Update authoritative local target & RTT estimate (NEVER hard-snap during normal walking)
+        // 3. Authoritative input-history replay reconciliation (RTT-independent even on 500–1500ms cellular!)
+        let map_changed = self
+            .prev_server_tiles_rev
+            .map(|r| r != snap.map.tiles_rev)
+            .unwrap_or(false);
+        self.prev_server_tiles_rev = Some(snap.map.tiles_rev);
+
         if let Some(pid) = self.local_player_id {
             if let Some(p) = snap.players.iter().find(|p| p.id == pid) {
                 let mut newest_acked_time: Option<f32> = None;
-                while let Some(front) = self.sent_inputs.front() {
-                    if front.seq <= p.last_acked_seq {
-                        newest_acked_time = Some(front.sent_time);
-                        self.sent_inputs.pop_front();
-                    } else {
-                        break;
+                if p.last_acked_seq > self.last_acked_seq {
+                    self.last_acked_seq = p.last_acked_seq;
+                    self.last_acked_server_tick = snap.tick;
+                    while let Some(front) = self.sent_inputs.front() {
+                        if front.seq <= p.last_acked_seq {
+                            newest_acked_time = Some(front.sent_time);
+                            self.last_acked_sent_time = Some(front.sent_time);
+                            self.last_acked_move = (front.move_x, front.move_y);
+                            self.sent_inputs.pop_front();
+                        } else {
+                            break;
+                        }
                     }
                 }
                 if let Some(t_sent) = newest_acked_time {
-                    let measured = (self.local_time - t_sent).clamp(0.02, 0.30);
+                    let measured = (self.local_time - t_sent).clamp(0.02, 2.50);
                     self.rtt_est = self.rtt_est * 0.85 + measured * 0.15;
                 }
 
-                let server_jumped = self
-                    .prev_server_local_pos
-                    .map(|(px, py)| {
-                        let jx = p.x - px;
-                        let jy = p.y - py;
-                        jx * jx + jy * jy > SERVER_JUMP_SNAP_DIST_SQ
-                    })
-                    .unwrap_or(false);
-                self.prev_server_local_pos = Some((p.x, p.y));
+                let server_jumped = map_changed
+                    || self
+                        .prev_server_local_pos
+                        .map(|(px, py, prev_tick)| {
+                            let dt_srv = ((snap.tick.saturating_sub(prev_tick)) as f32)
+                                * SERVER_TICK_SECS;
+                            is_server_teleport(px, py, p.x, p.y, dt_srv)
+                        })
+                        .unwrap_or(false);
+                self.prev_server_local_pos = Some((p.x, p.y, snap.tick));
 
                 self.target_server_x = p.x;
                 self.target_server_y = p.y;
@@ -875,21 +907,80 @@ impl GaemWebClient {
                 self.target_server_vy = p.vy;
                 self.server_snapshot_age = 0.0;
 
-                if !self.pred_initialized || server_jumped {
+                let predict_active =
+                    matches!(snap.phase, GamePhase::Hub | GamePhase::ActiveRun { .. });
+
+                if !self.pred_initialized || server_jumped || !p.alive {
                     self.pred_x = p.x;
                     self.pred_y = p.y;
                     self.pred_vx = p.vx;
                     self.pred_vy = p.vy;
+                    self.vis_err_x = 0.0;
+                    self.vis_err_y = 0.0;
                     self.pred_initialized = true;
-                } else {
-                    let dx = self.pred_x - p.x;
-                    let dy = self.pred_y - p.y;
-                    if dx * dx + dy * dy > SNAP_TELEPORT_DIST_SQ {
-                        // Floor transition / respawn / Blink teleport: snap cleanly.
-                        self.pred_x = p.x;
-                        self.pred_y = p.y;
-                        self.pred_vx = p.vx;
-                        self.pred_vy = p.vy;
+                } else if predict_active {
+                    let base_params = PlayerMotionParams {
+                        move_x: self.local_move_x,
+                        move_y: self.local_move_y,
+                        channeling: p.channeling.is_some(),
+                        status_frozen: p.status_frozen > 0.0,
+                        self_frozen: p.self_frozen > 0.0,
+                        has_frost_skates: p.relics.contains(&RelicKind::FrostSkates),
+                        speed_boost: p.speed_boost,
+                    };
+                    let unacked: Vec<PendingMoveInput> = self.sent_inputs.iter().copied().collect();
+                    let extra_srv_secs =
+                        (snap.tick.saturating_sub(self.last_acked_server_tick) as f32)
+                            * SERVER_TICK_SECS;
+                    let effective_acked_time =
+                        self.last_acked_sent_time.map(|t| t + extra_srv_secs);
+                    let reconciled = reconcile_player_timeline(
+                        PlayerMotionState {
+                            x: p.x,
+                            y: p.y,
+                            vx: p.vx,
+                            vy: p.vy,
+                        },
+                        &base_params,
+                        effective_acked_time,
+                        self.last_acked_move,
+                        &unacked,
+                        self.local_time,
+                        (self.local_move_x, self.local_move_y),
+                        self.rtt_est,
+                        &snap.map,
+                        &self.auth_solid_props,
+                    );
+
+                    // Preserve visual continuity by shifting any reconciliation delta into `vis_err`,
+                    // which decays smoothly over ~100ms in `frame()` instead of snapping!
+                    let old_vis_x = self.pred_x + self.vis_err_x;
+                    let old_vis_y = self.pred_y + self.vis_err_y;
+                    let ex = old_vis_x - reconciled.x;
+                    let ey = old_vis_y - reconciled.y;
+                    let err_sq = ex * ex + ey * ey;
+
+                    self.pred_x = reconciled.x;
+                    self.pred_y = reconciled.y;
+                    self.pred_vx = reconciled.vx;
+                    self.pred_vy = reconciled.vy;
+
+                    if err_sq > RECONCILE_HARD_SNAP_DIST_SQ {
+                        self.vis_err_x = 0.0;
+                        self.vis_err_y = 0.0;
+                    } else if err_sq > 1e-4 {
+                        let err_len = err_sq.sqrt();
+                        if err_len > MAX_VISUAL_ERR_DIST {
+                            let s = MAX_VISUAL_ERR_DIST / err_len;
+                            self.vis_err_x = ex * s;
+                            self.vis_err_y = ey * s;
+                        } else {
+                            self.vis_err_x = ex;
+                            self.vis_err_y = ey;
+                        }
+                    } else {
+                        self.vis_err_x = 0.0;
+                        self.vis_err_y = 0.0;
                     }
                 }
             }
@@ -1078,17 +1169,19 @@ impl GaemWebClient {
             return;
         };
 
-        // 1. Advance phase-locked server clock & interpolate all remote entities at `clock - 85ms`
+        // 1. Advance phase-locked server clock & interpolate all remote entities with adaptive jitter buffer
         if self.server_clock_initialized {
             self.server_clock += clamped_dt;
             let clock_err = self.latest_server_time - self.server_clock;
-            if clock_err.abs() > 0.35 {
+            if clock_err.abs() > 0.75 {
                 self.server_clock = self.latest_server_time;
             } else {
                 // Gentle phase lock absorbs cellular packet jitter without warping entity speed.
-                self.server_clock += clock_err * (1.0 - (-4.5 * clamped_dt).exp());
+                self.server_clock += clock_err * (1.0 - (-4.0 * clamped_dt).exp());
             }
-            let render_time = self.server_clock - INTERP_DELAY_SECS;
+            let interp_delay = (MIN_INTERP_DELAY_SECS + self.jitter_est * 1.4)
+                .clamp(MIN_INTERP_DELAY_SECS, MAX_INTERP_DELAY_SECS);
+            let render_time = self.server_clock - interp_delay;
             apply_entity_interpolation(
                 snap,
                 &self.interp_frames,
@@ -1114,9 +1207,11 @@ impl GaemWebClient {
                         self.stopped_time = 0.0;
                         self.pred_vx = 0.0;
                         self.pred_vy = 0.0;
+                        self.vis_err_x = 0.0;
+                        self.vis_err_y = 0.0;
                         let raw_ex = self.target_server_x - self.pred_x;
                         let raw_ey = self.target_server_y - self.pred_y;
-                        if raw_ex * raw_ex + raw_ey * raw_ey > SNAP_TELEPORT_DIST_SQ {
+                        if raw_ex * raw_ex + raw_ey * raw_ey > RECONCILE_HARD_SNAP_DIST_SQ {
                             self.pred_x = self.target_server_x;
                             self.pred_y = self.target_server_y;
                         } else {
@@ -1162,67 +1257,23 @@ impl GaemWebClient {
                             self.pred_vy = 0.0;
                         }
 
-                        // Estimate current authoritative server position accounting for RTT + 75ms server tick pipeline.
-                        let lead = (self.rtt_est + 0.075 + self.server_snapshot_age).clamp(0.075, 0.32);
-                        let (auth_x, auth_y, _, _) = move_circle_against_tiles_and_props(
-                            self.target_server_x,
-                            self.target_server_y,
-                            self.target_server_vx,
-                            self.target_server_vy,
-                            PLAYER_RADIUS,
-                            lead,
-                            true,
-                            p.self_frozen > 0.0,
-                            &snap.map,
-                            &self.auth_solid_props,
-                        );
-
-                        let ex = auth_x - self.pred_x;
-                        let ey = auth_y - self.pred_y;
-                        let dist = (ex * ex + ey * ey).sqrt();
-
-                        let raw_ex = self.target_server_x - self.pred_x;
-                        let raw_ey = self.target_server_y - self.pred_y;
-                        let raw_dist = (raw_ex * raw_ex + raw_ey * raw_ey).sqrt();
-
-                        if dist > SNAP_TELEPORT_DIST && raw_dist > SNAP_TELEPORT_DIST {
-                            self.pred_x = self.target_server_x;
-                            self.pred_y = self.target_server_y;
-                            self.pred_vx = self.target_server_vx;
-                            self.pred_vy = self.target_server_vy;
-                        } else if !p.alive || p.self_frozen > 0.0 || p.hit_flash > 0.05 {
-                            // Tight tracking during bowling, knockback, or death.
-                            let pull = 1.0 - (-16.0 * clamped_dt).exp();
-                            self.pred_x += ex * pull;
-                            self.pred_y += ey * pull;
-                            self.pred_vx += (self.target_server_vx - self.pred_vx) * pull;
-                            self.pred_vy += (self.target_server_vy - self.pred_vy) * pull;
-                        } else if move_mag <= 0.05 {
-                            // Stopped: wait > 0.12s so in-flight stop packets settle, then smoothly glide to exact server pos.
-                            if self.stopped_time > STOP_SETTLE_DELAY_SECS {
-                                let pull = 1.0 - (-8.0 * clamped_dt).exp();
-                                let cand_x = self.pred_x + raw_ex * pull;
-                                let cand_y = self.pred_y + raw_ey * pull;
-                                if !collides_solid_tile(cand_x, cand_y, PLAYER_RADIUS, true, &snap.map) {
-                                    self.pred_x = cand_x;
-                                    self.pred_y = cand_y;
-                                }
-                            }
-                        } else if dist > WALK_RECONCILE_DEADBAND {
-                            // Actively walking: 0.25-tile deadband keeps tight parity without 20Hz tug;
-                            // gently pull excess drift (e.g. blocked by dynamic door/boulder).
-                            let excess = dist - WALK_RECONCILE_DEADBAND;
-                            let step = excess * (1.0 - (-3.5 * clamped_dt).exp());
-                            let inv = 1.0 / dist;
-                            let cand_x = self.pred_x + ex * inv * step;
-                            let cand_y = self.pred_y + ey * inv * step;
-                            if !collides_solid_tile(cand_x, cand_y, PLAYER_RADIUS, true, &snap.map) {
-                                self.pred_x = cand_x;
-                                self.pred_y = cand_y;
-                            }
+                        // Smoothly decay any visual reconciliation offset (e.g., from enemy knockback or shove)
+                        let decay_rate = if p.self_frozen > 0.0 || p.hit_flash > 0.05 {
+                            16.0
+                        } else {
+                            9.0
+                        };
+                        let decay = (-decay_rate * clamped_dt).exp();
+                        self.vis_err_x *= decay;
+                        self.vis_err_y *= decay;
+                        if self.vis_err_x.abs() < 0.002 {
+                            self.vis_err_x = 0.0;
+                        }
+                        if self.vis_err_y.abs() < 0.002 {
+                            self.vis_err_y = 0.0;
                         }
 
-                        // Final solid-prop + tile clamp ensures reconciliation never pulls inside a boulder/torch.
+                        // Final solid-prop + tile clamp ensures prediction never clips into boulders/torches.
                         if p.alive {
                             (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
                                 resolve_circle_against_props(
@@ -1239,8 +1290,16 @@ impl GaemWebClient {
                         }
                     }
 
-                    p.x = self.pred_x;
-                    p.y = self.pred_y;
+                    let mut vis_x = self.pred_x + self.vis_err_x;
+                    let mut vis_y = self.pred_y + self.vis_err_y;
+                    if collides_solid_tile(vis_x, vis_y, PLAYER_RADIUS, true, &snap.map) {
+                        vis_x = self.pred_x;
+                        vis_y = self.pred_y;
+                        self.vis_err_x = 0.0;
+                        self.vis_err_y = 0.0;
+                    }
+                    p.x = vis_x;
+                    p.y = vis_y;
                     p.vx = self.pred_vx;
                     p.vy = self.pred_vy;
 

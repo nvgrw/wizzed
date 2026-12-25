@@ -49,11 +49,6 @@ html, body {
   touch-action: none;
 }
 
-#gaem-canvas.pixel-mode {
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
-}
-
 .hidden { display: none !important; }
 
 .safe-probe {
