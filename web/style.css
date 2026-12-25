@@ -1057,6 +1057,12 @@ input[type="text"] {
     max-width: 78px;
   }
 
+  .hud-toolbar.open .hud-toolbar-items {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(72px, auto));
+    gap: 4px;
+  }
+
   .move-zone {
     top: calc(var(--sat) + 74px);
   }

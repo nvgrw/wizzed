@@ -1,14 +1,10 @@
-//! Procedural hand-authored 256x256 RGBA8 pixel-art sprite atlas for GAEM
+//! Procedural hand-authored 256x256 RGBA8 sRGB pixel-art sprite atlas for GAEM
 //! (Concept A — Midnight Crypt: deep midnight-indigo & charcoal-plum stone,
-//! warm amber torches, vivid jewel-tone magic, chunky grim-cute 16x16 & 24x24 sprites,
+//! gothic dungeon architecture, elemental alchemy overlays, projectiles, props,
 //! 8x8 element pips, and crisp 5x7 bitmap font with O(1) ASCII LUT).
 
 pub const ATLAS_SIZE: u32 = 256;
 
-/// Sentinel RGB colors replaced in `SPRITE_WGSL` when the robe-swap flag is set.
-const ROBE_PRI: [u8; 4] = [255, 0, 255, 255];
-const ROBE_SHD: [u8; 4] = [128, 0, 128, 255];
-const ROBE_HI: [u8; 4] = [255, 0, 128, 255];
 const CLEAR: [u8; 4] = [0, 0, 0, 0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,56 +45,20 @@ pub enum SpriteId {
     SoftGlow,
     SparkStar,
 
-    // Row 2: Wizard, Hats, Self-Freeze, Projectiles (16x16)
-    WizardWalk0,
-    WizardWalk1,
-    HatPointedHood,
-    HatTinBucket,
-    HatSparkCrown,
-    HatPlagueBeak,
-    HatJesterCowl,
-    SelfFrozenBlock,
+    // Row 2: Projectiles & Shadow (16x16)
     ProjFireball,
     ProjIcicle,
-    ProjSteamOrb,
     ProjStormShard,
     ProjOilPot,
     ProjLichOrb,
     ProjGlassShard,
-    WizardDown,
-
-    // Row 3: Enemies (16x16)
-    Skeleton0,
-    Skeleton1,
-    Necromancer0,
-    Necromancer1,
-    OilGoblin0,
-    OilGoblin1,
-    DreadKnight0,
-    DreadKnight1,
-    FrostWraith0,
-    FrostWraith1,
-    TrainingDummy0,
-    TrainingDummy1,
-    FriendlySkull0,
-    FriendlySkull1,
     ShadowOval,
 
-    // Row 4..5: Boss (24x24) & Props (16x16)
-    ReliquaryLich0,
-    ReliquaryLich1,
-    PropStoneBoulder,
-    PropOilCask,
-    PropGlassPrism,
+    // Row 4: Active Billboard Props (16x16)
     PropBonePile,
-    PropShieldMonolith,
-    PropIceWall,
-    PropTorch0,
-    PropTorch1,
     PropRelicPickup,
     PropCursedAltar,
     PropMoltenBell,
-    PropShieldDomeIcon,
 
     // Row 6: Element Pips & Micro Icons (8x8)
     PipFire,
@@ -163,56 +123,20 @@ impl SpriteId {
             Self::SoftGlow => (224, 16, 16, 16),
             Self::SparkStar => (240, 16, 16, 16),
 
-            // Row 2
-            Self::WizardWalk0 => (0, 32, 16, 16),
-            Self::WizardWalk1 => (16, 32, 16, 16),
-            Self::HatPointedHood => (32, 32, 16, 16),
-            Self::HatTinBucket => (48, 32, 16, 16),
-            Self::HatSparkCrown => (64, 32, 16, 16),
-            Self::HatPlagueBeak => (80, 32, 16, 16),
-            Self::HatJesterCowl => (96, 32, 16, 16),
-            Self::SelfFrozenBlock => (112, 32, 16, 16),
+            // Row 2: Projectiles & Shadow
             Self::ProjFireball => (128, 32, 16, 16),
             Self::ProjIcicle => (144, 32, 16, 16),
-            Self::ProjSteamOrb => (160, 32, 16, 16),
             Self::ProjStormShard => (176, 32, 16, 16),
             Self::ProjOilPot => (192, 32, 16, 16),
             Self::ProjLichOrb => (208, 32, 16, 16),
             Self::ProjGlassShard => (224, 32, 16, 16),
-            Self::WizardDown => (240, 32, 16, 16),
-
-            // Row 3 (16x16 misc) & High-Craft 24x24 Dark-Fantasy Enemies at y = 192..216!
-            Self::Skeleton0 => (0, 192, 24, 24),
-            Self::Skeleton1 => (24, 192, 24, 24),
-            Self::Necromancer0 => (48, 192, 24, 24),
-            Self::Necromancer1 => (72, 192, 24, 24),
-            Self::OilGoblin0 => (96, 192, 24, 24),
-            Self::OilGoblin1 => (120, 192, 24, 24),
-            Self::DreadKnight0 => (144, 192, 24, 24),
-            Self::DreadKnight1 => (168, 192, 24, 24),
-            Self::FrostWraith0 => (192, 192, 24, 24),
-            Self::FrostWraith1 => (216, 192, 24, 24),
-            Self::TrainingDummy0 => (160, 48, 16, 16),
-            Self::TrainingDummy1 => (176, 48, 16, 16),
-            Self::FriendlySkull0 => (192, 48, 16, 16),
-            Self::FriendlySkull1 => (208, 48, 16, 16),
             Self::ShadowOval => (224, 48, 16, 16),
 
-            // Row 4..5
-            Self::ReliquaryLich0 => (0, 64, 24, 24),
-            Self::ReliquaryLich1 => (24, 64, 24, 24),
-            Self::PropStoneBoulder => (64, 64, 16, 16),
-            Self::PropOilCask => (80, 64, 16, 16),
-            Self::PropGlassPrism => (96, 64, 16, 16),
+            // Row 4: Active Billboard Props
             Self::PropBonePile => (112, 64, 16, 16),
-            Self::PropShieldMonolith => (128, 64, 16, 16),
-            Self::PropIceWall => (144, 64, 16, 16),
-            Self::PropTorch0 => (160, 64, 16, 16),
-            Self::PropTorch1 => (176, 64, 16, 16),
             Self::PropRelicPickup => (192, 64, 16, 16),
             Self::PropCursedAltar => (208, 64, 16, 16),
             Self::PropMoltenBell => (224, 64, 16, 16),
-            Self::PropShieldDomeIcon => (240, 64, 16, 16),
 
             // Row 6 (8x8 icons at y=96)
             Self::PipFire => (0, 96, 8, 8),
@@ -347,9 +271,8 @@ pub fn build_atlas() -> Vec<u8> {
 
     paint_tiles(&mut c);
     paint_overlays_and_primitives(&mut c);
-    paint_wizard_hats_projectiles(&mut c);
-    paint_enemies(&mut c);
-    paint_lich_and_props(&mut c);
+    paint_projectiles_and_shadow(&mut c);
+    paint_props(&mut c);
     paint_pips_and_icons(&mut c);
     paint_architectural_tiles(&mut c);
     paint_bitmap_font(&mut c);
@@ -1027,212 +950,27 @@ fn paint_overlays_and_primitives(c: &mut Canvas) {
     ], |ch| if ch == b'w' { [255, 255, 255, 255] } else { CLEAR });
 }
 
-fn paint_wizard_hats_projectiles(c: &mut Canvas) {
-    let wiz_pal = |ch: u8| -> [u8; 4] {
+fn paint_projectiles_and_shadow(c: &mut Canvas) {
+    let proj_pal = |ch: u8| -> [u8; 4] {
         match ch {
-            b'k' => [14, 11, 24, 255],   // crisp midnight outline
-            b'b' => [6, 5, 12, 255],     // pitch-black hood void
-            b'P' => ROBE_PRI,            // robe primary (WGSL swapped!)
-            b'S' => ROBE_SHD,            // robe shadow (WGSL swapped!)
-            b'H' => ROBE_HI,             // robe highlight (WGSL swapped!)
-            b'e' => [255, 224, 68, 255], // glowing golden wizard eyes!
-            b'w' => [118, 76, 46, 255],  // wooden staff
-            b'W' => [156, 108, 66, 255], // staff highlight
-            b'g' => [108, 236, 255, 255],// staff arcane gem
-            b'G' => [240, 252, 255, 255],// gem glint
-            b'f' => [54, 42, 68, 255],   // boots
-            b'y' => [250, 206, 82, 255], // gold belt / buckle / bells
-            b'Y' => [168, 122, 38, 255], // dark gold
-            // Tin bucket
-            b'm' => [142, 152, 172, 255],
-            b'M' => [198, 208, 228, 255],
-            b'd' => [86, 94, 112, 255],
-            // Plague beak
+            b'k' => [14, 11, 24, 255],
+            b'b' => [6, 5, 12, 255],
+            b'G' => [240, 252, 255, 255],
+            b'y' => [250, 206, 82, 255],
             b'i' => [236, 228, 208, 255],
-            b'I' => [176, 166, 148, 255],
-            // Self-freeze ice block
             b'c' => [74, 212, 248, 205],
             b'C' => [158, 242, 255, 230],
             b'z' => [236, 252, 255, 250],
             b'u' => [42, 126, 178, 215],
-            // Projectiles
             b'r' => [216, 46, 28, 255],
             b'o' => [255, 122, 38, 255],
             b'v' => [182, 92, 255, 255],
             b'V' => [98, 42, 156, 255],
-            b'n' => [58, 236, 134, 255], // lich emerald
-            b't' => [102, 72, 52, 255],  // oil pot clay
+            b'n' => [58, 236, 134, 255],
+            b't' => [102, 72, 52, 255],
             _ => CLEAR,
         }
     };
-
-    // (0,2) WizardWalk0: chunky grim-cute hooded wizard grounded flush on bottom row 15!
-    let (x, y, _, _) = SpriteId::WizardWalk0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "................",
-        ".....kkkkkk.....",
-        "....kHPPHPPk....",
-        "...kHPbbbbPHk...",
-        "...kPbbbbbPPk.kg",
-        "...kPbeebePSkkgG",
-        "...kSbbbbbSSkkwk",
-        "....kSSSSSSk.kwk",
-        "...kHPyPPyPHkkwk",
-        "..kHPPyPPyPPWkwk",
-        "..kHPPPPPPPPkkwk",
-        "..kSPPPPPPSSk.wk",
-        "..kSSPPPPSSSk.wk",
-        "...kSSSSSSSk..wk",
-        "...kffk.kffk....",
-        "...kkkk.kkkk....",
-    ], wiz_pal);
-
-    // (1,2) WizardWalk1: stride & 1px head bob, boots grounded flush on bottom row 15!
-    let (x, y, _, _) = SpriteId::WizardWalk1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "................",
-        "................",
-        ".....kkkkkk.....",
-        "....kHPPHPPk..kg",
-        "...kHPbbbbPHkkgG",
-        "...kPbbbbbPPkkwk",
-        "...kPbeebePSkkwk",
-        "...kSbbbbbSSk.wk",
-        "....kSSSSSSk..wk",
-        "..kHPPyPPyPHk.wk",
-        "..kHPPPPPPPPWkwk",
-        "..kSPPPPPPSSkkwk",
-        "...kSSPPPSSk..wk",
-        "..kffkSSSffk....",
-        "..kffkSSSffk....",
-        "..kkkkkk.kkk....",
-    ], wiz_pal);
-
-    // (2,2) HatPointedHood: classic bent pointed wizard hat (robe-swapped!)
-    let (x, y, _, _) = SpriteId::HatPointedHood.pixel_rect();
-    c.blit_grid(x, y, &[
-        ".........kkk....",
-        ".......kkHPk....",
-        "......kHPPSk....",
-        ".....kHPPSk.....",
-        "....kHPPSSk.....",
-        "...kHPPPPSSk....",
-        "..kHHyPPPySSk...",
-        ".kkSSSSSSSSSkk..",
-        "..kkkkkkkkkkk...",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], wiz_pal);
-
-    // (3,2) HatTinBucket: goofy dented steel tin bucket worn over the head!
-    let (x, y, _, _) = SpriteId::HatTinBucket.pixel_rect();
-    c.blit_grid(x, y, &[
-        "....kkkkkkkk....",
-        "...kMMmmmmddk...",
-        "...kMmmmmdddk...",
-        "..kMMmmmmddddk..",
-        "..kMmdmmmdmddk..",
-        "..kMmmmmmmdddk..",
-        ".kkddddddddddkk.",
-        ".kMMmmmmmmmmddk.",
-        "..kkkkkkkkkkkk..",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], wiz_pal);
-
-    // (4,2) HatSparkCrown: crackling jagged golden lightning crown
-    let (x, y, _, _) = SpriteId::HatSparkCrown.pixel_rect();
-    c.blit_grid(x, y, &[
-        "...G....G....G..",
-        "...k...kkk...k..",
-        "..kyk..kyk..kyk.",
-        "..kyykkkykkkyyk.",
-        "..kyyyyyyyyyyyk.",
-        "..kYygYyyYgyYYk.",
-        "..kYYYYYYYYYYYk.",
-        "...kkkkkkkkkkk..",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], wiz_pal);
-
-    // (5,2) HatPlagueBeak: grim-cute wide dark hat + ivory bird-beak mask
-    let (x, y, _, _) = SpriteId::HatPlagueBeak.pixel_rect();
-    c.blit_grid(x, y, &[
-        "....kkkkkkkk....",
-        "...kddddddddk...",
-        "...kddyyyyddk...",
-        ".kkddddddddddkk.",
-        ".kkkkkkkkkkkkkk.",
-        "....kbbiiik.....",
-        "....kbeiIIikkk..",
-        "....kbbiiiiIIk..",
-        ".....kkbbkkkk...",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], wiz_pal);
-
-    // (6,2) HatJesterCowl: two-horned floppy jester cowl with gold bells!
-    let (x, y, _, _) = SpriteId::HatJesterCowl.pixel_rect();
-    c.blit_grid(x, y, &[
-        ".yk..........ky.",
-        "kyyk.kk..kk.kyyk",
-        ".kkHPk.kk.kPHkk.",
-        "..kHPPk..kPPHk..",
-        "...kPPPHHPPPk...",
-        "...kSSPPPPSSk...",
-        "...kySSPPSSyk...",
-        "....kkkkkkkk....",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], wiz_pal);
-
-    // (7,2) SelfFrozenBlock: faceted translucent cyan ice block grounded flush on row 15
-    let (x, y, _, _) = SpriteId::SelfFrozenBlock.pixel_rect();
-    c.blit_grid(x, y, &[
-        "................",
-        "..kkkkkkkkkkkk..",
-        ".kzzzzCCCCCCCuk.",
-        ".kzCCzzzzCCCCuk.",
-        ".kCCcccccccccuk.",
-        ".kCcckbbbckccuk.",
-        ".kCckbeebekccuk.",
-        ".kCcckbbbckczuk.",
-        ".kCcccPPSPcczuk.",
-        ".kCccPPSSPPccuk.",
-        ".kCCcPPSSPPccuk.",
-        ".kCccSSSSSSccuk.",
-        ".kCCcccccccccuk.",
-        ".kCCCccccCCCCuk.",
-        ".kuuuuuuuuuuuuk.",
-        "..kkkkkkkkkkkk..",
-    ], wiz_pal);
 
     // (8,2) ProjFireball
     let (x, y, _, _) = SpriteId::ProjFireball.pixel_rect();
@@ -1253,7 +991,7 @@ fn paint_wizard_hats_projectiles(c: &mut Canvas) {
         "................",
         "................",
         "................",
-    ], wiz_pal);
+    ], proj_pal);
 
     // (9,2) ProjIcicle (pointing right +X for rotation along velocity)
     let (x, y, _, _) = SpriteId::ProjIcicle.pixel_rect();
@@ -1274,28 +1012,7 @@ fn paint_wizard_hats_projectiles(c: &mut Canvas) {
         "................",
         "................",
         "................",
-    ], wiz_pal);
-
-    // (10,2) ProjSteamOrb
-    let (x, y, _, _) = SpriteId::ProjSteamOrb.pixel_rect();
-    c.blit_grid(x, y, &[
-        "................",
-        "................",
-        ".....uuuuu......",
-        "...uuCCCCCuu....",
-        "..uCCzzzzzCCu...",
-        "..uCzzGGGzzCu...",
-        "..uCzGGGGGzCu...",
-        "..uCzzGGGzzCu...",
-        "..uCCzzzzzCCu...",
-        "...uuCCCCCuu....",
-        ".....uuuuu......",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], wiz_pal);
+    ], proj_pal);
 
     // (11,2) ProjStormShard (pointing right +X)
     let (x, y, _, _) = SpriteId::ProjStormShard.pixel_rect();
@@ -1316,7 +1033,7 @@ fn paint_wizard_hats_projectiles(c: &mut Canvas) {
         "................",
         "................",
         "................",
-    ], wiz_pal);
+    ], proj_pal);
 
     // (12,2) ProjOilPot
     let (x, y, _, _) = SpriteId::ProjOilPot.pixel_rect();
@@ -1337,7 +1054,7 @@ fn paint_wizard_hats_projectiles(c: &mut Canvas) {
         "................",
         "................",
         "................",
-    ], wiz_pal);
+    ], proj_pal);
 
     // (13,2) ProjLichOrb
     let (x, y, _, _) = SpriteId::ProjLichOrb.pixel_rect();
@@ -1358,7 +1075,7 @@ fn paint_wizard_hats_projectiles(c: &mut Canvas) {
         "................",
         "................",
         "................",
-    ], wiz_pal);
+    ], proj_pal);
 
     // (14,2) ProjGlassShard (pointing right +X)
     let (x, y, _, _) = SpriteId::ProjGlassShard.pixel_rect();
@@ -1379,448 +1096,8 @@ fn paint_wizard_hats_projectiles(c: &mut Canvas) {
         "................",
         "................",
         "................",
-    ], wiz_pal);
+    ], proj_pal);
 
-    // (15,2) WizardDown: comical fallen wizard cloak pile grounded flush on row 15
-    let (x, y, _, _) = SpriteId::WizardDown.pixel_rect();
-    c.blit_grid(x, y, &[
-        "................",
-        "................",
-        "................",
-        "................",
-        "....y.....y.....",
-        ".......y........",
-        "................",
-        "................",
-        "................",
-        "....kkkkkkkk....",
-        "..kkHPPPPPPSkk..",
-        ".kHPPPbbbbPPSSk.",
-        ".kSPPbebebPPSSk.",
-        ".kSSPPbbbbSSSSk.",
-        "..kSSSSSSSSSSk..",
-        "...kkkkkkkkkk...",
-    ], wiz_pal);
-}
-
-fn paint_enemies(c: &mut Canvas) {
-    let en_pal = |ch: u8| -> [u8; 4] {
-        match ch {
-            b'k' => [12, 9, 22, 255],    // crisp midnight outline
-            b'b' => [5, 4, 10, 255],     // deep socket / void shadow
-            // 3-tone ivory bone
-            b'B' => [252, 248, 236, 255],// bone highlight
-            b'w' => [226, 218, 200, 255],// ivory bone
-            b'W' => [156, 146, 134, 255],// bone deep shade
-            // Fiery / crimson accents
-            b'r' => [242, 54, 62, 255],  // crimson glow / eye / cape trim
-            b'R' => [132, 22, 38, 255],  // tattered blood-dark cape
-            b'q' => [72, 16, 30, 255],   // dark cape shadow
-            // Fire / amber / gold
-            b'o' => [255, 118, 28, 255], // vivid flame orange
-            b'y' => [255, 224, 76, 255], // bright ember / gold / goblin eyes
-            b'Y' => [174, 126, 38, 255], // aged bronze / gold shadow
-            // Necromancer dark violet / obsidian robes & arcane glow
-            b'p' => [44, 22, 68, 255],   // dark cultist shadow cloak
-            b'V' => [82, 38, 128, 255],  // deep violet cloak
-            b'v' => [166, 86, 242, 255], // bright arcane violet
-            b'm' => [236, 162, 255, 255],// blazing violet eye/orb core
-            b'n' => [68, 248, 148, 255], // necromantic emerald glint
-            // Goblin shadowy moss skin & leather
-            b'g' => [96, 166, 66, 255],  // goblin skin
-            b'G' => [54, 98, 42, 255],   // shadowy goblin skin
-            b'h' => [146, 212, 98, 255], // goblin ear/brow highlight
-            // 3-tone forged dark steel & silver
-            b's' => [236, 242, 255, 255],// gleaming blade edge / silver
-            b'I' => [174, 184, 208, 255],// steel highlight
-            b'i' => [104, 112, 136, 255],// forged steel midtone
-            b'd' => [48, 52, 70, 255],   // dark gunmetal steel
-            // Frost Wraith crystalline ice
-            b'z' => [242, 254, 255, 255],// white-cyan eyes & crystal tips
-            b'C' => [178, 244, 255, 255],// bright ice crystal
-            b'c' => [86, 208, 248, 255], // spectral cyan
-            b'u' => [42, 114, 178, 255], // deep glacial blue
-            b'U' => [24, 58, 108, 255],  // dark frost shroud
-            // Wood / leather / oil jug
-            b't' => [148, 98, 56, 255],  // leather / clay jug
-            b'T' => [88, 54, 30, 255],   // dark leather / wood
-            _ => CLEAR,
-        }
-    };
-
-    // (0,192) Skeleton0 (24x24): hunched ivory warrior, fiery eyes, tattered crimson cape, cracked shield & notched sword raised
-    let (x, y, _, _) = SpriteId::Skeleton0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "...................k....",
-        "..................ksk...",
-        "........kkkkkk...ksIk...",
-        ".......kBBwwwwk..kIik...",
-        "......kBwwwwwwWk.kIik...",
-        "......kwwbkbwbWk.kIik...",
-        ".....kkwbrobrbWkkkiik...",
-        "....kRqwwbbbwbWk.kIik...",
-        "...kRrrkkwkwkwkk.kYyk...",
-        "...kRrqqkBBwBBk..kTk....",
-        "..kRrrqkBwkWkBkk.kWk....",
-        "..kRrqkkWWkWkWWkkWWk....",
-        ".kTkkRk.kkwwwkk.kkk.....",
-        "kTIIkkq..kBWwk..........",
-        "kTIikRq..kWkkWk.........",
-        "kTddkRq.kBwk.kWk........",
-        "kTIIkRqqkWk..kWk........",
-        "kTddk.qqkWk..kWk........",
-        ".kTTk..kBwk..kBwk.......",
-        "..kk...kWk....kWk.......",
-        ".......kWk....kWk.......",
-        "......kBBk....kBBk......",
-        "......kWWk....kWWk......",
-        "......kkkk....kkkk......",
-    ], en_pal);
-
-    // (24,192) Skeleton1 (24x24): crisp forward blade slash + wide grounded bone stride!
-    let (x, y, _, _) = SpriteId::Skeleton1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "........................",
-        "........kkkkkk..........",
-        ".......kBBwwwwk.........",
-        "......kBwwwwwwWk........",
-        "......kwwbkbwbWk........",
-        ".....kkwbrobrbWkk.......",
-        "....kRqwwbbbwbWkk.......",
-        "...kRrrkkwkwkwkk........",
-        "..kRrrqqkBBwBBk.........",
-        "..kRrqkkBwkWkBkk...kkkk.",
-        ".kTkkRqkWWkWkWWkkkYsssk.",
-        "kTIIkkq.kkwwwkkWWTTIisk.",
-        "kTIikRq..kBWwk.kkYkIikk.",
-        "kTddkRq.kBwkWk....kkkk..",
-        "kTIIkRqqkWk.kWk.........",
-        "kTddk.qqkWk..kWk........",
-        ".kTTk..kBwk..kBwk.......",
-        "..kk..kBwk....kBwk......",
-        "......kWk......kWk......",
-        ".....kBwk......kBwk.....",
-        ".....kWk........kWk.....",
-        "....kBBk........kBBk....",
-        "....kWWk........kWWk....",
-        "....kkkk........kkkk....",
-    ], en_pal);
-
-    // (48,192) Necromancer0 (24x24): tall gaunt dark-robed cultist, pale skull mask, glowing violet eyes, tall bone staff + arcane orb
-    let (x, y, _, _) = SpriteId::Necromancer0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "..................kvk...",
-        ".................kvmvk..",
-        ".......kkkkkk...kvmmmvk.",
-        "......kVVvvVVk..kvmvmvk.",
-        ".....kVvvppvvVk..kvvvk..",
-        "....kVvpBBBBpvVk..kBk...",
-        "....kVpBwwwwBpVk..kWk...",
-        "....kVpwbmbwbpVk..kBk...",
-        "....kVppwbbwppVk..kWk...",
-        ".....kVpBwwBpVk...kBk...",
-        "....kkVVppppVVkk..kWk...",
-        "...kVVvvVVVVvvVVk.kBk...",
-        "..kVVvppVVVVppvVVkkWk...",
-        "..kVpVppVvvVppVpVkkBk...",
-        "..kVppVpVvvVpVppVk.kWk..",
-        "..kVpppVVvvVVpppVk.kBk..",
-        "..kVppppVvvVppppVk.kWk..",
-        "...kVpppVvvVpppVk..kBk..",
-        "...kVppVVvvVVppVk..kWk..",
-        "...kVppVpVVpVppVk..kBk..",
-        "..kVppVkpVVpkVppVk.kWk..",
-        "..kVppk.kppk.kppVk.kkk..",
-        "..kppk..kppk..kppk......",
-        "...kk....kk....kk.......",
-    ], en_pal);
-
-    // (72,192) Necromancer1 (24x24): staff raised higher with blazing violet-emerald arcane surge & billowing tattered hem
-    let (x, y, _, _) = SpriteId::Necromancer1.pixel_rect();
-    c.blit_grid(x, y, &[
-        ".................kmnmk..",
-        ".......kkkkkk...kvmmmvk.",
-        "......kVVvvVVk..kmmvmmk.",
-        ".....kVvvppvvVk..kvnvk..",
-        "....kVvpBBBBpvVk..kBk...",
-        "....kVpBwwwwBpVk..kWk...",
-        "....kVpwbmbwbpVk..kBk...",
-        "....kVppwbbwppVk..kWk...",
-        ".....kVpBwwBpVk...kBk...",
-        "....kkVVppppVVkk.kkWk...",
-        "...kVVvvVVVVvvVVkkBk....",
-        "..kVVvppVVVVppvVVkWk....",
-        "..kVpVppVvvVppVpVkBk....",
-        "..kVppVpVvvVpVppVkWk....",
-        "..kVpppVVvvVVpppVkBk....",
-        "..kVppppVvvVppppVkWk....",
-        "..kVpppVVvvVVpppVkBk....",
-        "...kVppVpVVpVppVk.kWk...",
-        "..kVpppVpVVpVpppVk.kkk..",
-        "..kVppVppVVppVppVk......",
-        ".kVppVk.kVVk.kVppVk.....",
-        ".kVppk..kppk..kppVk.....",
-        "..kkk...kppk...kkk......",
-        ".........kk.............",
-    ], en_pal);
-
-    // (96,192) OilGoblin0 (24x24): shadowy hunched gremlin, pointed ears, bright amber eyes, leather harness & flaming-wick oil jug!
-    let (x, y, _, _) = SpriteId::OilGoblin0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "........................",
-        "........................",
-        "........................",
-        "........................",
-        "........................",
-        ".................oy.....",
-        "................oyyo....",
-        "..kk...........kooyok...",
-        ".khhk..kkkkkk...kTTk....",
-        "khhggkkGggggGk.kttttk...",
-        ".kGGgggGggggGgkttttttk..",
-        "..kkGGgbyGbyGGktbbbbtk..",
-        "....kGGggGgggGkbbppbbk..",
-        "....kGGGkkkkGGktbbbbtk..",
-        "...kTttGggggGgkttttttk..",
-        "..kTtttGGggGGgkTttttTk..",
-        "..kTtkGGttttGGkkTTTTk...",
-        "...kk.kGGTTGGk..kkkk....",
-        "......kGGkkGGk..........",
-        ".....kGGk..kGGk.........",
-        ".....kTTk..kTTk.........",
-        "....kTTk....kTTk........",
-        "....kTTk....kTTk........",
-        "....kkkk....kkkk........",
-    ], en_pal);
-
-    // (120,192) OilGoblin1 (24x24): hunched scurrying stride with flaming oil jug swung forward!
-    let (x, y, _, _) = SpriteId::OilGoblin1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "........................",
-        "........................",
-        "........................",
-        "........................",
-        "..................yo....",
-        ".................oyyo...",
-        "................kooyok..",
-        "..kk.............kTTk...",
-        ".khhk..kkkkkk...kttttk..",
-        "khhggkkGggggGk.kttttttk.",
-        ".kGGgggGggggGgkktbbbbtk.",
-        "..kkGGgbyGbyGGkkbbppbbk.",
-        "....kGGggGgggGkktbbbbtk.",
-        "....kGGGkkkkGGkkttttttk.",
-        "...kTttGggggGgk.kTTTTk..",
-        "..kTtttGGggGGk...kkkk...",
-        "...kk.kGGttttk..........",
-        ".....kGGkTTkGGk.........",
-        "....kGGk....kGGk........",
-        "...kGGk......kGGk.......",
-        "...kTTk......kTTk.......",
-        "..kTTk........kTTk......",
-        "..kTTk........kTTk......",
-        "..kkkk........kkkk......",
-    ], en_pal);
-
-    // (144,192) DreadKnight0 (24x24): broad imposing horned dark-steel juggernaut, crimson visor, silver-trimmed heater shield & heavy greatsword!
-    let (x, y, _, _) = SpriteId::DreadKnight0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "....................ks..",
-        "...................kss..",
-        "...ks..........sk.ksIk..",
-        "..ksIk..kkkk..kIsksIik..",
-        "..kIikkkIIIIkkkIiksIik..",
-        "...kIkdIiiiiIdkkIksIik..",
-        "....kkdIiiiiIdkk.ksIik..",
-        "....kdiirrrriidk.ksIik..",
-        "....kdibbrrbbidk.ksIik..",
-        "....kddddddddddk.kYyyk..",
-        "..kkkIIIidddIIIkkkTTk...",
-        ".kssIdddIiiiIdddIIsIk...",
-        "ksIIdIidIiiiIddIiiIik...",
-        "ksIrIdddIiiiIdddIiiik...",
-        "ksIrIddIiiiiIdddIiddk...",
-        "ksIrIdddIiiiIdddkddk....",
-        "ksIIddddIiiiIdddk.kk....",
-        ".ksIIdddiiiiidddk.......",
-        "..ksIdddiikidddk........",
-        "...kkdddk..kdddk........",
-        ".....kddk..kddk.........",
-        "....kIddk..kddIk........",
-        "....kdddk..kdddk........",
-        "....kkkkk..kkkkk........",
-    ], en_pal);
-
-    // (168,192) DreadKnight1 (24x24): heavy marching stride + greatsword swung down & shield raised!
-    let (x, y, _, _) = SpriteId::DreadKnight1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "........................",
-        "...ks..........sk.......",
-        "..ksIk..kkkk..kIsk......",
-        "..kIikkkIIIIkkkIik......",
-        "...kIkdIiiiiIdkkIk......",
-        "....kkdIiiiiIdkk........",
-        ".ksskdiirrrriidk........",
-        "ksIIkdibbrrbbidk........",
-        "ksIrkddddddddddk........",
-        "ksIrkIIIidddIIIkk.......",
-        "ksIrIdddIiiiIdddIk.kkkk.",
-        "ksIIdIidIiiiIddIikkYsssk",
-        ".ksIIdddIiiiIdddITTIissk",
-        "..ksIddIiiiiIdddkYYIissk",
-        "...kkdddIiiiIdddk..kkkk.",
-        "....kdddiiiiidddk.......",
-        "....kdddiikkidddk.......",
-        "...kdddk....kdddk.......",
-        "...kddk......kddk.......",
-        "..kIddk......kddIk......",
-        "..kdddk......kdddk......",
-        "..kIddk......kddIk......",
-        "..kdddk......kdddk......",
-        "..kkkkk......kkkkk......",
-    ], en_pal);
-
-    // (192,192) FrostWraith0 (24x24): jagged crystalline ice-phantom, crystal horns, blazing white-cyan eyes & tattered frost shroud
-    let (x, y, _, _) = SpriteId::FrostWraith0.pixel_rect();
-    c.blit_grid(x, y, &[
-        ".....z............z.....",
-        "....kCk....zz....kCk....",
-        "....kCck..kCCk..kcCk....",
-        ".....kcukcCCCCckuck.....",
-        "......kucCCzzCCcuk......",
-        "......kuCCuuuuCCuk......",
-        ".....kuCuUuuuuUuCuk.....",
-        ".....kuUuzUuuUzuUuk.....",
-        ".....kuUuUUuuUUuUuk.....",
-        "......kuUUuuuuUUuk......",
-        "....kcckUUccccUUkcck....",
-        "...kCCcUUccccccUUcCCk...",
-        "..kCccUUccUUUUccUUccCk..",
-        ".kCcuUUccUccccUccUUucCk.",
-        ".kcuUUcccUccccUcccUUuck.",
-        "..kk.kUUccUccUccUUk.kk..",
-        ".....kUUcccUUcccUUk.....",
-        "......kUUccccccUUk......",
-        "......kUUcUUUcUUUk......",
-        ".....kUUckUUUkcUUk......",
-        ".....kUuk.kUuk.kUk......",
-        "......kk..kUk...k.......",
-        "...........k............",
-        "........................",
-    ], en_pal);
-
-    // (216,192) FrostWraith1 (24x24): surging frost claws & swirling jagged shroud tendrils
-    let (x, y, _, _) = SpriteId::FrostWraith1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "....z..............z....",
-        "....kCk....zz....kCk....",
-        ".....kCk..kCCk..kCk.....",
-        ".....kcukcCCCCckuck.....",
-        "......kucCCzzCCcuk......",
-        "......kuCCuuuuCCuk......",
-        ".....kuCuUuuuuUuCuk.....",
-        ".....kuUuzUuuUzuUuk.....",
-        "...k.kuUuUUuuUUuUuk.k...",
-        "..kCk.kuUUuuuuUUuk.kCk..",
-        ".kCCckkkUUccccUUkkkCCk..",
-        "kCccUUccUUccccUUccUUcck.",
-        ".kcuUUcccUccccUcccUUuck.",
-        "..kkUUccUUccccUUccUUkk..",
-        "....kUUcccUccUcccUUk....",
-        ".....kUUccUUUUccUUk.....",
-        ".....kUUcccUUcccUUk.....",
-        "......kUUcUUUcUUUk......",
-        "......kUukUUUkkUuk......",
-        ".....kUuk.kUuk.kUuk.....",
-        ".....kUk...kk...kUk.....",
-        "......k..........k......",
-        "........................",
-        "........................",
-    ], en_pal);
-
-    // (10,3) TrainingDummy0: wooden post grounded on row 15
-    let (x, y, _, _) = SpriteId::TrainingDummy0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "................",
-        ".....y.y.y......",
-        "....ktttttk.....",
-        "....ktbtbtk.....",
-        "....ktttttk.....",
-        ".....kTTTk......",
-        ".kkkktTTTtkkkk..",
-        "kTTTtttttttTTTk.",
-        ".kkkttrrrttk.kk.",
-        "....ktrwrttk....",
-        "....kttrrrtk....",
-        "....ktttttk.....",
-        ".....kTTTk......",
-        ".....kTTTk......",
-        "....kTTTTTk.....",
-        "...kkkkkkkkk....",
-    ], en_pal);
-
-    // (11,3) TrainingDummy1: slightly tilted wobble, grounded on row 15
-    let (x, y, _, _) = SpriteId::TrainingDummy1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "................",
-        "......y.y.y.....",
-        ".....ktttttk....",
-        ".....ktbtbtk....",
-        ".....ktttttk....",
-        "......kTTTk.....",
-        "..kkkktTTTtkkkk.",
-        ".kTTTtttttttTTTk",
-        "..kkkttrrrttk.kk",
-        ".....ktrwrttk...",
-        ".....kttrrrtk...",
-        ".....ktttttk....",
-        ".....kTTTk......",
-        ".....kTTTk......",
-        "....kTTTTTk.....",
-        "...kkkkkkkkk....",
-    ], en_pal);
-
-    // (12,3) FriendlySkull0: cute floating skull wreathed in amber flame
-    let (x, y, _, _) = SpriteId::FriendlySkull0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "......o.........",
-        "....ooyoo.......",
-        "...oyyyyoo......",
-        "..ooykkkkkoo....",
-        "..oykwwwwwkoy...",
-        ".ooykwwwwwkoy...",
-        "..oykwbwbwkoy...",
-        "..ookwwwwwkoo...",
-        "...okwwbwwko....",
-        "....kwwkwkk.....",
-        ".....kkkkk......",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], en_pal);
-
-    // (13,3) FriendlySkull1
-    let (x, y, _, _) = SpriteId::FriendlySkull1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "........o.......",
-        ".....ooyyo......",
-        "...ooyyyyoo.....",
-        "..ooykkkkkoo....",
-        "..oykwwwwwkoy...",
-        "..oykwwwwwkoy...",
-        "..oykwbwbwkoy...",
-        "...okwwwwwko....",
-        "...okwwbwwko....",
-        "....kwwkwkk.....",
-        ".....kkkkk......",
-        "................",
-        "................",
-        "................",
-        "................",
-        "................",
-    ], en_pal);
 
     // (14,3) ShadowOval: EXACTLY centered dark ground contact shadow (no offset drift!)
     let (x, y, _, _) = SpriteId::ShadowOval.pixel_rect();
@@ -1843,83 +1120,8 @@ fn paint_enemies(c: &mut Canvas) {
     }
 }
 
-fn paint_lich_and_props(c: &mut Canvas) {
-    let boss_pal = |ch: u8| -> [u8; 4] {
-        match ch {
-            b'k' => [12, 9, 22, 255],
-            b'b' => [5, 4, 11, 255],
-            b'w' => [238, 234, 222, 255], // skull bone
-            b'W' => [174, 166, 156, 255], // bone shade
-            b'y' => [252, 208, 76, 255],  // royal crown gold
-            b'Y' => [164, 122, 34, 255],  // dark gold
-            b'v' => [186, 92, 255, 255],  // phylactery violet
-            b'V' => [94, 40, 152, 255],   // royal mantle violet
-            b'p' => [52, 24, 86, 255],    // deep mantle shadow
-            b'n' => [68, 250, 146, 255],  // blazing lich emerald eyes!
-            b'N' => [24, 164, 96, 255],
-            b'G' => [244, 255, 248, 255], // white-hot soul core
-            _ => CLEAR,
-        }
-    };
 
-    // (0,64) ReliquaryLich0 (24x24 imposing crowned skull boss!)
-    let (x, y, _, _) = SpriteId::ReliquaryLich0.pixel_rect();
-    c.blit_grid(x, y, &[
-        "........k..kk..k........",
-        ".......kykkyykyk........",
-        "......kyykyvvykyk.......",
-        "......kYYYYYYYYYk.......",
-        ".....kkwwwwwwwwwkk......",
-        "....kwwwwwwwwwwwwwk.....",
-        "....kwwwbbbwwwbbbwk.....",
-        "....kwwbGnnbwbGnnbk.....",
-        "....kwwwbbbwwwbbbwk.....",
-        "....kwwwwwwbbbwwwwk.....",
-        ".....kwwWwwwwwwwWk......",
-        "...kkVkkwkwkwkwkkVkk....",
-        "..kVVvvVkkkkkkkVvvVVk...",
-        ".kVVvvVVkwwVwwkVVvvVVk..",
-        ".kVvvVVkwwvGvwwkVVvvVk..",
-        "kwkVVppkwvGGGvwkppVVkwk.",
-        "kwkVpppkwvvGvvWkpppVkwk.",
-        ".k.kVppkkwwvwwkkppVk.k..",
-        "...kVppVVkwwwkVVppVk....",
-        "...kVpppVVkkkVVpppVk....",
-        "....kppVVpppppVVppk.....",
-        "....kpVppkpppkppVpk.....",
-        ".....kk..k.k.k..kk......",
-        "........................",
-    ], boss_pal);
-
-    // (24,64) ReliquaryLich1 (hovering casting pose, raised hands, blazing phylactery!)
-    let (x, y, _, _) = SpriteId::ReliquaryLich1.pixel_rect();
-    c.blit_grid(x, y, &[
-        ".......k...kk...k.......",
-        "......kyk.kyyk.kyk......",
-        "......kyykyvvykyyk......",
-        "......kYYYYYYYYYYk......",
-        ".....kkwwwwwwwwwkk......",
-        "....kwwwwwwwwwwwwwk.....",
-        "....kwwwbbbwwwbbbwk.....",
-        "....kwwbnGnbwbnGnbk.....",
-        "....kwwwbbbwwwbbbwk.....",
-        "kn..kwwwwwwbbbwwwwk..nk.",
-        "kwk..kwwWwwwwwwwWk..kwk.",
-        "kwk.kVkkwkwkwkwkkVk.kwk.",
-        ".kkkVVvvVkkkkkVvvVVkkk..",
-        "..kVVvvVVkwvvwkVVvvVVk..",
-        "..kVvvVVkwvGGvwkVVvvVk..",
-        "..kVVppkwvGGGGvwkppVVk..",
-        "...kVppkwvvGGvvWkppVk...",
-        "...kVppkkwwvvwwkkppVk...",
-        "....kppVVkwwwkVVpppk....",
-        "....kpppVVkkkVVpppk.....",
-        ".....kppVVpppVVppk......",
-        ".....kpVpkpppkpVpk......",
-        "......kk..k.k..kk.......",
-        "........................",
-    ], boss_pal);
-
+fn paint_props(c: &mut Canvas) {
     let prop_pal = |ch: u8| -> [u8; 4] {
         match ch {
             b'k' => [14, 11, 24, 255],
@@ -1949,69 +1151,6 @@ fn paint_lich_and_props(c: &mut Canvas) {
         }
     };
 
-    // (4,4) PropStoneBoulder: heavy chiseled dungeon boulder
-    let (x, y, _, _) = SpriteId::PropStoneBoulder.pixel_rect();
-    c.blit_grid(x, y, &[
-        "....kkkkkkkk....",
-        "..kkllhhhhllkk..",
-        ".kllhllllllmmmk.",
-        ".kllllllllkmmmk.",
-        "kllllllmmmkmmmmk",
-        "kllllmmmmkmmmdmk",
-        "kllmmmmmmkmmddmk",
-        "klmmmmkmmmmmddmk",
-        "kmmmmmkmmmmddddk",
-        "kmmmmmmkmmdddddk",
-        "kdmmmmmmmmdddddk",
-        ".kddmmmmmdddddk.",
-        ".kddddddddddddk.",
-        "..kkddddddddkk..",
-        "....kkkkkkkk....",
-        "................",
-    ], prop_pal);
-
-    // (5,4) PropOilCask: iron-banded dark oak barrel with oil drop emblem
-    let (x, y, _, _) = SpriteId::PropOilCask.pixel_rect();
-    c.blit_grid(x, y, &[
-        "...kkkkkkkkkk...",
-        "..kTTttttttTTk..",
-        ".kIIIIIIIIIIIIk.",
-        ".kiittttttTtiik.",
-        "kTtttttbttttttTk",
-        "kTttttbbbtttttTk",
-        "kTtttbbbbbttttTk",
-        "kIIIIIIIIIIIIIIk",
-        "kTtttbbbbbttttTk",
-        "kTttttbbbtttttTk",
-        "kTttttttttttttTk",
-        ".kIIIIIIIIIIIIk.",
-        ".kTTttttttttTTk.",
-        "..kTTTTTTTTTTk..",
-        "...kkkkkkkkkk...",
-        "................",
-    ], prop_pal);
-
-    // (6,4) PropGlassPrism: sparkling diamond crystal prism with rainbow facets
-    let (x, y, _, _) = SpriteId::PropGlassPrism.pixel_rect();
-    c.blit_grid(x, y, &[
-        ".......kk.......",
-        "......kzzk......",
-        ".....kzCCzk.....",
-        "....kzCCCCpk....",
-        "...kzCCzCCppk...",
-        "..kzCCzzzCCppk..",
-        ".kzCCCzzzCCcppk.",
-        ".kCCCcczccCCupk.",
-        "..kCCccccCCuuk..",
-        "...kCccccCuuk...",
-        "....kCccCuuk....",
-        ".....kCCuuk.....",
-        "....kkduudkk....",
-        "...kddmmmmddk...",
-        "....kkkkkkkk....",
-        "................",
-    ], prop_pal);
-
     // (7,4) PropBonePile: skull & crossed femurs
     let (x, y, _, _) = SpriteId::PropBonePile.pixel_rect();
     c.blit_grid(x, y, &[
@@ -2030,90 +1169,6 @@ fn paint_lich_and_props(c: &mut Canvas) {
         ".kWWkWWWWWWkWWk.",
         "..kk.kkkkkk.kk..",
         "................",
-        "................",
-    ], prop_pal);
-
-    // (8,4) PropShieldMonolith: faceted violet crystalline obelisk pillar
-    let (x, y, _, _) = SpriteId::PropShieldMonolith.pixel_rect();
-    c.blit_grid(x, y, &[
-        "......kkkk......",
-        ".....kppppk.....",
-        "....kpvvvvpk....",
-        "...kpvvzzvvpk...",
-        "...kpvvzzvvVk...",
-        "...kvvvzzvvVk...",
-        "...kvvvvvvvVk...",
-        "...kvvvzzvvVk...",
-        "...kvvvzzvvVk...",
-        "...kVvvzzvvVk...",
-        "...kVvvvvvvVk...",
-        "...kVVvvvvVVk...",
-        "..kddVVVVVVddk..",
-        "..kddddddddddk..",
-        "...kkkkkkkkkk...",
-        "................",
-    ], prop_pal);
-
-    // (9,4) PropIceWall: jagged translucent glacier barricade
-    let (x, y, _, _) = SpriteId::PropIceWall.pixel_rect();
-    c.blit_grid(x, y, &[
-        "..k....kk....k..",
-        ".kzk..kzzk..kzk.",
-        ".kzCk.kzCk.kCzk.",
-        "kzCCckzCCckCCzuk",
-        "kCCcczCCCczCCuuk",
-        "kCcccCCCCccCCuuk",
-        "kCcczCCCCcccCuuk",
-        "kCCzCCCCCCccCuuk",
-        "kCCCCCCCCcccCuuk",
-        "kCccCCCCCccCCuuk",
-        "kCcccCCCcccCCuuk",
-        "kucccCCCcccuuuuk",
-        "kuuuccccccuuuuuk",
-        ".kuuuuuuuuuuuuk.",
-        "..kkkkkkkkkkkk..",
-        "................",
-    ], prop_pal);
-
-    // (10,4) PropTorch0: wrought-iron sconce brazier flame frame 0
-    let (x, y, _, _) = SpriteId::PropTorch0.pixel_rect();
-    c.blit_grid(x, y, &[
-        ".......r........",
-        "......roy.......",
-        ".....rozyo......",
-        ".....oyzzyo.....",
-        "....royzzyor....",
-        "....rrooyorr....",
-        ".....kkrrkk.....",
-        "...kkIIIIIIkk...",
-        "...kiiiiiiiik...",
-        "....kiidddik....",
-        ".....kiiiik.....",
-        "......kiik......",
-        "......kiik......",
-        ".....kIIIIk.....",
-        "....kkkkkkkk....",
-        "................",
-    ], prop_pal);
-
-    // (11,4) PropTorch1: flame frame 1
-    let (x, y, _, _) = SpriteId::PropTorch1.pixel_rect();
-    c.blit_grid(x, y, &[
-        "........r.......",
-        "......yor.......",
-        ".....oyzor......",
-        "....oyzzzyo.....",
-        "....royyyoor....",
-        ".....rooorr.....",
-        ".....kkrrkk.....",
-        "...kkIIIIIIkk...",
-        "...kiiiiiiiik...",
-        "....kiidddik....",
-        ".....kiiiik.....",
-        "......kiik......",
-        "......kiik......",
-        ".....kIIIIk.....",
-        "....kkkkkkkk....",
         "................",
     ], prop_pal);
 
@@ -2180,26 +1235,6 @@ fn paint_lich_and_props(c: &mut Canvas) {
         "................",
     ], prop_pal);
 
-    // (15,4) PropShieldDomeIcon: faceted violet dome emblem
-    let (x, y, _, _) = SpriteId::PropShieldDomeIcon.pixel_rect();
-    c.blit_grid(x, y, &[
-        "....kkkkkkkk....",
-        "..kkppvvvvppkk..",
-        ".kppzzvvvvvvppk.",
-        ".kpzvvvvvvvvvpk.",
-        "kpvvvppvvppvvvpk",
-        "kvvvpvvvvvvpvvvk",
-        "kvvvvvvvvvvvvvvk",
-        "kVvvvvvvvvvvvvVk",
-        "kVVvvvvvvvvvvVVk",
-        ".kVVvvvvvvvvVVk.",
-        ".kVVVvvvvvvVVVk.",
-        "..kkVVVVVVVVkk..",
-        "....kkkkkkkk....",
-        "................",
-        "................",
-        "................",
-    ], prop_pal);
 }
 
 fn paint_pips_and_icons(c: &mut Canvas) {

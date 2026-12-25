@@ -24,7 +24,10 @@ pub struct WorldVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
-    /// `rgb` = baked vertex AO / face shading tint, `a` = emissive lift (0..1)
+    /// `rgb` = baked vertex AO / sRGB face tint, `a` = signed material scalar:
+    /// `< 0.0` => non-emissive shiny metallic/crystal (`shiny = -a`, cel specular dot + rim),
+    /// `0.0`   => matte stone/cloth/wood,
+    /// `> 0.0` => pure emissive HDR radiance (`emissive = a`, no Blinn-Phong specular).
     pub color_ao: [f32; 4],
 }
 
@@ -53,7 +56,9 @@ impl CpuMesh {
         self.indices.clear();
     }
 
-    /// Push a quad with 4 vertices `(v0, v1, v2, v3)` in CCW order.
+    /// Push a quad with 4 vertices `(p0, p1, p2, p3)` automatically oriented in outward CCW
+    /// order matching `normal` so `CullMode::Back` (and mirrored `FrontFace::Cw` reflections)
+    /// are mathematically guaranteed to have zero inside-out faces.
     #[inline]
     pub fn push_quad(
         &mut self,
@@ -93,8 +98,19 @@ impl CpuMesh {
             uv: [uv[0], uv[3]],
             color_ao: c3,
         });
-        self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        let v0 = Vec3::from_array(p0);
+        let v1 = Vec3::from_array(p1);
+        let v2 = Vec3::from_array(p2);
+        let v3 = Vec3::from_array(p3);
+        let n = Vec3::from_array(normal);
+        let geo_n = (v1 - v0).cross(v2 - v0) + (v2 - v0).cross(v3 - v0);
+        if geo_n.dot(n) >= 0.0 {
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        } else {
+            self.indices
+                .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        }
     }
 
     /// Push an axis-aligned 3D stone box `(x0..x1, y0..y1, z0..z1)` with 5 visible faces (top + 4 sides)
@@ -717,13 +733,13 @@ pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
                                     let is_end = (tx - rcx).abs() == 5 || (ty - rcy).abs() == 4;
                                     chosen = Some((
                                         if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
-                                        0.04,
+                                        0.0,
                                     ));
                                 }
                             }
                             RoomKind::BossSanctum if in_inner && !adj_water => {
                                 if (ty - rcy).abs() <= 1 || (tx - rcx).abs() <= 1 {
-                                    chosen = Some((SpriteId::CarpetMid, 0.05));
+                                    chosen = Some((SpriteId::CarpetMid, 0.0));
                                 }
                             }
                             RoomKind::Combat if in_inner && !adj_water => {
@@ -731,7 +747,7 @@ pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
                                     let is_end = (tx - rcx).abs() == 4;
                                     chosen = Some((
                                         if is_end { SpriteId::CarpetEdge } else { SpriteId::CarpetMid },
-                                        0.03,
+                                        0.0,
                                     ));
                                 }
                             }
@@ -746,11 +762,11 @@ pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
                     } else if adj_wall {
                         (SpriteId::FloorTrim, 0.0)
                     } else if room_kind == Some(RoomKind::BossSanctum) {
-                        (SpriteId::FloorOssuary, 0.03)
+                        (SpriteId::FloorOssuary, 0.0)
                     } else if room_kind == Some(RoomKind::Puzzle) {
                         let hval = ((tx.wrapping_mul(29) ^ ty.wrapping_mul(53)) & 3) as u32;
                         if hval == 0 {
-                            (SpriteId::FloorConduit, 0.14)
+                            (SpriteId::FloorConduit, 0.32)
                         } else {
                             (SpriteId::Floor0, 0.0)
                         }
@@ -764,14 +780,14 @@ pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
                         (sp, 0.0)
                     }
                 }
-                TileKind::DoorOpen => (SpriteId::DoorOpen, 0.06),
+                TileKind::DoorOpen => (SpriteId::DoorOpen, 0.0),
                 TileKind::PortcullisOpen => (SpriteId::PortcullisOpen, 0.0),
                 TileKind::PressurePlate => (SpriteId::FloorTrim, 0.0),
-                TileKind::SummonCircle => (SpriteId::SummonCircle, 0.35),
-                TileKind::PrismPedestal => (SpriteId::PrismPedestal, 0.18),
-                TileKind::BeamSensor => (SpriteId::BeamSensor, 0.28),
-                TileKind::RelicPedestal => (SpriteId::RelicPedestal, 0.24),
-                TileKind::CursedAltar => (SpriteId::CursedAltarTile, 0.28),
+                TileKind::SummonCircle => (SpriteId::SummonCircle, 0.48),
+                TileKind::PrismPedestal => (SpriteId::PrismPedestal, 0.28),
+                TileKind::BeamSensor => (SpriteId::BeamSensor, 0.42),
+                TileKind::RelicPedestal => (SpriteId::RelicPedestal, 0.36),
+                TileKind::CursedAltar => (SpriteId::CursedAltarTile, 0.42),
                 _ => (SpriteId::Floor0, 0.0),
             };
 
@@ -912,7 +928,7 @@ pub fn build_dungeon_mesh(snap: &WorldSnapshot, out: &mut CpuMesh) {
 
                 // Tiny glowing wax candle clusters tucked against north wall edges
                 if !near_door && adj_wall_n && !is_isolated_pillar(tx, ty - 1) && (hash == 11 || hash == 23) {
-                    let wax_hi = [0.96, 0.92, 0.82, 0.12];
+                    let wax_hi = [0.96, 0.92, 0.82, 0.0];
                     let wax_lo = [0.68, 0.62, 0.56, 0.0];
                     let flame = [1.0, 0.78, 0.28, 0.98];
                     for &(cx, cz, ch) in &[
@@ -1085,7 +1101,13 @@ pub fn build_boulder_mesh() -> CpuMesh {
     for (fi, [a, b, c]) in faces.iter().enumerate() {
         let shade = 0.72 + ((fi * 29 % 7) as f32) * 0.045;
         let col = [0.56 * shade, 0.54 * shade, 0.68 * shade, 0.0];
-        m.push_tri(verts[*a], verts[*b], verts[*c], u0, u1, u2, col);
+        let (va, vb, vc) = (verts[*a], verts[*b], verts[*c]);
+        let centroid = va + vb + vc;
+        if (vb - va).cross(vc - va).dot(centroid) >= 0.0 {
+            m.push_tri(va, vb, vc, u0, u1, u2, col);
+        } else {
+            m.push_tri(va, vc, vb, u0, u1, u2, col);
+        }
     }
     m
 }
@@ -1097,9 +1119,9 @@ pub fn build_oil_cask_mesh() -> CpuMesh {
     let sides = 8usize;
     let rings: [(f32, f32, [f32; 4]); 5] = [
         (0.00, 0.30, [0.42, 0.25, 0.14, 0.0]),
-        (0.14, 0.35, [0.48, 0.50, 0.60, 0.0]), // lower iron hoop
-        (0.39, 0.37, [0.54, 0.34, 0.20, 0.0]), // oak belly
-        (0.64, 0.35, [0.48, 0.50, 0.60, 0.0]), // upper iron hoop
+        (0.14, 0.35, [0.48, 0.50, 0.60, -0.55]), // lower shiny iron hoop
+        (0.39, 0.37, [0.54, 0.34, 0.20, 0.0]),   // matte oak belly
+        (0.64, 0.35, [0.48, 0.50, 0.60, -0.55]), // upper shiny iron hoop
         (0.78, 0.30, [0.44, 0.27, 0.16, 0.0]),
     ];
 
@@ -1165,11 +1187,11 @@ pub fn build_prism_mesh() -> CpuMesh {
         let a = ring[i];
         let b = ring[(i + 1) % 4];
         let hi_col = if i % 2 == 0 {
-            [0.65, 0.96, 1.0, 0.65]
+            [0.65, 0.96, 1.0, -0.85]
         } else {
-            [0.82, 0.72, 1.0, 0.65]
+            [0.82, 0.72, 1.0, -0.85]
         };
-        let lo_col = [0.36, 0.76, 0.96, 0.45];
+        let lo_col = [0.36, 0.76, 0.96, -0.75];
         m.push_tri(top, b, a, u0, u1, u2, hi_col);
         m.push_tri(bot, a, b, u0, u1, u2, lo_col);
     }
@@ -1195,8 +1217,8 @@ pub fn build_crystal_pillar_mesh() -> CpuMesh {
         let am = (a0 + a1) * 0.5;
         let norm = [am.cos(), 0.1, am.sin()];
         let shade = if i % 2 == 0 { 1.0 } else { 0.84 };
-        let hi = [shade, shade, shade, 0.35];
-        let lo = [0.62 * shade, 0.60 * shade, 0.68 * shade, 0.15];
+        let hi = [shade, shade, shade, -0.78];
+        let lo = [0.62 * shade, 0.60 * shade, 0.68 * shade, -0.55];
 
         let p0 = [a0.cos() * r_mid, y_mid, a0.sin() * r_mid];
         let p1 = [a1.cos() * r_mid, y_mid, a1.sin() * r_mid];
@@ -1212,7 +1234,7 @@ pub fn build_crystal_pillar_mesh() -> CpuMesh {
             u0,
             u1,
             u2,
-            [1.0, 1.0, 1.0, 0.55],
+            [1.0, 1.0, 1.0, -0.90],
         );
     }
     m
@@ -1224,10 +1246,10 @@ pub fn build_brazier_mesh() -> CpuMesh {
     let uv = SpriteId::WhitePixel.uv_rect();
     let sides = 6usize;
     let rings: [(f32, f32, [f32; 4]); 4] = [
-        (0.00, 0.22, [0.28, 0.28, 0.36, 0.0]),
-        (0.14, 0.11, [0.42, 0.44, 0.54, 0.0]),
-        (0.50, 0.11, [0.46, 0.48, 0.58, 0.0]),
-        (0.68, 0.24, [0.62, 0.52, 0.46, 0.15]),
+        (0.00, 0.22, [0.28, 0.28, 0.36, -0.45]),
+        (0.14, 0.11, [0.42, 0.44, 0.54, -0.55]),
+        (0.50, 0.11, [0.46, 0.48, 0.58, -0.60]),
+        (0.68, 0.24, [0.62, 0.52, 0.46, -0.65]),
     ];
 
     for r in 0..(rings.len() - 1) {
@@ -1268,7 +1290,7 @@ pub fn build_brazier_mesh() -> CpuMesh {
             u0,
             u1,
             u2,
-            [1.0, 0.58, 0.16, 0.85],
+            [1.0, 0.58, 0.16, 0.95],
         );
     }
     m
@@ -1299,8 +1321,6 @@ pub fn build_dome_mesh() -> CpuMesh {
             let p1 = [a1.cos() * r1, y1, a1.sin() * r1];
             let p2 = [a1.cos() * r0, y0, a1.sin() * r0];
             let p3 = [a0.cos() * r0, y0, a0.sin() * r0];
-            let nm = Vec3::new((a0 + a1) * 0.5, 0.0, 0.0);
-            let _ = nm;
             let mid_a = (a0 + a1) * 0.5;
             let mid_t = (t0 + t1) * 0.5;
             let norm = [
@@ -1321,9 +1341,9 @@ pub fn build_ice_cube_mesh() -> CpuMesh {
     let hx = 0.42;
     let hz = 0.42;
     let h = 0.96;
-    let top_c = [0.90, 0.98, 1.0, 0.62];
-    let hi_c = [0.76, 0.94, 1.0, 0.52];
-    let lo_c = [0.46, 0.78, 0.96, 0.42];
+    let top_c = [0.90, 0.98, 1.0, -0.85];
+    let hi_c = [0.76, 0.94, 1.0, -0.78];
+    let lo_c = [0.46, 0.78, 0.96, -0.68];
 
     // Top
     m.push_quad([-hx, h, -hz], [hx, h, -hz], [hx, h, hz], [-hx, h, hz], [0.0, 1.0, 0.0], uv, top_c, top_c, top_c, top_c);

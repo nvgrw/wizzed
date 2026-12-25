@@ -371,6 +371,10 @@ impl GaemWebClient {
         self.renderer.set_safe_insets(top, right, bottom, left);
     }
 
+    pub fn set_dof_enabled(&mut self, enabled: bool) {
+        self.renderer.set_dof_enabled(enabled);
+    }
+
     pub fn set_local_player_id(&mut self, id: u32) {
         self.local_player_id = Some(id);
     }

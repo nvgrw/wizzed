@@ -355,7 +355,7 @@ pub fn build_wizard_robe_mesh() -> CpuMesh {
         0.20,
         8,
         [0.62, 0.60, 0.68, 0.0],
-        [0.98, 0.98, 1.0, 0.04],
+        [0.98, 0.98, 1.0, 0.0],
         true,
         true,
         0.08,
@@ -373,7 +373,7 @@ pub fn build_wizard_robe_mesh() -> CpuMesh {
         0.20,
         8,
         [0.74, 0.72, 0.78, 0.0],
-        [1.0, 1.0, 1.0, 0.05],
+        [1.0, 1.0, 1.0, 0.0],
         false,
         true,
         0.06,
@@ -391,7 +391,7 @@ pub fn build_wizard_robe_mesh() -> CpuMesh {
         0.16,
         8,
         [0.78, 0.76, 0.84, 0.0],
-        [1.0, 1.0, 1.0, 0.05],
+        [1.0, 1.0, 1.0, 0.0],
         false,
         true,
         0.04,
@@ -429,11 +429,11 @@ pub fn build_wizard_robe_mesh() -> CpuMesh {
 pub fn build_wizard_details_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(180, 260);
 
-    // Royal gold waist sash & front buckle
-    let gold_hi = [1.0, 0.84, 0.30, 0.22];
-    let gold_lo = [0.68, 0.48, 0.14, 0.08];
+    // Royal gold waist sash & front buckle (shiny metallic, non-emissive!)
+    let gold_hi = [1.0, 0.84, 0.30, -0.70];
+    let gold_lo = [0.68, 0.48, 0.14, -0.45];
     push_frustum(&mut m, 0.0, 0.0, 0.36, 0.43, 0.278, 0.268, 0.268, 0.258, 8, gold_lo, gold_hi, false, false, 0.0);
-    push_angled_box(&mut m, Vec3::new(0.0, 0.395, 0.275), Vec3::new(0.055, 0.045, 0.025), Vec3::ZERO, [1.0, 0.92, 0.46, 0.32], gold_lo);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.395, 0.275), Vec3::new(0.055, 0.045, 0.025), Vec3::ZERO, [1.0, 0.92, 0.46, -0.85], gold_lo);
 
     // Pitch-black hood face shadow cavity (`Y = 0.64..0.86`, `z = +0.06..+0.18`)
     let void_c = [0.03, 0.02, 0.06, 0.0];
@@ -450,9 +450,9 @@ pub fn build_wizard_details_mesh() -> CpuMesh {
 /// Sole sits flat on `Y = 0.0`, pointed toe faces `+Z`, ankle cuff rises to `Y = 0.22` beneath the cloak hem.
 pub fn build_wizard_boot_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(110, 160);
-    let boot_hi = [0.34, 0.24, 0.38, 0.06];
+    let boot_hi = [0.34, 0.24, 0.38, -0.25];
     let boot_lo = [0.14, 0.10, 0.20, 0.0];
-    let buckle = [0.92, 0.76, 0.28, 0.22];
+    let buckle = [0.92, 0.76, 0.28, -0.75];
 
     // Ankle cuff shaft (`Y = 0.07..0.22`)
     push_frustum(&mut m, 0.0, -0.01, 0.07, 0.22, 0.075, 0.075, 0.082, 0.082, 6, boot_lo, boot_hi, false, true, 0.0);
@@ -470,8 +470,8 @@ pub fn build_wizard_staff_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(180, 260);
     let wood_hi = [0.60, 0.40, 0.22, 0.0];
     let wood_lo = [0.34, 0.20, 0.12, 0.0];
-    let gold_hi = [1.0, 0.86, 0.32, 0.24];
-    let gold_lo = [0.68, 0.48, 0.14, 0.08];
+    let gold_hi = [1.0, 0.86, 0.32, -0.75];
+    let gold_lo = [0.68, 0.48, 0.14, -0.45];
 
     // Gnarled oak staff shaft passing through hand grip `(0, 0, 0)`
     push_limb(
@@ -515,9 +515,9 @@ pub fn build_wizard_staff_mesh() -> CpuMesh {
 /// `PropInstance.tint` (ivory bone, dark moss-emerald, or dark forged steel)!
 pub fn build_mob_leg_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(100, 150);
-    let hi = [0.98, 0.98, 1.0, 0.06];
+    let hi = [0.98, 0.98, 1.0, 0.0];
     let lo = [0.58, 0.56, 0.64, 0.0];
-    let foot_hi = [0.82, 0.80, 0.88, 0.04];
+    let foot_hi = [0.82, 0.80, 0.88, 0.0];
     let foot_lo = [0.42, 0.40, 0.48, 0.0];
 
     // Upper-to-lower leg shaft hanging from hip `(0, 0, 0)` down to ankle `(0, -0.31, 0)`
@@ -543,7 +543,7 @@ pub fn build_hat_pointed_hood() -> CpuMesh {
         0.22,
         8,
         [0.64, 0.62, 0.70, 0.0],
-        [0.98, 0.98, 1.0, 0.04],
+        [0.98, 0.98, 1.0, 0.0],
         true,
         false,
         0.05,
@@ -557,7 +557,7 @@ pub fn build_hat_pointed_hood() -> CpuMesh {
         0.13,
         8,
         [0.84, 0.84, 0.90, 0.0],
-        [1.0, 1.0, 1.0, 0.05],
+        [1.0, 1.0, 1.0, 0.0],
         false,
     );
     // Mid cone bending jauntily backward-left (`Y = 1.08..1.28`)
@@ -569,7 +569,7 @@ pub fn build_hat_pointed_hood() -> CpuMesh {
         0.065,
         7,
         [0.90, 0.90, 0.96, 0.0],
-        [1.0, 1.0, 1.0, 0.06],
+        [1.0, 1.0, 1.0, 0.0],
         false,
     );
     // Crooked floppy tip (`Y = 1.27..1.38`)
@@ -581,7 +581,7 @@ pub fn build_hat_pointed_hood() -> CpuMesh {
         0.012,
         6,
         [0.92, 0.92, 0.98, 0.0],
-        [1.0, 1.0, 1.0, 0.08],
+        [1.0, 1.0, 1.0, 0.0],
         true,
     );
     m
@@ -590,8 +590,8 @@ pub fn build_hat_pointed_hood() -> CpuMesh {
 /// Hat 1: Goofy dented steel 3D Tin Bucket Helm (metallic silver-grey, untinted).
 pub fn build_hat_tin_bucket() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(180, 260);
-    let steel_hi = [0.78, 0.82, 0.92, 0.25];
-    let steel_lo = [0.36, 0.40, 0.50, 0.08];
+    let steel_hi = [0.78, 0.82, 0.92, -0.82];
+    let steel_lo = [0.36, 0.40, 0.50, -0.52];
     // Cylindrical bucket shell (`Y = 0.72..1.14`)
     push_frustum(&mut m, 0.0, 0.02, 0.72, 1.14, 0.24, 0.24, 0.21, 0.21, 10, steel_lo, steel_hi, false, true, 0.05);
     // Rolled bottom lip
@@ -607,11 +607,12 @@ pub fn build_hat_tin_bucket() -> CpuMesh {
 /// Hat 2: Radiant 5-point jagged golden 3D Spark Crown (untinted gold, emissive!).
 pub fn build_hat_spark_crown() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(200, 300);
-    let gold_hi = [1.0, 0.88, 0.30, 0.55];
-    let gold_lo = [0.76, 0.52, 0.14, 0.25];
+    let gold_hi = [1.0, 0.88, 0.30, -0.85];
+    let gold_lo = [0.76, 0.52, 0.14, -0.55];
+    let spark_base = [1.0, 0.90, 0.36, 0.65];
     // Crown band (`Y = 0.82..0.93`)
     push_frustum(&mut m, 0.0, 0.0, 0.82, 0.93, 0.21, 0.21, 0.22, 0.22, 10, gold_lo, gold_hi, false, true, 0.0);
-    // 5 jagged lightning spires around the band
+    // 5 jagged glowing lightning spires around the band
     for i in 0..5 {
         let ang = (i as f32 / 5.0) * TAU + FRAC_PI_2;
         let bx = ang.cos() * 0.19;
@@ -624,8 +625,8 @@ pub fn build_hat_spark_crown() -> CpuMesh {
             0.048,
             0.010,
             4,
-            gold_hi,
-            [1.0, 0.98, 0.72, 0.95],
+            spark_base,
+            [1.0, 0.98, 0.72, 0.98],
             true,
         );
     }
@@ -635,15 +636,15 @@ pub fn build_hat_spark_crown() -> CpuMesh {
 /// Hat 3: Grim-cute 3D Plague Doctor wide-brim hat + curved aged-ivory beak mask (untinted).
 pub fn build_hat_plague_beak() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(220, 320);
-    let dark_hi = [0.22, 0.20, 0.28, 0.04];
+    let dark_hi = [0.22, 0.20, 0.28, 0.0];
     let dark_lo = [0.10, 0.09, 0.16, 0.0];
-    let gold = [0.95, 0.78, 0.28, 0.22];
+    let gold = [0.95, 0.78, 0.28, -0.75];
     // Wide flat gothic plague hat brim + crown
     push_frustum(&mut m, 0.0, 0.0, 0.84, 0.88, 0.36, 0.36, 0.34, 0.34, 10, dark_lo, dark_hi, true, true, 0.0);
     push_frustum(&mut m, 0.0, 0.0, 0.88, 1.06, 0.21, 0.21, 0.19, 0.19, 8, dark_lo, dark_hi, false, true, 0.0);
     push_frustum(&mut m, 0.0, 0.0, 0.88, 0.93, 0.22, 0.22, 0.215, 0.215, 8, gold, gold, false, false, 0.0);
     // Sculpted tapered aged-ivory beak projecting boldly forward (`+Z`)!
-    let ivory_hi = [0.96, 0.92, 0.82, 0.08];
+    let ivory_hi = [0.96, 0.92, 0.82, -0.25];
     let ivory_lo = [0.68, 0.62, 0.52, 0.0];
     push_limb(
         &mut m,
@@ -667,7 +668,7 @@ pub fn build_hat_plague_beak() -> CpuMesh {
 pub fn build_hat_jester_cowl() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(220, 320);
     // Snug jester cap
-    push_frustum(&mut m, 0.0, 0.0, 0.80, 0.94, 0.23, 0.22, 0.19, 0.19, 8, [0.76, 0.74, 0.82, 0.0], [1.0, 1.0, 1.0, 0.05], false, true, 0.06);
+    push_frustum(&mut m, 0.0, 0.0, 0.80, 0.94, 0.23, 0.22, 0.19, 0.19, 8, [0.76, 0.74, 0.82, 0.0], [1.0, 1.0, 1.0, 0.0], false, true, 0.06);
     // Left & right sweeping curved jester horns
     for sign in [-1.0_f32, 1.0_f32] {
         push_limb(
@@ -678,7 +679,7 @@ pub fn build_hat_jester_cowl() -> CpuMesh {
             0.055,
             6,
             [0.86, 0.86, 0.92, 0.0],
-            [1.0, 1.0, 1.0, 0.06],
+            [1.0, 1.0, 1.0, 0.0],
             false,
         );
         push_limb(
@@ -689,18 +690,18 @@ pub fn build_hat_jester_cowl() -> CpuMesh {
             0.022,
             5,
             [0.92, 0.92, 0.98, 0.0],
-            [1.0, 1.0, 1.0, 0.08],
+            [1.0, 1.0, 1.0, 0.0],
             true,
         );
-        // Gleaming bright bell tip (high emissive lift so it pops cleanly!)
+        // Gleaming shiny golden bell tip
         push_ellipsoid(
             &mut m,
             Vec3::new(sign * 0.40, 1.00, 0.05),
             Vec3::splat(0.055),
             6,
             4,
-            [1.0, 0.92, 0.45, 0.72],
-            [0.88, 0.72, 0.25, 0.45],
+            [1.0, 0.92, 0.45, -0.88],
+            [0.88, 0.72, 0.25, -0.60],
         );
     }
     m
@@ -714,14 +715,14 @@ pub fn build_hat_jester_cowl() -> CpuMesh {
 /// flowing tattered crimson back-cape, notched 3D iron sword & cracked buckler shield!
 pub fn build_skeleton_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(420, 620);
-    let bone_hi = [0.96, 0.93, 0.86, 0.06];
+    let bone_hi = [0.96, 0.93, 0.86, 0.0];
     let bone_lo = [0.62, 0.58, 0.52, 0.0];
     let socket = [0.04, 0.03, 0.06, 0.0];
-    let cape_hi = [0.76, 0.16, 0.24, 0.04];
+    let cape_hi = [0.76, 0.16, 0.24, 0.0];
     let cape_lo = [0.34, 0.07, 0.14, 0.0];
-    let steel_hi = [0.84, 0.88, 0.98, 0.28];
-    let steel_lo = [0.40, 0.44, 0.56, 0.06];
-    let bronze = [0.78, 0.58, 0.24, 0.15];
+    let steel_hi = [0.84, 0.88, 0.98, -0.82];
+    let steel_lo = [0.40, 0.44, 0.56, -0.45];
+    let bronze = [0.78, 0.58, 0.24, -0.65];
 
     // (Articulated bone legs are instanced via `MobLeg` at hip height `Y = 0.38`!)
     // Pelvis + spine + sculpted ribcage (`Y = 0.36..0.78`)
@@ -770,13 +771,13 @@ pub fn build_skeleton_mesh() -> CpuMesh {
 /// glowing amber eyes, brown leather belt/pack, clutching a 3D iron-banded oil jug out front!
 pub fn build_oil_goblin_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(380, 560);
-    let skin_hi = [0.46, 0.74, 0.30, 0.04];
+    let skin_hi = [0.46, 0.74, 0.30, 0.0];
     let skin_lo = [0.22, 0.40, 0.16, 0.0];
     let leather_hi = [0.48, 0.30, 0.18, 0.0];
     let leather_lo = [0.26, 0.15, 0.10, 0.0];
-    let jug_hi = [0.34, 0.26, 0.44, 0.24];
-    let jug_lo = [0.14, 0.10, 0.22, 0.10];
-    let iron = [0.54, 0.58, 0.68, 0.18];
+    let jug_hi = [0.34, 0.26, 0.44, -0.70];
+    let jug_lo = [0.14, 0.10, 0.22, -0.40];
+    let iron = [0.54, 0.58, 0.68, -0.65];
 
     // (Articulated goblin legs are instanced via `MobLeg` at hip height `Y = 0.28`!)
     // Squat hunched gremlin torso + leather belt & backpack
@@ -801,7 +802,7 @@ pub fn build_oil_goblin_mesh() -> CpuMesh {
             0.012,
             4,
             skin_hi,
-            [0.62, 0.88, 0.42, 0.06],
+            [0.62, 0.88, 0.42, 0.0],
             true,
         );
     }
@@ -822,11 +823,11 @@ pub fn build_oil_goblin_mesh() -> CpuMesh {
 /// blazing crimson visor slit, huge angled silver-trimmed frontal heater shield & heavy greatsword!
 pub fn build_dread_knight_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(480, 700);
-    let steel_hi = [0.46, 0.50, 0.62, 0.20];
-    let steel_lo = [0.18, 0.20, 0.28, 0.05];
-    let silver = [0.88, 0.92, 1.0, 0.38];
+    let steel_hi = [0.46, 0.50, 0.62, -0.78];
+    let steel_lo = [0.18, 0.20, 0.28, -0.45];
+    let silver = [0.88, 0.92, 1.0, -0.92];
     let crimson = [1.0, 0.20, 0.24, 0.98];
-    let crest_red = [0.76, 0.16, 0.24, 0.12];
+    let crest_red = [0.76, 0.16, 0.24, 0.0];
 
     // (Articulated dark-steel armored greaves are instanced via `MobLeg` at hip height `Y = 0.39`!)
     // Broad armored dark-steel cuirass & waist tassets (`Y = 0.38..0.90`)
@@ -860,10 +861,10 @@ pub fn build_dread_knight_mesh() -> CpuMesh {
 /// purple eyes, and tall ornate 3D bone staff crowned with a pulsing violet soul-crystal!
 pub fn build_necromancer_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(380, 560);
-    let robe_hi = [0.36, 0.16, 0.56, 0.06];
+    let robe_hi = [0.36, 0.16, 0.56, 0.0];
     let robe_lo = [0.12, 0.06, 0.22, 0.0];
-    let trim_v = [0.68, 0.34, 0.98, 0.28];
-    let bone_hi = [0.92, 0.89, 0.82, 0.08];
+    let trim_v = [0.68, 0.34, 0.98, 0.45];
+    let bone_hi = [0.92, 0.89, 0.82, 0.0];
     let bone_lo = [0.56, 0.52, 0.48, 0.0];
 
     // Tall gaunt dark-violet draped robe (`Y = 0.04..0.92`)
@@ -914,10 +915,11 @@ pub fn build_necromancer_mesh() -> CpuMesh {
 /// glowing white-blue eyes, and twin floating jagged 3D ice-scythe blades!
 pub fn build_frost_wraith_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(380, 560);
-    let ice_hi = [0.68, 0.96, 1.0, 0.52];
-    let ice_mid = [0.28, 0.72, 0.96, 0.34];
-    let ice_lo = [0.12, 0.28, 0.58, 0.16];
-    let white_ice = [0.92, 0.99, 1.0, 0.98];
+    let ice_hi = [0.68, 0.96, 1.0, -0.85];
+    let ice_mid = [0.28, 0.72, 0.96, -0.65];
+    let ice_lo = [0.12, 0.28, 0.58, -0.45];
+    let white_ice = [0.92, 0.99, 1.0, 0.95];
+    let blade_hi = [0.88, 0.98, 1.0, -0.92];
 
     // Jagged inverted-cone spectral tail + faceted icy torso (`Y = 0.04..0.96`)
     push_frustum(&mut m, 0.0, 0.0, 0.04, 0.48, 0.04, 0.04, 0.24, 0.22, 6, ice_lo, ice_mid, true, false, 0.10);
@@ -930,9 +932,9 @@ pub fn build_frost_wraith_mesh() -> CpuMesh {
 
     // Sharp sweeping icy-cyan crystalline crown horns!
     for sign in [-1.0_f32, 1.0_f32] {
-        push_limb(&mut m, Vec3::new(sign * 0.10, 1.08, 0.0), Vec3::new(sign * 0.28, 1.34, -0.06), 0.05, 0.010, 4, ice_hi, white_ice, true);
+        push_limb(&mut m, Vec3::new(sign * 0.10, 1.08, 0.0), Vec3::new(sign * 0.28, 1.34, -0.06), 0.05, 0.010, 4, ice_hi, blade_hi, true);
     }
-    push_limb(&mut m, Vec3::new(0.0, 1.12, -0.02), Vec3::new(0.0, 1.32, -0.08), 0.045, 0.010, 4, ice_hi, white_ice, true);
+    push_limb(&mut m, Vec3::new(0.0, 1.12, -0.02), Vec3::new(0.0, 1.32, -0.08), 0.045, 0.010, 4, ice_hi, blade_hi, true);
 
     // Twin floating jagged 3D ice-scythe blades hovering at left & right!
     for sign in [-1.0_f32, 1.0_f32] {
@@ -941,7 +943,7 @@ pub fn build_frost_wraith_mesh() -> CpuMesh {
             Vec3::new(sign * 0.36, 0.64, 0.20),
             Vec3::new(0.04, 0.26, 0.09),
             Vec3::new(0.45, sign * 0.25, sign * 0.35),
-            white_ice,
+            blade_hi,
             ice_mid,
         );
         push_limb(
@@ -952,7 +954,7 @@ pub fn build_frost_wraith_mesh() -> CpuMesh {
             0.008,
             4,
             ice_hi,
-            white_ice,
+            blade_hi,
             true,
         );
     }
@@ -964,12 +966,12 @@ pub fn build_frost_wraith_mesh() -> CpuMesh {
 /// multi-pronged golden crown & blazing emerald eyes, and towering golden-bone scepter!
 pub fn build_reliquary_lich_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(540, 800);
-    let vest_hi = [0.76, 0.14, 0.26, 0.08];
+    let vest_hi = [0.76, 0.14, 0.26, 0.0];
     let vest_lo = [0.24, 0.05, 0.14, 0.0];
-    let violet = [0.46, 0.18, 0.72, 0.16];
-    let gold_hi = [1.0, 0.86, 0.30, 0.45];
-    let gold_lo = [0.68, 0.46, 0.12, 0.14];
-    let bone_hi = [0.96, 0.94, 0.88, 0.10];
+    let violet = [0.46, 0.18, 0.72, 0.0];
+    let gold_hi = [1.0, 0.86, 0.30, -0.85];
+    let gold_lo = [0.68, 0.46, 0.12, -0.50];
+    let bone_hi = [0.96, 0.94, 0.88, 0.0];
     let bone_lo = [0.58, 0.54, 0.50, 0.0];
     let soul_green = [0.28, 1.0, 0.62, 0.98];
 
@@ -998,7 +1000,7 @@ pub fn build_reliquary_lich_mesh() -> CpuMesh {
         let bx = ang.cos() * 0.17;
         let bz = 0.05 + ang.sin() * 0.17;
         let h = if i % 2 == 0 { 1.54 } else { 1.46 };
-        push_limb(&mut m, Vec3::new(bx, 1.34, bz), Vec3::new(bx * 1.12, h, bz), 0.042, 0.008, 4, gold_hi, [1.0, 0.96, 0.65, 0.85], true);
+        push_limb(&mut m, Vec3::new(bx, 1.34, bz), Vec3::new(bx * 1.12, h, bz), 0.042, 0.008, 4, gold_hi, [1.0, 0.96, 0.65, -0.92], true);
     }
 
     // Towering Golden-Bone Necromantic Scepter (`x = -0.40, z = +0.24`) topped with blazing emerald soul cage!
@@ -1013,10 +1015,10 @@ pub fn build_training_dummy_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(280, 420);
     let wood_hi = [0.56, 0.36, 0.20, 0.0];
     let wood_lo = [0.32, 0.18, 0.10, 0.0];
-    let straw_hi = [0.82, 0.68, 0.42, 0.04];
+    let straw_hi = [0.82, 0.68, 0.42, 0.0];
     let straw_lo = [0.52, 0.40, 0.24, 0.0];
-    let red = [0.92, 0.20, 0.24, 0.12];
-    let white = [0.96, 0.94, 0.90, 0.08];
+    let red = [0.92, 0.20, 0.24, 0.0];
+    let white = [0.96, 0.94, 0.90, 0.0];
 
     // Cross wooden base planted on `Y = 0.0` + center stake + T-arms
     push_angled_box(&mut m, Vec3::new(0.0, 0.04, 0.0), Vec3::new(0.30, 0.04, 0.07), Vec3::ZERO, wood_hi, wood_lo);
@@ -1041,8 +1043,8 @@ pub fn build_training_dummy_mesh() -> CpuMesh {
 /// 3D Floating Flaming Friendly Skull (summoned by BoneSpark relic!): ivory skull + blazing amber eyes!
 pub fn build_friendly_skull_mesh() -> CpuMesh {
     let mut m = CpuMesh::with_capacity(180, 260);
-    let bone_hi = [1.0, 0.96, 0.86, 0.20];
-    let bone_lo = [0.76, 0.62, 0.46, 0.08];
+    let bone_hi = [1.0, 0.96, 0.86, 0.0];
+    let bone_lo = [0.76, 0.62, 0.46, 0.0];
     let flame_eye = [1.0, 0.84, 0.22, 0.98];
 
     push_ellipsoid(&mut m, Vec3::new(0.0, 0.26, 0.0), Vec3::new(0.20, 0.19, 0.20), 8, 5, bone_hi, bone_lo);
@@ -1054,7 +1056,8 @@ pub fn build_friendly_skull_mesh() -> CpuMesh {
     m
 }
 
-/// Validate that a `CpuMesh` is non-empty, triangle-aligned, has valid index bounds & unit-length normals.
+/// Validate that a `CpuMesh` is non-empty, triangle-aligned, has valid index bounds,
+/// unit-length normals, and outward CCW winding (`CullMode::Back`-safe!).
 #[cfg(test)]
 pub fn assert_mesh_valid(name: &str, m: &CpuMesh) {
     assert!(!m.vertices.is_empty(), "{name} mesh had no vertices");
@@ -1073,6 +1076,22 @@ pub fn assert_mesh_valid(name: &str, m: &CpuMesh) {
         assert!(
             (nlen - 1.0).abs() < 0.05,
             "{name} vert {vi} normal not unit length: {normal:?} (len={nlen})"
+        );
+    }
+    for (ti, tri) in m.indices.chunks_exact(3).enumerate() {
+        let v0 = Vec3::from_array(m.vertices[tri[0] as usize].pos);
+        let v1 = Vec3::from_array(m.vertices[tri[1] as usize].pos);
+        let v2 = Vec3::from_array(m.vertices[tri[2] as usize].pos);
+        let geo_n = (v1 - v0).cross(v2 - v0);
+        if geo_n.length_squared() < 1e-10 {
+            continue;
+        }
+        let avg_n = Vec3::from_array(m.vertices[tri[0] as usize].normal)
+            + Vec3::from_array(m.vertices[tri[1] as usize].normal)
+            + Vec3::from_array(m.vertices[tri[2] as usize].normal);
+        assert!(
+            geo_n.dot(avg_n) >= -1e-4,
+            "{name} tri {ti} is wound CW (inward-facing) relative to vertex normal! geo_n={geo_n:?} avg_n={avg_n:?}"
         );
     }
 }

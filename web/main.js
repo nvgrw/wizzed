@@ -80,6 +80,7 @@ let toastHideTimer = null;
 // Performance / display preferences (auto-upgraded to Retina 2x + MAX ProMotion on WebGPU!)
 let dprCap = 1;
 let fpsCap60 = true;
+let dofEnabled = true;
 
 // Diff cache for HUD DOM updates (prevents Safari style/layout churn on 20Hz snapshots)
 const hudCache = {
@@ -985,6 +986,7 @@ function buildHubUI() {
 
   const dprBtn = document.getElementById("btn-dpr");
   const fpsBtn = document.getElementById("btn-fps");
+  const dofBtn = document.getElementById("btn-dof");
   const syncPerfButtons = () => {
     if (dprBtn) {
       dprBtn.textContent = dprCap >= 2 ? "2× DPR" : "1× DPR";
@@ -993,6 +995,10 @@ function buildHubUI() {
     if (fpsBtn) {
       fpsBtn.textContent = fpsCap60 ? "60 FPS" : "MAX FPS";
       fpsBtn.classList.toggle("active", !fpsCap60);
+    }
+    if (dofBtn) {
+      dofBtn.textContent = dofEnabled ? "DOF ON" : "DOF OFF";
+      dofBtn.classList.toggle("active", dofEnabled);
     }
   };
   syncPerfButtons();
@@ -1017,6 +1023,21 @@ function buildHubUI() {
         localStorage.setItem("gaem_fps_cap60", fpsCap60 ? "1" : "0");
       } catch {}
       syncPerfButtons();
+    };
+  }
+
+  if (dofBtn) {
+    dofBtn.onclick = (e) => {
+      e.currentTarget.blur();
+      dofEnabled = !dofEnabled;
+      try {
+        localStorage.setItem("gaem_dof", dofEnabled ? "1" : "0");
+      } catch {}
+      if (client && typeof client.set_dof_enabled === "function") {
+        client.set_dof_enabled(dofEnabled);
+      }
+      syncPerfButtons();
+      showToast(dofEnabled ? "Tilt-Shift DOF ON" : "Tilt-Shift DOF OFF", 2000);
     };
   }
 
@@ -1475,12 +1496,14 @@ function initPerformanceDefaults() {
   // Battery-friendly 1x + 60Hz on coarse WebGL2 fallback. User overrides persist in localStorage.
   dprCap = isWebGpu || !coarse ? 2 : 1;
   fpsCap60 = coarse && !isWebGpu;
+  dofEnabled = true;
 
   try {
     const savedDpr = localStorage.getItem("gaem_dpr_cap");
     if (savedDpr === "1" || savedDpr === "2") dprCap = Number(savedDpr);
     const savedFps = localStorage.getItem("gaem_fps_cap60");
     if (savedFps === "0" || savedFps === "1") fpsCap60 = savedFps === "1";
+    dofEnabled = localStorage.getItem("gaem_dof") !== "0";
   } catch {}
 }
 
@@ -1596,6 +1619,9 @@ async function main() {
 
   // Upgrade to Retina 2x DPR & native ProMotion refresh immediately when WebGPU is active
   initPerformanceDefaults();
+  if (client && typeof client.set_dof_enabled === "function") {
+    client.set_dof_enabled(dofEnabled);
+  }
   applyResizeNow();
   syncSafeInsets();
 

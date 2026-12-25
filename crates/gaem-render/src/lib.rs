@@ -97,7 +97,10 @@ struct GpuLight3D {
 struct Scene3DUniform {
     view_proj: [[f32; 4]; 4],
     camera_pos_time: [f32; 4],
-    ambient_srgb: [f32; 4],
+    /// `rgb` = linear Midnight Crypt ambient, `w` = `hdr_scale` (1.0 on f16, 0.25 on sRGB fallback).
+    ambient_hdr: [f32; 4],
+    /// `xyz` = unit camera forward vector, `w` = `inv_hdr_scale` (1.0 on f16, 4.0 on sRGB fallback).
+    cam_fwd_inv_hdr: [f32; 4],
     counts_flags: [f32; 4],
     lights: [GpuLight3D; MAX_LIGHTS],
     occluders: [[f32; 4]; MAX_OCCLUDERS],
@@ -110,25 +113,50 @@ struct PropInstance {
     pos_scale: [f32; 4],
     /// `xyz` = Euler radians `(rot_x, rot_y, rot_z)`, `w` = extra emissive lift (0..1).
     rot_emissive: [f32; 4],
-    /// `rgba` tint.
+    /// `rgba` sRGB tint (decoded to linear in vertex shader).
     tint: [f32; 4],
-    /// `xyz` = non-uniform scale `(sx, sy, sz)`, `w` = unused.
+    /// `xyz` = non-uniform scale `(sx, sy, sz)`, `w` = entity hit flash (0..1).
     scale_xyz: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BillboardInstance {
-    /// `xyz` = world anchor, `w` = yaw radians (for flat XZ quads).
+    /// `xyz` = world anchor, `w` = rot radians.
     pos_rot: [f32; 4],
     /// `xy` = width/height in tiles, `z` = flip_x (> 0.5), `w` = flags bitmask.
     size_flip: [f32; 4],
     uv_rect: [f32; 4],
     tint: [f32; 4],
-    /// `rgb` = primary robe color, `w` = hit flash (0..1).
-    robe_primary: [f32; 4],
-    /// `rgb` = shadow robe color, `w` = alpha cutoff (0.04 blend / 0.25 cutout).
-    robe_shadow: [f32; 4],
+    /// `x` = hit flash (0..1), `y` = alpha cutoff (0.04 blend / 0.25 cutout), `zw` = reserved.
+    fx_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostUniform {
+    /// `xy` = source texel size `(1/w, 1/h)`, `z` = `hdr_scale`, `w` = `inv_hdr_scale`.
+    texel_hdr: [f32; 4],
+    /// `x` = bloom threshold, `y` = soft knee, `z` = filter radius scale, `w` = unused.
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct KawaseUniform {
+    /// `xy` = half-texel step `(0.5/src_w, 0.5/src_h)`, `z` = radius scale, `w` = add-base weight.
+    step_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CompositeUniform {
+    /// `xy` = subpixel UV offset, `zw` = HDR target size `(hdr_w, hdr_h)`.
+    subpixel_hdr_size: [f32; 4],
+    /// `x` = `inv_hdr_scale`, `y` = bloom intensity, `z` = focus depth `(0..1)`, `w` = dof_enabled (`>0.5`).
+    hdr_bloom_dof: [f32; 4],
+    /// `x` = `surface_is_srgb` (`>0.5`), `y` = dof strength, `z` = sharp center depth band, `w` = unused.
+    surface_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -291,13 +319,35 @@ struct RenderTargets {
     swap_h: u32,
     virt_w: u32,
     virt_h: u32,
-    _swap_depth_tex: wgpu::Texture,
-    swap_depth_view: wgpu::TextureView,
+    hdr_w: u32,
+    hdr_h: u32,
+    _hdr_tex: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
+    _hdr_depth_tex: wgpu::Texture,
+    hdr_depth_view: wgpu::TextureView,
     _refl_tex: wgpu::Texture,
     refl_view: wgpu::TextureView,
     _refl_depth_tex: wgpu::Texture,
     refl_depth_view: wgpu::TextureView,
     water_tex_bg: wgpu::BindGroup,
+    hdr_single_bg: wgpu::BindGroup,
+    _extract_uni_buf: wgpu::Buffer,
+    extract_uni_bg: wgpu::BindGroup,
+    _dof_uni_buf: wgpu::Buffer,
+    dof_uni_bg: wgpu::BindGroup,
+    _dof_blur_tex: wgpu::Texture,
+    dof_blur_view: wgpu::TextureView,
+    _bloom_down_tex: [wgpu::Texture; 4],
+    bloom_down_view: [wgpu::TextureView; 4],
+    _bloom_up_tex: [wgpu::Texture; 4],
+    bloom_up_view: [wgpu::TextureView; 4],
+    _down_uni_buf: [wgpu::Buffer; 3],
+    down_uni_bg: [wgpu::BindGroup; 3],
+    down_tex_bg: [wgpu::BindGroup; 3],
+    _up_uni_buf: [wgpu::Buffer; 4],
+    up_uni_bg: [wgpu::BindGroup; 4],
+    up_tex_bg: [wgpu::BindGroup; 4],
+    composite_tex_bg: wgpu::BindGroup,
 }
 
 pub struct Renderer {
@@ -307,6 +357,10 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     surface_is_srgb: bool,
+    hdr_format: wgpu::TextureFormat,
+    hdr_scale: f32,
+    inv_hdr_scale: f32,
+    dof_enabled: bool,
     minimized: bool,
 
     quad_vb: wgpu::Buffer,
@@ -316,7 +370,10 @@ pub struct Renderer {
     atlas_view: wgpu::TextureView,
     nearest_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
+    uniform_bgl: wgpu::BindGroupLayout,
+    single_tex_bgl: wgpu::BindGroupLayout,
     dual_tex_bgl: wgpu::BindGroupLayout,
+    composite_tex_bgl: wgpu::BindGroupLayout,
     atlas_bg: wgpu::BindGroup,
 
     // Uniforms
@@ -324,10 +381,12 @@ pub struct Renderer {
     main_scene_uni_bg: wgpu::BindGroup,
     refl_scene_uni_buf: wgpu::Buffer,
     refl_scene_uni_bg: wgpu::BindGroup,
+    composite_uni_buf: wgpu::Buffer,
+    composite_uni_bg: wgpu::BindGroup,
     hud_uni_buf: wgpu::Buffer,
     hud_uni_bg: wgpu::BindGroup,
 
-    // Main swapchain pipelines
+    // Offscreen low-res HDR 3D scene pipelines
     world_main_pipeline: wgpu::RenderPipeline,
     prop_opaque_main_pipeline: wgpu::RenderPipeline,
     prop_alpha_main_pipeline: wgpu::RenderPipeline,
@@ -335,9 +394,8 @@ pub struct Renderer {
     bb_cutout_main_pipeline: wgpu::RenderPipeline,
     bb_blend_main_pipeline: wgpu::RenderPipeline,
     glow_main_pipeline: wgpu::RenderPipeline,
-    hud_pipeline: wgpu::RenderPipeline,
 
-    // Pass 1 reflection pipelines (Rgba8Unorm target)
+    // Pass 1 half-res planar reflection pipelines (same HDR format, flipped `FrontFace::Cw` culling!)
     world_refl_pipeline: wgpu::RenderPipeline,
     prop_opaque_refl_pipeline: wgpu::RenderPipeline,
     prop_alpha_refl_pipeline: wgpu::RenderPipeline,
@@ -345,7 +403,15 @@ pub struct Renderer {
     bb_blend_refl_pipeline: wgpu::RenderPipeline,
     glow_refl_pipeline: wgpu::RenderPipeline,
 
-    // Depth & half-res reflection targets
+    // Post-processing & native-resolution composite + HUD pipelines
+    bloom_extract_pipeline: wgpu::RenderPipeline,
+    dof_blur_pipeline: wgpu::RenderPipeline,
+    kawase_down_pipeline: wgpu::RenderPipeline,
+    kawase_up_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
+    hud_pipeline: wgpu::RenderPipeline,
+
+    // Offscreen HDR, depth, reflection, DOF blur & 4-level Kawase bloom pyramid
     targets: RenderTargets,
 
     // Cached static 3D dungeon mesh (rebuilt ONLY on `tiles_rev` change!)
@@ -395,6 +461,7 @@ pub struct Renderer {
     dome_insts: Vec<PropInstance>,
     ice_cube_insts: Vec<PropInstance>,
     water_tiles: Vec<Water3DInstance>,
+    has_visible_water: bool,
     bb_cutout: Vec<BillboardInstance>,
     bb_blend: Vec<BillboardInstance>,
     glow_insts: Vec<GlowInstance>,
@@ -578,7 +645,29 @@ impl Renderer {
             ActiveBackend::Native
         };
 
-        // Upload 256x256 Midnight Crypt crisp pixel-art atlas
+        // Select offscreen HDR format: prefer `Rgba16Float` when filterable + blendable + renderable,
+        // else fall back to `Rgba8UnormSrgb` with 0.25x HDR radiance packing (`0..4` linear headroom)!
+        let f16_feats = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+        let needed_usages =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let supports_f16_hdr = f16_feats.allowed_usages.contains(needed_usages)
+            && f16_feats.flags.contains(
+                wgpu::TextureFormatFeatureFlags::FILTERABLE
+                    | wgpu::TextureFormatFeatureFlags::BLENDABLE,
+            );
+        let (hdr_format, hdr_scale, inv_hdr_scale) = if supports_f16_hdr {
+            (wgpu::TextureFormat::Rgba16Float, 1.0_f32, 1.0_f32)
+        } else {
+            (wgpu::TextureFormat::Rgba8UnormSrgb, 0.25_f32, 4.0_f32)
+        };
+        log::info!(
+            "gaem-render: HDR format {:?} (scale={}, inv={}) on {tag}",
+            hdr_format,
+            hdr_scale,
+            inv_hdr_scale
+        );
+
+        // Upload 256x256 Midnight Crypt crisp pixel-art atlas as hardware sRGB (`Rgba8UnormSrgb`)!
         let atlas_bytes = atlas::build_atlas();
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gaem-atlas-tex"),
@@ -590,7 +679,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -722,10 +811,53 @@ impl Renderer {
             ],
         });
 
+        let composite_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gaem-composite-tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let default_scene_uni = Scene3DUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos_time: [0.0, 10.0, 10.0, 0.0],
-            ambient_srgb: [0.34, 0.31, 0.48, 0.0],
+            ambient_hdr: [0.18, 0.14, 0.36, hdr_scale],
+            cam_fwd_inv_hdr: [0.0, -0.75, -0.66, inv_hdr_scale],
             counts_flags: [0.0; 4],
             lights: [GpuLight3D {
                 pos_radius: [0.0; 4],
@@ -752,6 +884,24 @@ impl Renderer {
         };
         let (main_scene_uni_buf, main_scene_uni_bg) = make_scene_uni("gaem-main-scene-uni");
         let (refl_scene_uni_buf, refl_scene_uni_bg) = make_scene_uni("gaem-refl-scene-uni");
+
+        let composite_uni_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gaem-composite-uni"),
+            contents: bytemuck::bytes_of(&CompositeUniform {
+                subpixel_hdr_size: [0.0, 0.0, 640.0, 360.0],
+                hdr_bloom_dof: [inv_hdr_scale, 0.34, 0.32, 1.0],
+                surface_params: [if surface_is_srgb { 1.0 } else { 0.0 }, 0.68, 0.085, 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let composite_uni_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gaem-composite-uni-bg"),
+            layout: &uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: composite_uni_buf.as_entire_binding(),
+            }],
+        });
 
         let hud_uni_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("gaem-hud-uni"),
@@ -803,6 +953,20 @@ impl Renderer {
             label: Some("gaem-glow-3d-shader"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(shaders::GLOW_3D_WGSL)),
         });
+        let bloom_extract_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gaem-bloom-extract-shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                shaders::BLOOM_EXTRACT_WGSL,
+            )),
+        });
+        let kawase_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gaem-kawase-shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(shaders::KAWASE_WGSL)),
+        });
+        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gaem-composite-shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(shaders::COMPOSITE_WGSL)),
+        });
         let hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gaem-hud-2d-shader"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(shaders::HUD_2D_WGSL)),
@@ -823,6 +987,11 @@ impl Renderer {
         let dual_tex_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("gaem-dual-tex-pl-layout"),
             bind_group_layouts: &[&uniform_bgl, &dual_tex_bgl],
+            push_constant_ranges: &[],
+        });
+        let composite_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gaem-composite-pl-layout"),
+            bind_group_layouts: &[&uniform_bgl, &composite_tex_bgl],
             push_constant_ranges: &[],
         });
 
@@ -920,11 +1089,6 @@ impl Renderer {
                     shader_location: 5,
                     format: wgpu::VertexFormat::Float32x4,
                 },
-                wgpu::VertexAttribute {
-                    offset: 80,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
             ],
         };
 
@@ -1009,80 +1173,136 @@ impl Renderer {
             bias: wgpu::DepthBiasState::default(),
         });
 
-        let make_world_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&single_tex_pl_layout),
-                vertex: wgpu::VertexState {
-                    module: &world_shader,
-                    entry_point: Some("vs_static"),
-                    buffers: &[world_vb_layout.clone()],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &world_shader,
-                    entry_point: Some("fs_opaque"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_fmt,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: depth_write.clone(),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
+        // Alpha blend preserving opaque linear depth stored in `hdr_tex.a` (NEVER corrupted by translucents!)
+        let preserve_depth_alpha = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let hdr_alpha_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent::OVER,
+            alpha: preserve_depth_alpha,
+        };
+        let hdr_additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: preserve_depth_alpha,
+        };
+        let refl_additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
         };
 
-        let make_prop_pipeline =
-            |label: &str, target_fmt: wgpu::TextureFormat, translucent: bool| {
+        let make_world_pipeline =
+            |label: &str, target_fmt: wgpu::TextureFormat, front_face: wgpu::FrontFace| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&single_tex_pl_layout),
                     vertex: wgpu::VertexState {
                         module: &world_shader,
-                        entry_point: Some("vs_prop"),
-                        buffers: &[world_vb_layout.clone(), prop_inst_layout.clone()],
+                        entry_point: Some("vs_static"),
+                        buffers: &[world_vb_layout.clone()],
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &world_shader,
-                        entry_point: Some(if translucent { "fs_alpha" } else { "fs_opaque" }),
+                        entry_point: Some("fs_opaque"),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: target_fmt,
-                            blend: Some(if translucent {
-                                wgpu::BlendState::ALPHA_BLENDING
-                            } else {
-                                wgpu::BlendState::REPLACE
-                            }),
+                            blend: Some(wgpu::BlendState::REPLACE),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                     }),
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::TriangleList,
-                        cull_mode: None,
+                        front_face,
+                        cull_mode: Some(wgpu::Face::Back),
                         ..Default::default()
                     },
-                    depth_stencil: if translucent {
-                        depth_readonly.clone()
-                    } else {
-                        depth_write.clone()
-                    },
+                    depth_stencil: depth_write.clone(),
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
                     cache: None,
                 })
             };
 
-        let make_bb_pipeline = |label: &str, target_fmt: wgpu::TextureFormat, write_depth: bool| {
+        let make_prop_pipeline = |label: &str,
+                                  target_fmt: wgpu::TextureFormat,
+                                  translucent: bool,
+                                  front_face: wgpu::FrontFace,
+                                  preserve_alpha: bool| {
+            let blend = if translucent {
+                if preserve_alpha {
+                    hdr_alpha_blend
+                } else {
+                    wgpu::BlendState::ALPHA_BLENDING
+                }
+            } else {
+                wgpu::BlendState::REPLACE
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&single_tex_pl_layout),
+                vertex: wgpu::VertexState {
+                    module: &world_shader,
+                    entry_point: Some("vs_prop"),
+                    buffers: &[world_vb_layout.clone(), prop_inst_layout.clone()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &world_shader,
+                    entry_point: Some(if translucent { "fs_alpha" } else { "fs_opaque" }),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face,
+                    cull_mode: if translucent {
+                        None
+                    } else {
+                        Some(wgpu::Face::Back)
+                    },
+                    ..Default::default()
+                },
+                depth_stencil: if translucent {
+                    depth_readonly.clone()
+                } else {
+                    depth_write.clone()
+                },
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let make_bb_pipeline = |label: &str,
+                                target_fmt: wgpu::TextureFormat,
+                                write_depth: bool,
+                                preserve_alpha: bool| {
+            let blend = if write_depth {
+                wgpu::BlendState::REPLACE
+            } else if preserve_alpha {
+                hdr_alpha_blend
+            } else {
+                wgpu::BlendState::ALPHA_BLENDING
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&single_tex_pl_layout),
@@ -1094,10 +1314,10 @@ impl Renderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &bb_shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(if write_depth { "fs_cutout" } else { "fs_blend" }),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target_fmt,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1118,65 +1338,85 @@ impl Renderer {
             })
         };
 
-        let additive_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
+        let make_glow_pipeline =
+            |label: &str, target_fmt: wgpu::TextureFormat, preserve_alpha: bool| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&uniform_only_pl_layout),
+                    vertex: wgpu::VertexState {
+                        module: &glow_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[quad_vb_layout.clone(), glow_inst_layout.clone()],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &glow_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: target_fmt,
+                            blend: Some(if preserve_alpha {
+                                hdr_additive_blend
+                            } else {
+                                refl_additive_blend
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: depth_readonly.clone(),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                })
+            };
 
-        let make_glow_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&uniform_only_pl_layout),
-                vertex: wgpu::VertexState {
-                    module: &glow_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[quad_vb_layout.clone(), glow_inst_layout.clone()],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &glow_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_fmt,
-                        blend: Some(additive_blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: depth_readonly.clone(),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-
-        let refl_fmt = wgpu::TextureFormat::Rgba8Unorm;
-        let world_main_pipeline = make_world_pipeline("gaem-world-main", format);
-        let world_refl_pipeline = make_world_pipeline("gaem-world-refl", refl_fmt);
-        let prop_opaque_main_pipeline = make_prop_pipeline("gaem-prop-opaque-main", format, false);
-        let prop_opaque_refl_pipeline =
-            make_prop_pipeline("gaem-prop-opaque-refl", refl_fmt, false);
-        let prop_alpha_main_pipeline = make_prop_pipeline("gaem-prop-alpha-main", format, true);
-        let prop_alpha_refl_pipeline = make_prop_pipeline("gaem-prop-alpha-refl", refl_fmt, true);
-        let bb_cutout_main_pipeline = make_bb_pipeline("gaem-bb-cutout-main", format, true);
-        let bb_cutout_refl_pipeline = make_bb_pipeline("gaem-bb-cutout-refl", refl_fmt, true);
-        let bb_blend_main_pipeline = make_bb_pipeline("gaem-bb-blend-main", format, false);
-        let bb_blend_refl_pipeline = make_bb_pipeline("gaem-bb-blend-refl", refl_fmt, false);
-        let glow_main_pipeline = make_glow_pipeline("gaem-glow-main", format);
-        let glow_refl_pipeline = make_glow_pipeline("gaem-glow-refl", refl_fmt);
+        let world_main_pipeline =
+            make_world_pipeline("gaem-world-main", hdr_format, wgpu::FrontFace::Ccw);
+        let world_refl_pipeline =
+            make_world_pipeline("gaem-world-refl", hdr_format, wgpu::FrontFace::Cw);
+        let prop_opaque_main_pipeline = make_prop_pipeline(
+            "gaem-prop-opaque-main",
+            hdr_format,
+            false,
+            wgpu::FrontFace::Ccw,
+            false,
+        );
+        let prop_opaque_refl_pipeline = make_prop_pipeline(
+            "gaem-prop-opaque-refl",
+            hdr_format,
+            false,
+            wgpu::FrontFace::Cw,
+            false,
+        );
+        let prop_alpha_main_pipeline = make_prop_pipeline(
+            "gaem-prop-alpha-main",
+            hdr_format,
+            true,
+            wgpu::FrontFace::Ccw,
+            true,
+        );
+        let prop_alpha_refl_pipeline = make_prop_pipeline(
+            "gaem-prop-alpha-refl",
+            hdr_format,
+            true,
+            wgpu::FrontFace::Cw,
+            false,
+        );
+        let bb_cutout_main_pipeline =
+            make_bb_pipeline("gaem-bb-cutout-main", hdr_format, true, false);
+        let bb_cutout_refl_pipeline =
+            make_bb_pipeline("gaem-bb-cutout-refl", hdr_format, true, false);
+        let bb_blend_main_pipeline =
+            make_bb_pipeline("gaem-bb-blend-main", hdr_format, false, true);
+        let bb_blend_refl_pipeline =
+            make_bb_pipeline("gaem-bb-blend-refl", hdr_format, false, false);
+        let glow_main_pipeline = make_glow_pipeline("gaem-glow-main", hdr_format, true);
+        let glow_refl_pipeline = make_glow_pipeline("gaem-glow-refl", hdr_format, false);
 
         let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("gaem-water-3d-pipeline"),
@@ -1191,8 +1431,8 @@ impl Renderer {
                 module: &water_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    format: hdr_format,
+                    blend: Some(hdr_alpha_blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1207,6 +1447,78 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
+
+        let make_fullscreen_pipeline = |label: &str,
+                                        layout: &wgpu::PipelineLayout,
+                                        module: &wgpu::ShaderModule,
+                                        fs_entry: &str,
+                                        target_fmt: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let bloom_extract_pipeline = make_fullscreen_pipeline(
+            "gaem-bloom-extract-pipeline",
+            &single_tex_pl_layout,
+            &bloom_extract_shader,
+            "fs_extract",
+            hdr_format,
+        );
+        let dof_blur_pipeline = make_fullscreen_pipeline(
+            "gaem-dof-blur-pipeline",
+            &single_tex_pl_layout,
+            &bloom_extract_shader,
+            "fs_dof_blur",
+            hdr_format,
+        );
+        let kawase_down_pipeline = make_fullscreen_pipeline(
+            "gaem-kawase-down-pipeline",
+            &dual_tex_pl_layout,
+            &kawase_shader,
+            "fs_down",
+            hdr_format,
+        );
+        let kawase_up_pipeline = make_fullscreen_pipeline(
+            "gaem-kawase-up-pipeline",
+            &dual_tex_pl_layout,
+            &kawase_shader,
+            "fs_up",
+            hdr_format,
+        );
+        let composite_pipeline = make_fullscreen_pipeline(
+            "gaem-composite-pipeline",
+            &composite_pl_layout,
+            &composite_shader,
+            "fs_main",
+            format,
+        );
 
         let hud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("gaem-hud-2d-pipeline"),
@@ -1242,10 +1554,16 @@ impl Renderer {
             &device,
             w,
             h,
+            hdr_format,
+            hdr_scale,
+            inv_hdr_scale,
             &atlas_view,
             &nearest_sampler,
             &linear_sampler,
+            &uniform_bgl,
+            &single_tex_bgl,
             &dual_tex_bgl,
+            &composite_tex_bgl,
         );
 
         // Pre-build static 3D procedural prop meshes once at boot
@@ -1384,6 +1702,10 @@ impl Renderer {
             queue,
             config,
             surface_is_srgb,
+            hdr_format,
+            hdr_scale,
+            inv_hdr_scale,
+            dof_enabled: true,
             minimized: false,
             quad_vb,
             quad_ib,
@@ -1391,12 +1713,17 @@ impl Renderer {
             atlas_view,
             nearest_sampler,
             linear_sampler,
+            uniform_bgl,
+            single_tex_bgl,
             dual_tex_bgl,
+            composite_tex_bgl,
             atlas_bg,
             main_scene_uni_buf,
             main_scene_uni_bg,
             refl_scene_uni_buf,
             refl_scene_uni_bg,
+            composite_uni_buf,
+            composite_uni_bg,
             hud_uni_buf,
             hud_uni_bg,
             world_main_pipeline,
@@ -1406,13 +1733,18 @@ impl Renderer {
             bb_cutout_main_pipeline,
             bb_blend_main_pipeline,
             glow_main_pipeline,
-            hud_pipeline,
             world_refl_pipeline,
             prop_opaque_refl_pipeline,
             prop_alpha_refl_pipeline,
             bb_cutout_refl_pipeline,
             bb_blend_refl_pipeline,
             glow_refl_pipeline,
+            bloom_extract_pipeline,
+            dof_blur_pipeline,
+            kawase_down_pipeline,
+            kawase_up_pipeline,
+            composite_pipeline,
+            hud_pipeline,
             targets,
             dungeon_cpu: CpuMesh::with_capacity(4096, 6144),
             dungeon_vb,
@@ -1452,6 +1784,7 @@ impl Renderer {
             dome_insts: Vec::with_capacity(16),
             ice_cube_insts: Vec::with_capacity(16),
             water_tiles: Vec::with_capacity(256),
+            has_visible_water: false,
             bb_cutout: Vec::with_capacity(512),
             bb_blend: Vec::with_capacity(2048),
             glow_insts: Vec::with_capacity(256),
@@ -1481,6 +1814,12 @@ impl Renderer {
     /// Current virtual-HUD resolution `(width, height)`.
     pub fn virtual_size(&self) -> (u32, u32) {
         (self.targets.virt_w, self.targets.virt_h)
+    }
+
+    /// Enable or disable the subtle tilt-shift diorama depth of field in the native-res composite pass
+    /// (default: `true`; persisted by the web toolbar).
+    pub fn set_dof_enabled(&mut self, enabled: bool) {
+        self.dof_enabled = enabled;
     }
 
     /// Set platform safe-area insets `(top, right, bottom, left)` in physical swapchain pixels
@@ -1534,10 +1873,16 @@ impl Renderer {
                 &self.device,
                 width,
                 height,
+                self.hdr_format,
+                self.hdr_scale,
+                self.inv_hdr_scale,
                 &self.atlas_view,
                 &self.nearest_sampler,
                 &self.linear_sampler,
+                &self.uniform_bgl,
+                &self.single_tex_bgl,
                 &self.dual_tex_bgl,
+                &self.composite_tex_bgl,
             );
         }
     }
@@ -1582,12 +1927,25 @@ impl Renderer {
         let aspect = swap_w / swap_h;
         let virt_w = self.targets.virt_w as f32;
         let virt_h = self.targets.virt_h as f32;
+        let hdr_w = self.targets.hdr_w as f32;
+        let hdr_h = self.targets.hdr_h as f32;
 
-        // 1. Update smooth floating-point 3D camera (ZERO low-res pixel staircasing!)
-        let (cam_pos, main_vp, refl_vp, focus_xz) =
-            self.update_camera_3d(snap, local_player_id, clamped_dt, aspect);
-        self.last_view_proj = main_vp;
-        self.last_inv_view_proj = main_vp.inverse();
+        // 1. Smooth t3ssel8r sub-pixel stabilized 3D camera:
+        //    - `snapped_main_vp` snaps 3D projection to the low-res HDR texel grid (zero geometry/pixel shimmer!)
+        //    - `subpixel_uv` shifts the native-res composite smoothly at 60/120fps (zero staircasing!)
+        //    - `smooth_main_vp` stays unsnapped for native-res HUD projection & mouse raycasting!
+        let (
+            cam_pos,
+            cam_fwd,
+            snapped_main_vp,
+            smooth_main_vp,
+            snapped_refl_vp,
+            subpixel_uv,
+            focus_depth,
+            focus_xz,
+        ) = self.update_camera_3d(snap, local_player_id, clamped_dt, aspect, hdr_w, hdr_h);
+        self.last_view_proj = smooth_main_vp;
+        self.last_inv_view_proj = smooth_main_vp.inverse();
 
         // Update 3D particles & rolling boulder spin
         self.particles.update(snap, focus_xz, clamped_dt);
@@ -1615,6 +1973,7 @@ impl Renderer {
             batch.insts.clear();
         }
         self.water_tiles.clear();
+        self.has_visible_water = false;
         self.bb_cutout.clear();
         self.bb_blend.clear();
         self.glow_insts.clear();
@@ -1622,16 +1981,91 @@ impl Renderer {
 
         self.build_scene_3d(snap, local_player_id, focus_xz, virt_w, virt_h, t, clamped_dt);
 
-        let (mut main_scene_uni, mut refl_scene_uni) =
-            self.build_scene_uniforms(snap, cam_pos, focus_xz, main_vp, refl_vp, t, clamped_dt);
-        main_scene_uni.ambient_srgb[3] = if self.surface_is_srgb { 1.0 } else { 0.0 };
-        refl_scene_uni.ambient_srgb[3] = 0.0; // refl_tex is Rgba8Unorm
+        // Gate Pass-1 reflection strictly on at least one `TileKind::Water` tile in visible frustum:
+        // when no water is visible, zero `refl_strength` on ice/oil overlays so stale reflection data is never sampled!
+        if !self.has_visible_water {
+            for wt in &mut self.water_tiles {
+                wt.state[3] = 0.0;
+            }
+        }
+
+        // Back-to-front depth sort for translucent 3D props & layered translucent billboards/particles!
+        let depth_of = |p: [f32; 3]| -> f32 {
+            (p[0] - cam_pos.x) * cam_fwd.x
+                + (p[1] - cam_pos.y) * cam_fwd.y
+                + (p[2] - cam_pos.z) * cam_fwd.z
+        };
+        let sort_props_b2f = |list: &mut Vec<PropInstance>| {
+            if list.len() > 1 {
+                list.sort_unstable_by(|a, b| {
+                    let da = depth_of([a.pos_scale[0], a.pos_scale[1], a.pos_scale[2]]);
+                    let db = depth_of([b.pos_scale[0], b.pos_scale[1], b.pos_scale[2]]);
+                    db.total_cmp(&da)
+                });
+            }
+        };
+        sort_props_b2f(&mut self.prism_insts);
+        sort_props_b2f(&mut self.pillar_alpha_insts);
+        sort_props_b2f(&mut self.ice_cube_insts);
+        sort_props_b2f(&mut self.dome_insts);
+        if self.bb_blend.len() > 1 {
+            let bb_layer = |b: &BillboardInstance| -> u8 {
+                let flags = (b.size_flip[3] + 0.5) as u32;
+                if (flags & 16) != 0 {
+                    0 // ground contact shadows first
+                } else if (flags & 4) != 0 && b.pos_rot[1] <= 0.08 {
+                    1 // flat ground decals & rings second
+                } else {
+                    2 // upright flames, raised 3D beams & 3D particles sorted back-to-front
+                }
+            };
+            self.bb_blend.sort_unstable_by(|a, b| {
+                let la = bb_layer(a);
+                let lb = bb_layer(b);
+                la.cmp(&lb).then_with(|| {
+                    let da = depth_of([a.pos_rot[0], a.pos_rot[1], a.pos_rot[2]]);
+                    let db = depth_of([b.pos_rot[0], b.pos_rot[1], b.pos_rot[2]]);
+                    db.total_cmp(&da)
+                })
+            });
+        }
+
+        let (main_scene_uni, refl_scene_uni) = self.build_scene_uniforms(
+            snap,
+            cam_pos,
+            cam_fwd,
+            focus_xz,
+            snapped_main_vp,
+            snapped_refl_vp,
+            t,
+            clamped_dt,
+        );
 
         // 5. Upload uniforms & instance buffers
         self.queue
             .write_buffer(&self.main_scene_uni_buf, 0, bytemuck::bytes_of(&main_scene_uni));
         self.queue
             .write_buffer(&self.refl_scene_uni_buf, 0, bytemuck::bytes_of(&refl_scene_uni));
+        let sharp_band = if aspect < 0.8 { 0.105 } else { 0.085 };
+        self.queue.write_buffer(
+            &self.composite_uni_buf,
+            0,
+            bytemuck::bytes_of(&CompositeUniform {
+                subpixel_hdr_size: [subpixel_uv.x, subpixel_uv.y, hdr_w, hdr_h],
+                hdr_bloom_dof: [
+                    self.inv_hdr_scale,
+                    0.34,
+                    focus_depth,
+                    if self.dof_enabled { 1.0 } else { 0.0 },
+                ],
+                surface_params: [
+                    if self.surface_is_srgb { 1.0 } else { 0.0 },
+                    0.68,
+                    sharp_band,
+                    0.0,
+                ],
+            }),
+        );
         self.queue.write_buffer(
             &self.hud_uni_buf,
             0,
@@ -1698,8 +2132,8 @@ impl Renderer {
                 label: Some("gaem-3d-frame-encoder"),
             });
 
-        // PASS 1: Half-resolution 3D Planar Reflection Pass (skipped completely if no water!)
-        if n_water > 0 {
+        // PASS 1: Half-resolution 3D Planar Reflection Pass (strictly gated on visible `TileKind::Water`!)
+        if self.has_visible_water {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("gaem-pass-3d-reflection"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1722,7 +2156,6 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            // Mirrored static dungeon walls
             if self.dungeon_index_count > 0 {
                 rpass.set_pipeline(&self.world_refl_pipeline);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
@@ -1732,7 +2165,6 @@ impl Renderer {
                 rpass.draw_indexed(0..self.dungeon_index_count, 0, 0..1);
             }
 
-            // Mirrored opaque 3D props + True 3D Wizards, Hats, Mobs & Reliquary Lich Boss!
             rpass.set_pipeline(&self.prop_opaque_refl_pipeline);
             rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
             rpass.set_bind_group(1, &self.atlas_bg, &[]);
@@ -1744,7 +2176,6 @@ impl Renderer {
                 draw_instanced_mesh(&mut rpass, &batch.mesh, &batch.buf.buffer, batch.uploaded);
             }
 
-            // Mirrored upright HD-2D wizards, enemies & projectiles
             if n_bb_cutout > 0 {
                 rpass.set_pipeline(&self.bb_cutout_refl_pipeline);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
@@ -1755,18 +2186,16 @@ impl Renderer {
                 rpass.draw_indexed(0..6, 0, 0..n_bb_cutout);
             }
 
-            // Mirrored translucent 3D prisms, ice walls, domes & ice cubes
             if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 {
                 rpass.set_pipeline(&self.prop_alpha_refl_pipeline);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
                 rpass.set_bind_group(1, &self.atlas_bg, &[]);
                 draw_instanced_mesh(&mut rpass, &self.mesh_prism, &self.inst_prism_buf.buffer, n_prism);
                 draw_instanced_mesh(&mut rpass, &self.mesh_pillar, &self.inst_pillar_alpha_buf.buffer, n_pillar_al);
-                draw_instanced_mesh(&mut rpass, &self.mesh_dome, &self.inst_dome_buf.buffer, n_dome);
                 draw_instanced_mesh(&mut rpass, &self.mesh_ice_cube, &self.inst_ice_cube_buf.buffer, n_ice_cube);
+                draw_instanced_mesh(&mut rpass, &self.mesh_dome, &self.inst_dome_buf.buffer, n_dome);
             }
 
-            // Mirrored beams, flames & particles
             if n_bb_blend > 0 {
                 rpass.set_pipeline(&self.bb_blend_refl_pipeline);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
@@ -1777,7 +2206,6 @@ impl Renderer {
                 rpass.draw_indexed(0..6, 0, 0..n_bb_blend);
             }
 
-            // Mirrored additive volumetric halos (makes torches & magic bloom vividly in water!)
             if n_glow > 0 {
                 rpass.set_pipeline(&self.glow_refl_pipeline);
                 rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
@@ -1788,27 +2216,18 @@ impl Renderer {
             }
         }
 
-        // PASS 2: Native-Resolution True 3D HD-2D Scene directly on Swapchain with Depth32Float!
+        // PASS 2: Offscreen Low-Res Linear HDR 3D Scene (t3ssel8r texel-density unified, depth in `.a`!)
         {
-            let clear_col = if self.surface_is_srgb {
-                wgpu::Color {
-                    r: 0.0033,
-                    g: 0.0027,
-                    b: 0.0075,
-                    a: 1.0,
-                }
-            } else {
-                wgpu::Color {
-                    r: 0.043,
-                    g: 0.035,
-                    b: 0.082,
-                    a: 1.0,
-                }
+            let clear_col = wgpu::Color {
+                r: 0.0032 * self.hdr_scale as f64,
+                g: 0.0022 * self.hdr_scale as f64,
+                b: 0.0082 * self.hdr_scale as f64,
+                a: 1.0, // far linear depth = 1.0 for void background
             };
             let mut mpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("gaem-pass-3d-main"),
+                label: Some("gaem-pass-3d-hdr-main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &swap_view,
+                    view: &self.targets.hdr_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_col),
@@ -1816,7 +2235,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.targets.swap_depth_view,
+                    view: &self.targets.hdr_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,
@@ -1827,7 +2246,7 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            // 2a. Cached 3D Dungeon Geometry (floors, extruded brick walls, chasms, water curbs)
+            // 2a. Cached 3D Dungeon Geometry (opaque, writes linear_depth to `.a`)
             if self.dungeon_index_count > 0 {
                 mpass.set_pipeline(&self.world_main_pipeline);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
@@ -1849,7 +2268,7 @@ impl Renderer {
                 draw_instanced_mesh(&mut mpass, &batch.mesh, &batch.buf.buffer, batch.uploaded);
             }
 
-            // 2c. Planar-Reflected 3D Water, Frozen Ice, Oil & Electrified Surfaces
+            // 2c. Planar-Reflected 3D Water, Frozen Ice, Oil & Electrified Surfaces (preserves opaque `.a`!)
             if n_water > 0 {
                 mpass.set_pipeline(&self.water_pipeline);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
@@ -1860,7 +2279,7 @@ impl Renderer {
                 mpass.draw_indexed(0..6, 0, 0..n_water);
             }
 
-            // 2d. Cutout HD-2D Upright Billboards (depth-writing wizards, hats, enemies, Lich, pickups, projectiles)
+            // 2d. Cutout Billboards (projectiles, bone piles, relic pickups, altars; writes linear_depth to `.a`)
             if n_bb_cutout > 0 {
                 mpass.set_pipeline(&self.bb_cutout_main_pipeline);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
@@ -1871,18 +2290,18 @@ impl Renderer {
                 mpass.draw_indexed(0..6, 0, 0..n_bb_cutout);
             }
 
-            // 2e. Translucent 3D Props (hovering glass prisms, ice walls, shield domes, molten bells, self-frozen ice cubes)
+            // 2e. Sorted Translucent 3D Props (prisms, ice walls, ice cubes, enclosing shield domes; preserves `.a`!)
             if n_prism > 0 || n_pillar_al > 0 || n_dome > 0 || n_ice_cube > 0 {
                 mpass.set_pipeline(&self.prop_alpha_main_pipeline);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
                 mpass.set_bind_group(1, &self.atlas_bg, &[]);
                 draw_instanced_mesh(&mut mpass, &self.mesh_prism, &self.inst_prism_buf.buffer, n_prism);
                 draw_instanced_mesh(&mut mpass, &self.mesh_pillar, &self.inst_pillar_alpha_buf.buffer, n_pillar_al);
-                draw_instanced_mesh(&mut mpass, &self.mesh_dome, &self.inst_dome_buf.buffer, n_dome);
                 draw_instanced_mesh(&mut mpass, &self.mesh_ice_cube, &self.inst_ice_cube_buf.buffer, n_ice_cube);
+                draw_instanced_mesh(&mut mpass, &self.mesh_dome, &self.inst_dome_buf.buffer, n_dome);
             }
 
-            // 2f. Translucent 3D Decals, Shadows, Torch Flames, Raised 3D Beams, Singularities & 3D Particles
+            // 2f. Layered Back-to-Front Translucent Shadows, Decals, Torch Flames, Raised Beams & Particles!
             if n_bb_blend > 0 {
                 mpass.set_pipeline(&self.bb_blend_main_pipeline);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
@@ -1893,7 +2312,7 @@ impl Renderer {
                 mpass.draw_indexed(0..6, 0, 0..n_bb_blend);
             }
 
-            // 2g. Analytic Additive Volumetric Light Halos & Ground Bloom Pools!
+            // 2g. Analytic Additive Linear HDR Volumetric Light Halos & Ground Bloom Pools (preserves `.a`!)
             if n_glow > 0 {
                 mpass.set_pipeline(&self.glow_main_pipeline);
                 mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
@@ -1904,7 +2323,101 @@ impl Renderer {
             }
         }
 
-        // PASS 3: Crisp 2D Unlit Screen-Space Pixel HUD Overlay (ZERO CRT scanlines!)
+        // PASS 3: Dual-Filter Kawase HDR Bloom (4-level downsample + 4-level tent upsample) + Optional DOF Blur
+        {
+            let run_fs = |enc: &mut wgpu::CommandEncoder,
+                          label: &str,
+                          view: &wgpu::TextureView,
+                          pipeline: &wgpu::RenderPipeline,
+                          uni_bg: &wgpu::BindGroup,
+                          tex_bg: &wgpu::BindGroup| {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, uni_bg, &[]);
+                pass.set_bind_group(1, tex_bg, &[]);
+                pass.draw(0..3, 0..1);
+            };
+
+            // 3a. Bright-pass extract + first Kawase downsample (`hdr -> down[0]`)
+            run_fs(
+                &mut encoder,
+                "gaem-pass-bloom-extract",
+                &self.targets.bloom_down_view[0],
+                &self.bloom_extract_pipeline,
+                &self.targets.extract_uni_bg,
+                &self.targets.hdr_single_bg,
+            );
+            // 3b. 3 Kawase downsamples (`down[0] -> down[1] -> down[2] -> down[3]`)
+            for i in 0..3 {
+                run_fs(
+                    &mut encoder,
+                    "gaem-pass-kawase-down",
+                    &self.targets.bloom_down_view[i + 1],
+                    &self.kawase_down_pipeline,
+                    &self.targets.down_uni_bg[i],
+                    &self.targets.down_tex_bg[i],
+                );
+            }
+            // 3c. 4 Kawase tent upsamples (`down[3] -> up[0] -> up[1] -> up[2] -> up[3]`)
+            for i in 0..4 {
+                run_fs(
+                    &mut encoder,
+                    "gaem-pass-kawase-up",
+                    &self.targets.bloom_up_view[i],
+                    &self.kawase_up_pipeline,
+                    &self.targets.up_uni_bg[i],
+                    &self.targets.up_tex_bg[i],
+                );
+            }
+            // 3d. Subtle Tilt-Shift DOF blur pass (`hdr -> dof_blur`, skipped cleanly when DOF disabled!)
+            if self.dof_enabled {
+                run_fs(
+                    &mut encoder,
+                    "gaem-pass-dof-blur",
+                    &self.targets.dof_blur_view,
+                    &self.dof_blur_pipeline,
+                    &self.targets.dof_uni_bg,
+                    &self.targets.hdr_single_bg,
+                );
+            }
+        }
+
+        // PASS 4: Native-Resolution Composite Pass (t3ssel8r sub-pixel crisp upscale + DOF + Bloom + Khronos PBR Neutral!)
+        {
+            let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gaem-pass-composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &swap_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            cpass.set_pipeline(&self.composite_pipeline);
+            cpass.set_bind_group(0, &self.composite_uni_bg, &[]);
+            cpass.set_bind_group(1, &self.targets.composite_tex_bg, &[]);
+            cpass.draw(0..3, 0..1);
+        }
+
+        // PASS 5: Crisp Native-Resolution 2D Unlit Pixel HUD & Fog-of-War Minimap (AFTER composite!)
         if n_hud > 0 {
             let mut hpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("gaem-pass-2d-hud"),
@@ -1934,20 +2447,23 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_camera_3d(
         &mut self,
         snap: &WorldSnapshot,
         local_player_id: Option<PlayerId>,
         dt: f32,
         aspect: f32,
-    ) -> (Vec3, Mat4, Mat4, Vec2) {
+        hdr_w: f32,
+        hdr_h: f32,
+    ) -> (Vec3, Vec3, Mat4, Mat4, Mat4, Vec2, f32, Vec2) {
         let focus_player = local_player_id
             .and_then(|pid| snap.players.iter().find(|p| p.id == pid))
             .or_else(|| snap.players.iter().find(|p| p.alive))
             .or_else(|| snap.players.first());
 
         let look_ahead_tiles = if aspect < 0.72 { 0.35 } else { 0.65 };
-        let target = if let Some(p) = focus_player {
+        let (target, wizard_world_xz) = if let Some(p) = focus_player {
             let raw_aim = Vec2::new(p.aim_x, p.aim_y).normalize_or_zero();
             if !self.camera_initialized {
                 self.smooth_aim = raw_aim;
@@ -1955,22 +2471,25 @@ impl Renderer {
                 let aim_alpha = 1.0 - (-6.0 * dt).exp();
                 self.smooth_aim = self.smooth_aim.lerp(raw_aim, aim_alpha);
             }
-            Vec2::new(p.x, p.y) + self.smooth_aim * look_ahead_tiles
+            let wiz_xz = Vec2::new(p.x, p.y);
+            (wiz_xz + self.smooth_aim * look_ahead_tiles, wiz_xz)
         } else if let Some(room) = snap
             .map
             .rooms
             .iter()
             .find(|r| r.id == snap.map.active_room_id)
         {
-            Vec2::new(
+            let c = Vec2::new(
                 room.x as f32 + room.w as f32 * 0.5,
                 room.y as f32 + room.h as f32 * 0.5,
-            )
+            );
+            (c, c)
         } else {
-            Vec2::new(
+            let c = Vec2::new(
                 snap.map.width as f32 * 0.5,
                 snap.map.height as f32 * 0.5,
-            )
+            );
+            (c, c)
         };
 
         if !self.camera_initialized {
@@ -1985,25 +2504,63 @@ impl Renderer {
         let portrait_t = ((1.0 - aspect) / 0.45).clamp(0.0, 1.0);
         let cam_h = 10.4 + portrait_t * 2.2;
         let cam_z = 8.9 + portrait_t * 1.9;
+        let fov_y = 38.0_f32.to_radians();
+        let safe_aspect = aspect.max(0.25);
 
         let shake = self.particles.shake_offset_3d(self.local_time);
-        let look_at = Vec3::new(self.camera_focus.x, 0.35, self.camera_focus.y) + shake * 0.35;
-        let cam_pos = Vec3::new(
+        let smooth_look_at = Vec3::new(self.camera_focus.x, 0.35, self.camera_focus.y) + shake * 0.35;
+        let smooth_cam_pos = Vec3::new(
             self.camera_focus.x,
             cam_h,
             self.camera_focus.y + cam_z,
         ) + shake;
 
-        let view = Mat4::look_at_rh(cam_pos, look_at, Vec3::Y);
-        let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect.max(0.25), 0.5, 80.0);
-        let main_vp = proj * view;
+        let cam_fwd = (smooth_look_at - smooth_cam_pos).normalize();
+        let cam_up = Vec3::X.cross(cam_fwd).normalize();
+        let focal_dist = (smooth_look_at - smooth_cam_pos).length();
+        let world_h = 2.0 * focal_dist * (fov_y * 0.5).tan();
+
+        // t3ssel8r sub-pixel texel grid snapping: snap 3D camera XZ onto the low-res HDR texel lattice
+        // and pass the exact fractional sub-pixel remainder (`[-0.5, +0.5]` texels) to native composite!
+        let step_x = (world_h * safe_aspect) / hdr_w.max(1.0);
+        let step_z = world_h / (hdr_h.max(1.0) * cam_up.z.abs().max(0.15));
+        let raw_x = smooth_look_at.x;
+        let raw_z = smooth_look_at.z;
+        let snapped_x = (raw_x / step_x).round() * step_x;
+        let snapped_z = (raw_z / step_z).round() * step_z;
+        let dx = snapped_x - raw_x;
+        let dz = snapped_z - raw_z;
+        let subpixel_uv = Vec2::new(
+            ((raw_x - snapped_x) / step_x) / hdr_w.max(1.0),
+            ((raw_z - snapped_z) / step_z) / hdr_h.max(1.0),
+        );
+
+        let snapped_look_at = smooth_look_at + Vec3::new(dx, 0.0, dz);
+        let snapped_cam_pos = smooth_cam_pos + Vec3::new(dx, 0.0, dz);
+
+        let proj = Mat4::perspective_rh(fov_y, safe_aspect, 0.5, 80.0);
+        let smooth_main_vp = proj * Mat4::look_at_rh(smooth_cam_pos, smooth_look_at, Vec3::Y);
+        let snapped_main_vp = proj * Mat4::look_at_rh(snapped_cam_pos, snapped_look_at, Vec3::Y);
 
         // Exact planar reflection matrix mirroring across `Y = WATER_Y`
         let mirror = Mat4::from_translation(Vec3::new(0.0, 2.0 * WATER_Y, 0.0))
             * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
-        let refl_vp = main_vp * mirror;
+        let snapped_refl_vp = snapped_main_vp * mirror;
 
-        (cam_pos, main_vp, refl_vp, self.camera_focus)
+        // Wizard's normalized linear camera depth for tilt-shift DOF focus plane!
+        let wizard_world = Vec3::new(wizard_world_xz.x, 0.45, wizard_world_xz.y);
+        let focus_depth = ((wizard_world - snapped_cam_pos).dot(cam_fwd) / 42.0).clamp(0.05, 0.95);
+
+        (
+            snapped_cam_pos,
+            cam_fwd,
+            snapped_main_vp,
+            smooth_main_vp,
+            snapped_refl_vp,
+            subpixel_uv,
+            focus_depth,
+            self.camera_focus,
+        )
     }
 
     fn update_boulder_spins(&mut self, snap: &WorldSnapshot, dt: f32) {
@@ -2192,6 +2749,7 @@ impl Renderer {
                     let cz = fz + 0.5;
 
                     if tile == TileKind::Water {
+                        self.has_visible_water = true;
                         let (mode, elec, oil, refl_str) = match overlay {
                             TileOverlayKind::Ice => (2.0, 0.0, 0.0, 0.85),
                             TileOverlayKind::Electrified => (0.0, 1.0, 0.0, 0.90),
@@ -4372,13 +4930,15 @@ impl Renderer {
         }
     }
 
-    /// Collect up to 12 dynamic 3D point lights (max 4 shadow-casting) & 24 XZ occluders
-    /// for both main and planar-reflection `Scene3DUniform`s, smoothly blending per-chamber atmospheric mood!
+    /// Collect up to 12 dynamic 3D point lights (linear RGB + smooth cap fade-in, max 4 shadow-casting)
+    /// & 24 XZ occluders for both main HDR and planar-reflection `Scene3DUniform`s, smoothly blending
+    /// per-chamber atmospheric mood!
     #[allow(clippy::too_many_arguments)]
     fn build_scene_uniforms(
         &mut self,
         snap: &WorldSnapshot,
         cam_pos: Vec3,
+        cam_fwd: Vec3,
         focus_xz: Vec2,
         main_vp: Mat4,
         refl_vp: Mat4,
@@ -4393,21 +4953,28 @@ impl Renderer {
                               z: f32,
                               radius: f32,
                               intensity: f32,
-                              color: [f32; 3],
+                              color_srgb: [f32; 3],
                               casts_shadows: bool,
                               priority_bias: f32| {
             let d = Vec2::new(x, z).distance(focus_xz);
-            if d > radius + 16.0 {
+            let max_d = radius + 16.0;
+            if d >= max_d {
                 return;
             }
+            // Smooth continuous distance fade near culling boundary (prevents pop-in on camera pan)
+            let edge_t = ((max_d - d) / 3.5).clamp(0.0, 1.0);
+            let dist_fade = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+            // Convert sRGB jewel light color to linear radiance (calibrated for Khronos PBR Neutral)
+            let lin = srgb_to_linear_rgb(color_srgb);
+            let lin_gain = intensity * 1.65 * dist_fade;
             light_candidates.push((
                 d + priority_bias,
                 GpuLight3D {
                     pos_radius: [x, y, z, radius],
                     color_kind: [
-                        color[0] * intensity,
-                        color[1] * intensity,
-                        color[2] * intensity,
+                        lin[0] * lin_gain,
+                        lin[1] * lin_gain,
+                        lin[2] * lin_gain,
                         if casts_shadows { 1.0 } else { 0.0 },
                     ],
                 },
@@ -4548,8 +5115,14 @@ impl Renderer {
             color_kind: [0.0; 4],
         }; MAX_LIGHTS];
         let light_count = self.light_candidates.len().min(MAX_LIGHTS);
+        // Smooth fade-in/out near the 12-light cutoff so torches & spells NEVER abruptly pop!
+        let cutoff_score = self.light_candidates.get(MAX_LIGHTS).map(|c| c.0);
         let mut shadow_casters = 0usize;
-        for (i, &(_, mut l)) in self.light_candidates.iter().take(light_count).enumerate() {
+        for (i, &(score, mut l)) in self.light_candidates.iter().take(light_count).enumerate() {
+            let cap_fade = compute_light_cap_fade(score, cutoff_score);
+            l.color_kind[0] *= cap_fade;
+            l.color_kind[1] *= cap_fade;
+            l.color_kind[2] *= cap_fade;
             if l.color_kind[3] > 0.5 {
                 if shadow_casters < MAX_SHADOW_LIGHTS {
                     shadow_casters += 1;
@@ -4600,20 +5173,27 @@ impl Renderer {
             occluders[i] = seg;
         }
 
-        // Smooth per-chamber atmospheric color mood!
+        // Smooth per-chamber atmospheric color mood (converted to calibrated linear ambient!)
         let target_ambient = room_ambient_mood(snap);
         let amb_alpha = 1.0 - (-3.0 * dt).exp();
         self.current_ambient = self.current_ambient.lerp(target_ambient, amb_alpha);
+        let amb_lin = srgb_to_linear_rgb([
+            self.current_ambient.x,
+            self.current_ambient.y,
+            self.current_ambient.z,
+        ]);
+        let ambient_hdr = [
+            amb_lin[0] * 3.8 + 0.045,
+            amb_lin[1] * 3.8 + 0.040,
+            amb_lin[2] * 3.8 + 0.065,
+            self.hdr_scale,
+        ];
 
         let main_uni = Scene3DUniform {
             view_proj: main_vp.to_cols_array_2d(),
             camera_pos_time: [cam_pos.x, cam_pos.y, cam_pos.z, t],
-            ambient_srgb: [
-                self.current_ambient.x,
-                self.current_ambient.y,
-                self.current_ambient.z,
-                0.0,
-            ],
+            ambient_hdr,
+            cam_fwd_inv_hdr: [cam_fwd.x, cam_fwd.y, cam_fwd.z, self.inv_hdr_scale],
             counts_flags: [
                 light_count as f32,
                 occ_count as f32,
@@ -4626,7 +5206,7 @@ impl Renderer {
 
         let mut refl_uni = main_uni;
         refl_uni.view_proj = refl_vp.to_cols_array_2d();
-        refl_uni.counts_flags[3] = 1.0; // clip geometry below water surface in reflection pass
+        refl_uni.counts_flags[3] = 1.0; // clip geometry below water surface & output coverage in `.a`
 
         (main_uni, refl_uni)
     }
@@ -4659,20 +5239,57 @@ pub fn compute_virtual_size(width: u32, height: u32) -> (u32, u32) {
     (vw, vh)
 }
 
+/// Low internal 3D HDR resolution (t3ssel8r texel-density unification):
+/// targets `~320–400px` vertical height scaled by aspect ratio (`640×360` at 16:9, `640×296` on
+/// iPhone landscape, `184×400` on iPhone portrait), strictly within `240..=480` vertical height
+/// (when swapchain permits) and clamped safely to swapchain dimensions.
+pub fn compute_hdr_size(swap_w: u32, swap_h: u32) -> (u32, u32) {
+    let sw = swap_w.max(1);
+    let sh = swap_h.max(1);
+    let aspect = sw as f32 / sh as f32;
+    let (raw_w, raw_h) = if aspect >= 1.0 {
+        let mut h = 360.0_f32;
+        let mut w = (h * aspect).round();
+        if w > 640.0 {
+            w = 640.0;
+            h = (w / aspect).clamp(240.0, 480.0);
+        }
+        (w, h)
+    } else {
+        let h = 400.0_f32;
+        let w = (h * aspect).max(160.0);
+        (w, h)
+    };
+    let even = |v: f32| -> u32 { (((v / 2.0).round() as u32) * 2).max(2) };
+    let max_h = sh.min(480);
+    let min_h = sh.min(240);
+    let hdr_h = even(raw_h).clamp(min_h, max_h).max(1);
+    let hdr_w = even(raw_w).min(sw).max(1);
+    (hdr_w, hdr_h)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_render_targets(
     device: &wgpu::Device,
     swap_w: u32,
     swap_h: u32,
+    hdr_format: wgpu::TextureFormat,
+    hdr_scale: f32,
+    inv_hdr_scale: f32,
     atlas_view: &wgpu::TextureView,
     nearest_sampler: &wgpu::Sampler,
     linear_sampler: &wgpu::Sampler,
+    uniform_bgl: &wgpu::BindGroupLayout,
+    single_tex_bgl: &wgpu::BindGroupLayout,
     dual_tex_bgl: &wgpu::BindGroupLayout,
+    composite_tex_bgl: &wgpu::BindGroupLayout,
 ) -> RenderTargets {
     let sw = swap_w.max(1);
     let sh = swap_h.max(1);
     let (virt_w, virt_h) = compute_virtual_size(sw, sh);
-    let rw = (sw / 2).max(1);
-    let rh = (sh / 2).max(1);
+    let (hdr_w, hdr_h) = compute_hdr_size(sw, sh);
+    let rw = (hdr_w / 2).max(1);
+    let rh = (hdr_h / 2).max(1);
 
     let make_depth = |label: &str, w: u32, h: u32| {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -4693,24 +5310,88 @@ fn create_render_targets(
         (tex, view)
     };
 
-    let (swap_depth_tex, swap_depth_view) = make_depth("gaem-swap-depth", sw, sh);
-    let (refl_depth_tex, refl_depth_view) = make_depth("gaem-refl-depth", rw, rh);
+    let make_hdr_tex = |label: &str, w: u32, h: u32| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: hdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    };
 
-    let refl_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("gaem-refl-tex"),
-        size: wgpu::Extent3d {
-            width: rw,
-            height: rh,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let refl_view = refl_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let make_single_bg = |label: &str, view: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: single_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })
+    };
+
+    let make_dual_bg = |label: &str, v0: &wgpu::TextureView, v1: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: dual_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(v0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(v1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })
+    };
+
+    let make_uni_bg = |label: &str, bytes: &[u8]| {
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            }],
+        });
+        (buf, bg)
+    };
+
+    let (hdr_tex, hdr_view) = make_hdr_tex("gaem-hdr-scene", hdr_w, hdr_h);
+    let (hdr_depth_tex, hdr_depth_view) = make_depth("gaem-hdr-depth", hdr_w, hdr_h);
+    let (refl_tex, refl_view) = make_hdr_tex("gaem-refl-hdr", rw, rh);
+    let (refl_depth_tex, refl_depth_view) = make_depth("gaem-refl-depth", rw, rh);
 
     let water_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("gaem-water-tex-bg"),
@@ -4735,18 +5416,198 @@ fn create_render_targets(
         ],
     });
 
+    let hdr_single_bg = make_single_bg("gaem-hdr-single-bg", &hdr_view);
+
+    let extract_uni = PostUniform {
+        texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
+        params: [1.0, 0.35, 1.0, 0.0],
+    };
+    let (extract_uni_buf, extract_uni_bg) =
+        make_uni_bg("gaem-bloom-extract-uni", bytemuck::bytes_of(&extract_uni));
+
+    let dof_uni = PostUniform {
+        texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
+        params: [0.0, 0.0, 1.20, 0.0],
+    };
+    let (dof_uni_buf, dof_uni_bg) =
+        make_uni_bg("gaem-dof-blur-uni", bytemuck::bytes_of(&dof_uni));
+
+    let (dof_blur_tex, dof_blur_view) = make_hdr_tex("gaem-dof-blur", rw, rh);
+
+    // 4-level Kawase Downsample Pyramid: 1/2, 1/4, 1/8, 1/16
+    let d_dims = [
+        ((hdr_w / 2).max(1), (hdr_h / 2).max(1)),
+        ((hdr_w / 4).max(1), (hdr_h / 4).max(1)),
+        ((hdr_w / 8).max(1), (hdr_h / 8).max(1)),
+        ((hdr_w / 16).max(1), (hdr_h / 16).max(1)),
+    ];
+    let (bd0, bdv0) = make_hdr_tex("gaem-bloom-down-0", d_dims[0].0, d_dims[0].1);
+    let (bd1, bdv1) = make_hdr_tex("gaem-bloom-down-1", d_dims[1].0, d_dims[1].1);
+    let (bd2, bdv2) = make_hdr_tex("gaem-bloom-down-2", d_dims[2].0, d_dims[2].1);
+    let (bd3, bdv3) = make_hdr_tex("gaem-bloom-down-3", d_dims[3].0, d_dims[3].1);
+    let bloom_down_tex = [bd0, bd1, bd2, bd3];
+    let bloom_down_view = [bdv0, bdv1, bdv2, bdv3];
+
+    // 4-level Kawase Upsample Pyramid: 1/8 (+down2), 1/4 (+down1), 1/2 (+down0), 1/1 (final tent)
+    let (bu0, buv0) = make_hdr_tex("gaem-bloom-up-0", d_dims[2].0, d_dims[2].1);
+    let (bu1, buv1) = make_hdr_tex("gaem-bloom-up-1", d_dims[1].0, d_dims[1].1);
+    let (bu2, buv2) = make_hdr_tex("gaem-bloom-up-2", d_dims[0].0, d_dims[0].1);
+    let (bu3, buv3) = make_hdr_tex("gaem-bloom-up-3", hdr_w, hdr_h);
+    let bloom_up_tex = [bu0, bu1, bu2, bu3];
+    let bloom_up_view = [buv0, buv1, buv2, buv3];
+
+    let (du0, dubg0) = make_uni_bg(
+        "gaem-kawase-down-uni-0",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[0].0 as f32, 0.5 / d_dims[0].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let (du1, dubg1) = make_uni_bg(
+        "gaem-kawase-down-uni-1",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[1].0 as f32, 0.5 / d_dims[1].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let (du2, dubg2) = make_uni_bg(
+        "gaem-kawase-down-uni-2",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[2].0 as f32, 0.5 / d_dims[2].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let down_uni_buf = [du0, du1, du2];
+    let down_uni_bg = [dubg0, dubg1, dubg2];
+    let down_tex_bg = [
+        make_dual_bg("gaem-kawase-down-bg-0", &bloom_down_view[0], &bloom_down_view[0]),
+        make_dual_bg("gaem-kawase-down-bg-1", &bloom_down_view[1], &bloom_down_view[1]),
+        make_dual_bg("gaem-kawase-down-bg-2", &bloom_down_view[2], &bloom_down_view[2]),
+    ];
+
+    let (uu0, uubg0) = make_uni_bg(
+        "gaem-kawase-up-uni-0",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[3].0 as f32, 0.5 / d_dims[3].1 as f32, 1.0, 0.85],
+        }),
+    );
+    let (uu1, uubg1) = make_uni_bg(
+        "gaem-kawase-up-uni-1",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[2].0 as f32, 0.5 / d_dims[2].1 as f32, 1.0, 0.85],
+        }),
+    );
+    let (uu2, uubg2) = make_uni_bg(
+        "gaem-kawase-up-uni-2",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[1].0 as f32, 0.5 / d_dims[1].1 as f32, 1.0, 0.85],
+        }),
+    );
+    let (uu3, uubg3) = make_uni_bg(
+        "gaem-kawase-up-uni-3",
+        bytemuck::bytes_of(&KawaseUniform {
+            step_params: [0.5 / d_dims[0].0 as f32, 0.5 / d_dims[0].1 as f32, 1.0, 0.0],
+        }),
+    );
+    let up_uni_buf = [uu0, uu1, uu2, uu3];
+    let up_uni_bg = [uubg0, uubg1, uubg2, uubg3];
+    let up_tex_bg = [
+        make_dual_bg("gaem-kawase-up-bg-0", &bloom_down_view[3], &bloom_down_view[2]),
+        make_dual_bg("gaem-kawase-up-bg-1", &bloom_up_view[0], &bloom_down_view[1]),
+        make_dual_bg("gaem-kawase-up-bg-2", &bloom_up_view[1], &bloom_down_view[0]),
+        make_dual_bg("gaem-kawase-up-bg-3", &bloom_up_view[2], &bloom_up_view[2]),
+    ];
+
+    let composite_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gaem-composite-tex-bg"),
+        layout: composite_tex_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(linear_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&bloom_up_view[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&dof_blur_view),
+            },
+        ],
+    });
+
     RenderTargets {
         swap_w: sw,
         swap_h: sh,
         virt_w,
         virt_h,
-        _swap_depth_tex: swap_depth_tex,
-        swap_depth_view,
+        hdr_w,
+        hdr_h,
+        _hdr_tex: hdr_tex,
+        hdr_view,
+        _hdr_depth_tex: hdr_depth_tex,
+        hdr_depth_view,
         _refl_tex: refl_tex,
         refl_view,
         _refl_depth_tex: refl_depth_tex,
         refl_depth_view,
         water_tex_bg,
+        hdr_single_bg,
+        _extract_uni_buf: extract_uni_buf,
+        extract_uni_bg,
+        _dof_uni_buf: dof_uni_buf,
+        dof_uni_bg,
+        _dof_blur_tex: dof_blur_tex,
+        dof_blur_view,
+        _bloom_down_tex: bloom_down_tex,
+        bloom_down_view,
+        _bloom_up_tex: bloom_up_tex,
+        bloom_up_view,
+        _down_uni_buf: down_uni_buf,
+        down_uni_bg,
+        down_tex_bg,
+        _up_uni_buf: up_uni_buf,
+        up_uni_bg,
+        up_tex_bg,
+        composite_tex_bg,
+    }
+}
+
+/// Piecewise-accurate sRGB -> linear decode for CPU-side light & ambient colors.
+#[inline]
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    let clamped = c.max(0.0);
+    if clamped <= 0.04045 {
+        clamped / 12.92
+    } else {
+        ((clamped + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        srgb_to_linear_ch(rgb[0]),
+        srgb_to_linear_ch(rgb[1]),
+        srgb_to_linear_ch(rgb[2]),
+    ]
+}
+
+/// Continuous smoothstep weight fading lights smoothly toward `0.0` as their priority score
+/// approaches the first excluded light (`cutoff_score`), eliminating 12-light cap popping.
+#[inline]
+fn compute_light_cap_fade(score: f32, cutoff_score: Option<f32>) -> f32 {
+    if score < -18.0 {
+        return 1.0; // Wizard's own personal/spell light never dims
+    }
+    match cutoff_score {
+        Some(cut) => {
+            let t = ((cut - score) / 2.4).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        }
+        None => 1.0,
     }
 }
 
@@ -4776,8 +5637,7 @@ fn make_upright(
         size_flip: [w, h, 0.0, flags],
         uv_rect: sprite.uv_rect(),
         tint,
-        robe_primary: [0.0; 4],
-        robe_shadow: [0.0, 0.0, 0.0, cutoff],
+        fx_params: [0.0, cutoff, 0.0, 0.0],
     }
 }
 
@@ -4937,8 +5797,7 @@ fn make_shadow(x: f32, z: f32, w: f32, h: f32, alpha: f32) -> BillboardInstance 
         size_flip: [w, h, 0.0, FLAG_FLAT_XZ + FLAG_SHADOW],
         uv_rect: SpriteId::ShadowOval.uv_rect(),
         tint: [1.0, 1.0, 1.0, alpha],
-        robe_primary: [0.0; 4],
-        robe_shadow: [0.0, 0.0, 0.0, 0.04],
+        fx_params: [0.0, 0.04, 0.0, 0.0],
     }
 }
 
@@ -4961,8 +5820,7 @@ fn make_flat_xz(
         size_flip: [w, h, 0.0, flags],
         uv_rect: sprite.uv_rect(),
         tint,
-        robe_primary: [0.0; 4],
-        robe_shadow: [0.0, 0.0, 0.0, 0.04],
+        fx_params: [0.0, 0.04, 0.0, 0.0],
     }
 }
 
@@ -4986,8 +5844,7 @@ fn push_beam_segment_3d(
         size_flip: [len, width, 0.0, FLAG_FLAT_XZ + FLAG_EMISSIVE + FLAG_UNLIT],
         uv_rect: SpriteId::WhitePixel.uv_rect(),
         tint: color,
-        robe_primary: [0.0; 4],
-        robe_shadow: [0.0, 0.0, 0.0, 0.04],
+        fx_params: [0.0, 0.04, 0.0, 0.0],
     });
 }
 
@@ -5367,6 +6224,9 @@ mod tests {
             ("BILLBOARD_3D_WGSL", shaders::BILLBOARD_3D_WGSL),
             ("WATER_3D_WGSL", shaders::WATER_3D_WGSL),
             ("GLOW_3D_WGSL", shaders::GLOW_3D_WGSL),
+            ("BLOOM_EXTRACT_WGSL", shaders::BLOOM_EXTRACT_WGSL),
+            ("KAWASE_WGSL", shaders::KAWASE_WGSL),
+            ("COMPOSITE_WGSL", shaders::COMPOSITE_WGSL),
             ("HUD_2D_WGSL", shaders::HUD_2D_WGSL),
         ];
 
@@ -5432,14 +6292,17 @@ mod tests {
     #[test]
     fn uniform_and_vertex_layouts_match_webgl2_limits() {
         assert_eq!(std::mem::size_of::<GpuLight3D>(), 32);
-        assert_eq!(std::mem::size_of::<Scene3DUniform>(), 880);
+        assert_eq!(std::mem::size_of::<Scene3DUniform>(), 896);
         assert_eq!(std::mem::size_of::<Scene3DUniform>() % 16, 0);
         assert!(std::mem::size_of::<Scene3DUniform>() <= 16384);
+        assert_eq!(std::mem::size_of::<PostUniform>(), 32);
+        assert_eq!(std::mem::size_of::<KawaseUniform>(), 16);
+        assert_eq!(std::mem::size_of::<CompositeUniform>(), 48);
         assert_eq!(std::mem::size_of::<HudUniform>(), 16);
 
         assert_eq!(std::mem::size_of::<WorldVertex>(), 48);
         assert_eq!(std::mem::size_of::<PropInstance>(), 64);
-        assert_eq!(std::mem::size_of::<BillboardInstance>(), 96);
+        assert_eq!(std::mem::size_of::<BillboardInstance>(), 80);
         assert_eq!(std::mem::size_of::<Water3DInstance>(), 48);
         assert_eq!(std::mem::size_of::<GlowInstance>(), 48);
         assert_eq!(std::mem::size_of::<HudInstance>(), 48);
@@ -5516,14 +6379,17 @@ mod tests {
             SpriteId::OverlayFire0,
             SpriteId::OverlayOil,
             SpriteId::OverlayElectric0,
-            SpriteId::WizardWalk0,
-            SpriteId::HatTinBucket,
-            SpriteId::HatPlagueBeak,
-            SpriteId::SelfFrozenBlock,
-            SpriteId::Skeleton0,
-            SpriteId::ReliquaryLich0,
-            SpriteId::PropStoneBoulder,
-            SpriteId::PropGlassPrism,
+            SpriteId::ProjFireball,
+            SpriteId::ProjIcicle,
+            SpriteId::ProjStormShard,
+            SpriteId::ProjOilPot,
+            SpriteId::ProjLichOrb,
+            SpriteId::ProjGlassShard,
+            SpriteId::ShadowOval,
+            SpriteId::PropBonePile,
+            SpriteId::PropRelicPickup,
+            SpriteId::PropCursedAltar,
+            SpriteId::PropMoltenBell,
             SpriteId::PipFire,
             SpriteId::PipShield,
             SpriteId::CarpetMid,
@@ -5548,39 +6414,35 @@ mod tests {
         assert_eq!(font_glyph_uv('a'), font_glyph_uv('A'));
         assert_eq!(font_glyph_uv('z'), font_glyph_uv('Z'));
 
-        // Verify wizard & all grounded 24x24 monster boots touch their exact bottom row (zero floating gap!)
-        for sp in [
-            SpriteId::WizardWalk0,
-            SpriteId::WizardWalk1,
-            SpriteId::Skeleton0,
-            SpriteId::Skeleton1,
-            SpriteId::OilGoblin0,
-            SpriteId::OilGoblin1,
-            SpriteId::DreadKnight0,
-            SpriteId::DreadKnight1,
-        ] {
-            let (x, y, w, h) = sp.pixel_rect();
-            let bottom_y = y + h - 1;
-            let mut bottom_opaque = 0usize;
-            for dx in 0..w {
-                let idx = ((bottom_y * ATLAS_SIZE + (x + dx)) * 4) as usize;
-                if pixels[idx + 3] > 0 {
-                    bottom_opaque += 1;
-                }
-            }
-            assert!(
-                bottom_opaque >= 6,
-                "Sprite {:?} boots must touch bottom row (found {} opaque px)",
-                sp,
-                bottom_opaque
-            );
-        }
-
         // Verify iOS standalone safe-area inset conversion to virtual HUD coords
         let (pw, ph) = compute_virtual_size(780, 1688);
         let (top_hud, right_hud) = safe_top_right_hud([118.0, 0.0, 68.0, 0.0], 780, 1688, pw as f32, ph as f32);
         assert!(top_hud > 28.0 && top_hud < 36.0, "unexpected top_hud={top_hud}");
         assert!(right_hud.abs() < 1e-4);
+    }
+
+    #[test]
+    fn hdr_resolution_and_light_cap_fade_behave_cleanly() {
+        assert_eq!(compute_hdr_size(1280, 720), (640, 360));
+        assert_eq!(compute_hdr_size(1920, 1080), (640, 360));
+        let (lw, lh) = compute_hdr_size(1688, 780);
+        assert_eq!(lw, 640);
+        assert!((280..=310).contains(&lh), "expected ~296px on iPhone landscape, got {lw}x{lh}");
+        let (pw, ph) = compute_hdr_size(780, 1688);
+        assert_eq!(ph, 400);
+        assert!((176..=192).contains(&pw), "expected ~184x400 on iPhone portrait, got {pw}x{ph}");
+        // Clamped safely to small swapchains
+        assert_eq!(compute_hdr_size(320, 200), (320, 200));
+
+        // Smooth light fade-in near 12-light cutoff
+        assert_eq!(compute_light_cap_fade(-20.0, Some(-19.5)), 1.0); // Wizard light stays full
+        assert_eq!(compute_light_cap_fade(5.0, None), 1.0);
+        let f_far = compute_light_cap_fade(0.0, Some(6.0));
+        let f_mid = compute_light_cap_fade(4.8, Some(6.0));
+        let f_edge = compute_light_cap_fade(6.0, Some(6.0));
+        assert!((f_far - 1.0).abs() < 1e-4);
+        assert!(f_mid > 0.1 && f_mid < 0.9, "expected smooth mid fade, got {f_mid}");
+        assert!(f_edge.abs() < 1e-4);
     }
 
     #[test]
@@ -5623,6 +6485,59 @@ mod tests {
         for (name, m) in char_meshes {
             models::assert_mesh_valid(name, &m);
         }
+
+        // Also verify `build_dungeon_mesh` (walls, floors, columns, archways, chasms, water curbs) is 100% outward CCW!
+        let mut tiles = vec![TileKind::Wall; 10 * 10];
+        for y in 1..9 {
+            for x in 1..9 {
+                tiles[y * 10 + x] = TileKind::Floor;
+            }
+        }
+        tiles[3 * 10 + 3] = TileKind::Wall; // isolated 3-tier pillar
+        tiles[5 * 10 + 5] = TileKind::Water;
+        tiles[5 * 10 + 6] = TileKind::Pit;
+        tiles[1 * 10 + 5] = TileKind::DoorOpen;
+        tiles[8 * 10 + 5] = TileKind::PortcullisClosed;
+        let snap = WorldSnapshot {
+            tick: 0,
+            time: 0.0,
+            friendly_fire: true,
+            phase: gaem_proto::GamePhase::Hub,
+            map: gaem_proto::TileMapSnapshot {
+                width: 10,
+                height: 10,
+                tiles_rev: 1,
+                tiles,
+                overlays: vec![TileOverlayKind::None; 100],
+                rooms: vec![RoomInfo {
+                    id: 0,
+                    kind: RoomKind::Hub,
+                    x: 1,
+                    y: 1,
+                    w: 8,
+                    h: 8,
+                    discovered: true,
+                    cleared: true,
+                    label: "Test".into(),
+                }],
+                active_room_id: 0,
+            },
+            players: vec![],
+            enemies: vec![],
+            props: vec![],
+            projectiles: vec![],
+            beams: vec![],
+            singularities: vec![],
+            floating_texts: vec![],
+            events: vec![],
+            summon_progress: 0.0,
+            players_on_summon: 0,
+            hitstop_secs: 0.0,
+            shake_intensity: 0.0,
+        };
+        let mut dungeon_mesh = CpuMesh::new();
+        mesh::build_dungeon_mesh(&snap, &mut dungeon_mesh);
+        models::assert_mesh_valid("dungeon", &dungeon_mesh);
     }
 
     #[test]
