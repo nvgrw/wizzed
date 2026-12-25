@@ -428,90 +428,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gaem-audio"
-version = "0.1.0"
-dependencies = [
- "gaem-proto",
-]
-
-[[package]]
-name = "gaem-audio-worklet"
-version = "0.1.0"
-dependencies = [
- "gaem-audio",
-]
-
-[[package]]
-name = "gaem-proto"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "gaem-render"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "gaem-proto",
- "glam",
- "log",
- "naga",
- "wasm-bindgen",
- "web-sys",
- "wgpu",
-]
-
-[[package]]
-name = "gaem-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "futures-util",
- "gaem-proto",
- "gaem-sim",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "gaem-sim"
-version = "0.1.0"
-dependencies = [
- "gaem-proto",
- "glam",
- "rand 0.8.8",
- "rand_chacha 0.3.1",
- "serde",
-]
-
-[[package]]
-name = "gaem-web"
-version = "0.1.0"
-dependencies = [
- "console_error_panic_hook",
- "console_log",
- "gaem-audio",
- "gaem-proto",
- "gaem-render",
- "js-sys",
- "log",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2201,6 +2117,90 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wizzed-audio"
+version = "0.1.0"
+dependencies = [
+ "wizzed-proto",
+]
+
+[[package]]
+name = "wizzed-audio-worklet"
+version = "0.1.0"
+dependencies = [
+ "wizzed-audio",
+]
+
+[[package]]
+name = "wizzed-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "wizzed-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "log",
+ "naga",
+ "wasm-bindgen",
+ "web-sys",
+ "wgpu",
+ "wizzed-proto",
+]
+
+[[package]]
+name = "wizzed-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wizzed-proto",
+ "wizzed-sim",
+]
+
+[[package]]
+name = "wizzed-sim"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "rand 0.8.8",
+ "rand_chacha 0.3.1",
+ "serde",
+ "wizzed-proto",
+]
+
+[[package]]
+name = "wizzed-web"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "console_log",
+ "js-sys",
+ "log",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wizzed-audio",
+ "wizzed-proto",
+ "wizzed-render",
+]
 
 [[package]]
 name = "xml-rs"

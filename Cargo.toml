@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/gaem-proto",
-    "crates/gaem-sim",
-    "crates/gaem-render",
-    "crates/gaem-audio",
-    "crates/gaem-audio-worklet",
-    "crates/gaem-server",
-    "crates/gaem-web",
+    "crates/wizzed-proto",
+    "crates/wizzed-sim",
+    "crates/wizzed-render",
+    "crates/wizzed-audio",
+    "crates/wizzed-audio-worklet",
+    "crates/wizzed-server",
+    "crates/wizzed-web",
 ]
 
 [workspace.package]

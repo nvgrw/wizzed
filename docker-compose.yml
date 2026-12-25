@@ -1,23 +1,23 @@
 services:
-  gaem:
+  wizzed:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: gaem
+    container_name: wizzed
     restart: unless-stopped
     environment:
-      - GAEM_BIND=0.0.0.0:8080
-      - GAEM_STATIC_DIR=/app/web
-      - GAEM_DB_PATH=/data/gaem.db
-      - GAEM_ALLOW_DEV_AUTH=1
-      - RUST_LOG=gaem_server=info
+      - WIZZED_BIND=0.0.0.0:8080
+      - WIZZED_STATIC_DIR=/app/web
+      - WIZZED_DB_PATH=/data/wizzed.db
+      - WIZZED_ALLOW_DEV_AUTH=1
+      - RUST_LOG=wizzed_server=info
     volumes:
-      - gaem-data:/data
+      - wizzed-data:/data
     networks:
       - vibe-proxy
 
 volumes:
-  gaem-data:
+  wizzed-data:
 
 networks:
   vibe-proxy:

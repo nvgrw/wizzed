@@ -1,10 +1,10 @@
-// Dedicated-thread Stereo WASM AudioWorkletProcessor for GAEM.
-// Runs standalone zero-wasm-bindgen `gaem_audio_worklet.wasm` directly on the
+// Dedicated-thread Stereo WASM AudioWorkletProcessor for WIZZED.
+// Runs standalone zero-wasm-bindgen `wizzed_audio_worklet.wasm` directly on the
 // audio rendering thread (~3ms latency, zero SharedArrayBuffer, zero GC per quantum).
 
 const MAX_WASM_FRAMES = 256;
 
-class GaemAudioProcessor extends AudioWorkletProcessor {
+class WizzedAudioProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.exports = null;
@@ -121,4 +121,4 @@ class GaemAudioProcessor extends AudioWorkletProcessor {
   }
 }
 
-registerProcessor("gaem-audio-processor", GaemAudioProcessor);
+registerProcessor("wizzed-audio-processor", WizzedAudioProcessor);

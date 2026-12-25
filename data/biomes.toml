@@ -1,5 +1,5 @@
 # Unified Biome Visual, Lighting, Palette, Hazard & Naming Definitions
-# Shared across gaem-proto, gaem-sim, and gaem-render (embedded defaults + optional GAEM_DATA_DIR override).
+# Shared across wizzed-proto, wizzed-sim, and wizzed-render (embedded defaults + optional WIZZED_DATA_DIR override).
 
 [[biomes]]
 id = "HighlandRuins"
@@ -106,8 +106,8 @@ perimeter_wall_h = 0.72
 interior_wall_h = 0.90
 
 [[biomes]]
-id = "MidnightCrypt"
-display_name = "The Crypt"
+id = "Catacombs"
+display_name = "Catacombs"
 is_outdoor = false
 ambient_light_prop = "Brazier"
 preferred_hazards = ["BoneYard", "OilField", "PitChasms"]

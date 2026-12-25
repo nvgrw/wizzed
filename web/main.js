@@ -1,12 +1,12 @@
-// Thin web shell for GAEM: mounts pure-Rust WASM (wgpu 3/4 top-down renderer +
+// Thin web shell for WIZZED: mounts pure-Rust WASM (wgpu 3/4 top-down renderer +
 // procedural audio), bridges WebSocket inputs/snapshots, and provides Colemak-safe
 // scan-code keyboard controls + Brawl-Stars-style mobile multi-touch ergonomics.
 
-import init, { GaemWebClient } from "./pkg/gaem_web.js?v=__GAEM_BUILD_VER__";
+import init, { WizzedWebClient } from "./pkg/wizzed_web.js?v=__WIZZED_BUILD_VER__";
 
-const ASSET_VER = "__GAEM_BUILD_VER__";
+const ASSET_VER = "__WIZZED_BUILD_VER__";
 
-// Fallback metadata (replaced dynamically from GaemWebClient.metadata_json() on boot)
+// Fallback metadata (replaced dynamically from WizzedWebClient.metadata_json() on boot)
 let ROBES = [
   { id: "Crimson", hex: "#c62c3e" },
   { id: "Teal", hex: "#2eaeb2" },
@@ -104,7 +104,7 @@ const KEYMAP_PRESETS = {
   COLEMAK: { fire: "1/Q", ice: "2/F", shock: "3/P", shield: "4/T", clear: "C", interact: "D" },
 };
 
-let canvas = document.getElementById("gaem-canvas");
+let canvas = document.getElementById("wizzed-canvas");
 const connToast = document.getElementById("conn-toast");
 const bootLoader = document.getElementById("boot-loader");
 const bootStatus = document.getElementById("boot-status");
@@ -268,8 +268,8 @@ function loadMetadataFromWasm() {
     let raw = null;
     if (client && typeof client.metadata_json === "function") {
       raw = client.metadata_json();
-    } else if (typeof GaemWebClient.metadata_json === "function") {
-      raw = GaemWebClient.metadata_json();
+    } else if (typeof WizzedWebClient.metadata_json === "function") {
+      raw = WizzedWebClient.metadata_json();
     }
     if (!raw) return;
     const meta = JSON.parse(raw);
@@ -418,18 +418,18 @@ async function setupAudioGraph() {
 
     if (audioCtx.audioWorklet && window.isSecureContext) {
       try {
-        const wasmUrl = new URL(`./pkg/gaem_audio_worklet.wasm?v=${ASSET_VER}`, import.meta.url);
+        const wasmUrl = new URL(`./pkg/wizzed_audio_worklet.wasm?v=${ASSET_VER}`, import.meta.url);
         const [wasmRes] = await Promise.all([
           fetch(wasmUrl),
           audioCtx.audioWorklet.addModule(`./audio-worklet.js?v=${ASSET_VER}`),
         ]);
         if (!wasmRes.ok) {
-          throw new Error(`HTTP ${wasmRes.status} fetching gaem_audio_worklet.wasm`);
+          throw new Error(`HTTP ${wasmRes.status} fetching wizzed_audio_worklet.wasm`);
         }
         const wasmBytes = await wasmRes.arrayBuffer();
         const wasmModule = await WebAssembly.compile(wasmBytes);
 
-        const workletNode = new AudioWorkletNode(audioCtx, "gaem-audio-processor", {
+        const workletNode = new AudioWorkletNode(audioCtx, "wizzed-audio-processor", {
           numberOfInputs: 0,
           numberOfOutputs: 1,
           outputChannelCount: [2],
@@ -532,7 +532,7 @@ function applyKeycapPreset(mode) {
 
 async function initKeyboardLayoutLabels() {
   try {
-    const saved = localStorage.getItem("gaem_keymap");
+    const saved = localStorage.getItem("wizzed_keymap");
     if (saved === "COLEMAK" || saved === "QWERTY") {
       applyKeycapPreset(saved);
       return;
@@ -771,7 +771,7 @@ function bindDesktopControls() {
       const next = keymapMode === "QWERTY" ? "COLEMAK" : "QWERTY";
       applyKeycapPreset(next);
       try {
-        localStorage.setItem("gaem_keymap", next);
+        localStorage.setItem("wizzed_keymap", next);
       } catch {}
     });
   }
@@ -1343,7 +1343,7 @@ function buildHubUI() {
       e.currentTarget.blur();
       dprCap = dprCap >= 2 ? 1 : 3;
       try {
-        localStorage.setItem("gaem_dpr_cap", String(dprCap));
+        localStorage.setItem("wizzed_dpr_cap", String(dprCap));
       } catch {}
       syncPerfButtons();
       applyResizeNow();
@@ -1355,7 +1355,7 @@ function buildHubUI() {
       e.currentTarget.blur();
       fpsCap60 = !fpsCap60;
       try {
-        localStorage.setItem("gaem_fps_cap60", fpsCap60 ? "1" : "0");
+        localStorage.setItem("wizzed_fps_cap60", fpsCap60 ? "1" : "0");
       } catch {}
       syncPerfButtons();
     };
@@ -1366,7 +1366,7 @@ function buildHubUI() {
       e.currentTarget.blur();
       dofEnabled = !dofEnabled;
       try {
-        localStorage.setItem("gaem_dof", dofEnabled ? "1" : "0");
+        localStorage.setItem("wizzed_dof", dofEnabled ? "1" : "0");
       } catch {}
       if (client && typeof client.set_dof_enabled === "function") {
         client.set_dof_enabled(dofEnabled);
@@ -1398,12 +1398,12 @@ function buildHubUI() {
         document.exitFullscreen().catch(() => {});
       } else if (document.documentElement.requestFullscreen) {
         document.documentElement.requestFullscreen().catch(() => {
-          showToast("iPhone fullscreen: tap Share → Add to Home Screen, then launch GAEM!", 5500);
+          showToast("iPhone fullscreen: tap Share → Add to Home Screen, then launch Wizzed!", 5500);
         });
       } else if (isStandalone) {
         showToast("Already running in fullscreen mode!", 2800);
       } else {
-        showToast("iPhone fullscreen: tap Share → Add to Home Screen, then launch GAEM!", 5500);
+        showToast("iPhone fullscreen: tap Share → Add to Home Screen, then launch Wizzed!", 5500);
       }
     };
   }
@@ -1441,6 +1441,104 @@ function buildHubUI() {
       relicPopEl.classList.add("hidden");
     });
   }
+
+  const nameInputEl = document.getElementById("input-name");
+  if (nameInputEl) {
+    nameInputEl.addEventListener("input", () => updateWizardPreview());
+  }
+  updateWizardPreview();
+}
+
+function buildWizardPreviewSvg(robeHex, hatId, compact = false) {
+  const robe = robeHex || "#9a4dff";
+  const hatSvg = (() => {
+    switch (hatId) {
+      case "TinBucket":
+        return `
+          <rect x="24" y="13" width="24" height="22" rx="2" fill="#9ca8b8" stroke="#2c3340" stroke-width="2"/>
+          <rect x="22" y="31" width="28" height="5" rx="1" fill="#7c8899" stroke="#2c3340" stroke-width="1.6"/>
+          <rect x="28" y="21" width="16" height="4" rx="1" fill="#171b26"/>
+          <circle cx="32" cy="23" r="1.4" fill="#ffe680"/>
+          <circle cx="40" cy="23" r="1.4" fill="#ffe680"/>`;
+      case "SparkCrown":
+        return `
+          <circle cx="36" cy="30" r="10" fill="#231c38" stroke="#140f24" stroke-width="1.5"/>
+          <circle cx="32" cy="31" r="1.7" fill="#ffe680"/>
+          <circle cx="40" cy="31" r="1.7" fill="#ffe680"/>
+          <polygon points="24,27 25,13 31,21 36,9 41,21 47,13 48,27" fill="#f5c954" stroke="#61420d" stroke-width="1.8" stroke-linejoin="round"/>
+          <polygon points="36,15 38.5,20 36,24 33.5,20" fill="#58e0ff"/>`;
+      case "JesterCowl":
+        return `
+          <path d="M26,34 C14,26 11,16 17,12 C23,11 29,18 35,24 Z" fill="${robe}" stroke="#18102b" stroke-width="1.8"/>
+          <path d="M46,34 C58,26 61,16 55,12 C49,11 43,18 37,24 Z" fill="#f3c46b" stroke="#18102b" stroke-width="1.8"/>
+          <circle cx="15" cy="14" r="3" fill="#ffe84a" stroke="#61420d" stroke-width="1.2"/>
+          <circle cx="57" cy="14" r="3" fill="#ffe84a" stroke="#61420d" stroke-width="1.2"/>
+          <ellipse cx="36" cy="31" rx="10" ry="8" fill="#201836"/>
+          <circle cx="32" cy="31" r="1.6" fill="#ffe680"/>
+          <circle cx="40" cy="31" r="1.6" fill="#ffe680"/>`;
+      case "WitchBrim":
+        return `
+          <ellipse cx="36" cy="32" rx="23" ry="6" fill="${robe}" stroke="#160f28" stroke-width="1.8"/>
+          <polygon points="23,31 36,6 49,31" fill="${robe}" stroke="#160f28" stroke-width="1.8" stroke-linejoin="round"/>
+          <rect x="27" y="25" width="18" height="4" fill="#f3c46b"/>
+          <rect x="33.5" y="24.2" width="5" height="5.6" fill="#201836" stroke="#f3c46b" stroke-width="1.2"/>`;
+      case "PointedHood":
+      default:
+        return `
+          <ellipse cx="36" cy="33" rx="18" ry="5" fill="${robe}" stroke="#160f28" stroke-width="1.8"/>
+          <path d="M23,32 L38,7 L48,32 Z" fill="${robe}" stroke="#160f28" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M26,27 Q36,30 46,27" fill="none" stroke="#f3c46b" stroke-width="3"/>`;
+    }
+  })();
+
+  const shadowFace =
+    hatId === "TinBucket" || hatId === "SparkCrown" || hatId === "JesterCowl"
+      ? ""
+      : `<ellipse cx="36" cy="37" rx="9" ry="5.5" fill="#18122b"/>
+         <circle cx="32.5" cy="37" r="1.6" fill="#ffe680"/>
+         <circle cx="39.5" cy="37" r="1.6" fill="#ffe680"/>`;
+
+  const pedestal = compact
+    ? ""
+    : `<ellipse cx="36" cy="72" rx="22" ry="6" fill="rgba(110, 92, 180, 0.28)" stroke="rgba(243, 196, 107, 0.45)" stroke-width="1.2"/>`;
+
+  const staff = compact
+    ? ""
+    : `<line x1="56" y1="26" x2="52" y2="69" stroke="#8a5a32" stroke-width="3.2" stroke-linecap="round"/>
+       <circle cx="56.5" cy="23.5" r="5" fill="#58e0ff" opacity="0.35"/>
+       <circle cx="56.5" cy="23.5" r="3.2" fill="#b8f4ff" stroke="#58e0ff" stroke-width="1.2"/>`;
+
+  return `<svg viewBox="${compact ? "12 6 48 64" : "0 2 72 78"}" xmlns="http://www.w3.org/2000/svg">
+    ${pedestal}
+    ${staff}
+    <ellipse cx="30" cy="67" rx="4.5" ry="3" fill="#2c223c"/>
+    <ellipse cx="42" cy="67" rx="4.5" ry="3" fill="#2c223c"/>
+    <path d="M22,42 L50,42 L54,66 Q36,71 18,66 Z" fill="${robe}" stroke="#160f28" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M36,42 L50,42 L54,66 Q45,69 36,68.5 Z" fill="rgba(0,0,0,0.22)"/>
+    <path d="M22,52 Q36,56 50,52" fill="none" stroke="#f3c46b" stroke-width="4"/>
+    <rect x="33.5" y="51" width="5" height="5" fill="#ffe89e" stroke="#61420d" stroke-width="1"/>
+    ${shadowFace}
+    ${hatSvg}
+  </svg>`;
+}
+
+function updateWizardPreview() {
+  const robeObj = ROBES.find((r) => r.id === myProfile.robe) || ROBES[0] || { id: "Amethyst", hex: "#9a4dff", name: "Amethyst" };
+  const hatObj = HATS.find((h) => h.id === myProfile.hat) || HATS[0] || { id: "PointedHood", label: "Pointed Hood" };
+
+  const artEl = document.getElementById("wizard-preview-art");
+  if (artEl) artEl.innerHTML = buildWizardPreviewSvg(robeObj.hex, hatObj.id, false);
+
+  const btnAvatar = document.getElementById("hub-btn-avatar");
+  if (btnAvatar) btnAvatar.innerHTML = buildWizardPreviewSvg(robeObj.hex, hatObj.id, true);
+
+  const nameEl = document.getElementById("wizard-preview-name");
+  const inputEl = document.getElementById("input-name");
+  const liveName = (inputEl && inputEl.value.trim()) || myProfile.display_name || "Wizard";
+  if (nameEl) nameEl.textContent = liveName;
+
+  const metaEl = document.getElementById("wizard-preview-meta");
+  if (metaEl) metaEl.textContent = `${robeObj.name || robeObj.id} • ${hatObj.label}`;
 }
 
 function syncHubSelections() {
@@ -1451,6 +1549,7 @@ function syncHubSelections() {
   document.querySelectorAll(".pill").forEach((el) => {
     el.classList.toggle("selected", el.dataset.hat === myProfile.hat);
   });
+  updateWizardPreview();
 }
 
 async function refreshLeaderboard() {
@@ -1840,11 +1939,11 @@ function connectWebSocket() {
         }
         let allowAutoReload = true;
         try {
-          const prev = Number(sessionStorage.getItem("gaem_last_reload_ts") || "0");
+          const prev = Number(sessionStorage.getItem("wizzed_last_reload_ts") || "0");
           if (prev > 0 && Date.now() - prev <= 20000) {
             allowAutoReload = false;
           } else {
-            sessionStorage.setItem("gaem_last_reload_ts", String(Date.now()));
+            sessionStorage.setItem("wizzed_last_reload_ts", String(Date.now()));
           }
         } catch {}
 
@@ -1908,7 +2007,7 @@ function connectWebSocket() {
 connToast.addEventListener("click", () => {
   if (manualRefreshPending) {
     try {
-      sessionStorage.setItem("gaem_last_reload_ts", String(Date.now()));
+      sessionStorage.setItem("wizzed_last_reload_ts", String(Date.now()));
     } catch {}
     location.reload();
     return;
@@ -1933,7 +2032,7 @@ function formatErr(err) {
 
 function replaceCanvasElement() {
   const fresh = document.createElement("canvas");
-  fresh.id = "gaem-canvas";
+  fresh.id = "wizzed-canvas";
   fresh.width = Math.max(1, lastCanvasW || canvas.width || 1);
   fresh.height = Math.max(1, lastCanvasH || canvas.height || 1);
   canvas.replaceWith(fresh);
@@ -1944,17 +2043,17 @@ function replaceCanvasElement() {
 async function createClientWithFallback(sampleRate) {
   const w = Math.max(1, canvas.width);
   const h = Math.max(1, canvas.height);
-  const hasCreateWithBackend = typeof GaemWebClient.create_with_backend === "function";
+  const hasCreateWithBackend = typeof WizzedWebClient.create_with_backend === "function";
 
   if (!hasCreateWithBackend) {
-    return await GaemWebClient.create(canvas, w, h, sampleRate);
+    return await WizzedWebClient.create(canvas, w, h, sampleRate);
   }
 
   let webgpuErr = null;
   if (typeof navigator !== "undefined" && "gpu" in navigator && navigator.gpu) {
     try {
       setBootProgress(58, "Booting WebGPU...");
-      return await GaemWebClient.create_with_backend(canvas, w, h, sampleRate, true);
+      return await WizzedWebClient.create_with_backend(canvas, w, h, sampleRate, true);
     } catch (err) {
       webgpuErr = err;
       console.warn("WebGPU init failed, swapping fresh <canvas> for WebGL2:", err);
@@ -1965,7 +2064,7 @@ async function createClientWithFallback(sampleRate) {
 
   try {
     setBootProgress(66, "Booting WebGL2...");
-    return await GaemWebClient.create_with_backend(
+    return await WizzedWebClient.create_with_backend(
       canvas,
       Math.max(1, canvas.width),
       Math.max(1, canvas.height),
@@ -1991,12 +2090,12 @@ function initPerformanceDefaults() {
   dofEnabled = true;
 
   try {
-    const savedDpr = localStorage.getItem("gaem_dpr_cap");
+    const savedDpr = localStorage.getItem("wizzed_dpr_cap");
     if (savedDpr === "1") dprCap = 1;
     else if (savedDpr === "2" || savedDpr === "3") dprCap = 3;
-    const savedFps = localStorage.getItem("gaem_fps_cap60");
+    const savedFps = localStorage.getItem("wizzed_fps_cap60");
     if (savedFps === "0" || savedFps === "1") fpsCap60 = savedFps === "1";
-    dofEnabled = localStorage.getItem("gaem_dof") !== "0";
+    dofEnabled = localStorage.getItem("wizzed_dof") !== "0";
   } catch {}
 }
 
@@ -2098,7 +2197,7 @@ async function main() {
   bindIosZoomGuards();
   setBootProgress(20, "Downloading Wizzed...");
   await init({
-    module_or_path: new URL(`./pkg/gaem_web_bg.wasm?v=${ASSET_VER}`, import.meta.url),
+    module_or_path: new URL(`./pkg/wizzed_web_bg.wasm?v=${ASSET_VER}`, import.meta.url),
   });
 
   setBootProgress(55, "Booting GPU...");

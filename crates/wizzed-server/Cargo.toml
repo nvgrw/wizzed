@@ -1,0 +1,19 @@
+[package]
+name = "wizzed-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+futures-util = { workspace = true }
+uuid = { workspace = true }
+wizzed-proto = { path = "../wizzed-proto" }
+wizzed-sim = { path = "../wizzed-sim" }
