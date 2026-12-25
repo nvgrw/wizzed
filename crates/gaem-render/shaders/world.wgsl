@@ -170,15 +170,21 @@ fn shade_world_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {
         lit = mix(lit, vec3<f32>(1.35, 1.30, 1.18), in.hit_flash * 0.85);
     }
 
-    // In-world anti-peek Fog-of-War rolling atmospheric mist shroud over undiscovered rooms!
-    if (u_scene.mist_color_params.w > 0.5) {
-        let mist_factor = 1.0 - smoothstep(0.08, 0.88, fow_vis);
+    // In-world anti-peek Fog-of-War rolling wispy mist shroud over undiscovered rooms!
+    // Breaks apart into curling wisps as `fow_vis` smoothly dissolves from 0.0 -> 1.0!
+    if (u_scene.mist_color_params.w > 0.5 && fow_vis < 0.995) {
+        let t = u_scene.camera_pos_time.w;
+        let w1 = sin(in.world_pos.x * 0.48 + t * 0.65) * cos(in.world_pos.z * 0.44 - t * 0.50);
+        let w2 = sin((in.world_pos.x - in.world_pos.z) * 0.31 + t * 0.42);
+        let w3 = cos((in.world_pos.x + in.world_pos.z) * 0.58 - t * 0.72);
+        let swirl = 0.5 + 0.5 * (w1 * 0.52 + w2 * 0.28 + w3 * 0.20);
+        // Wispy noise-eroded threshold: strictly 1.0 when fow_vis==0, strictly 0.0 when fow_vis==1!
+        let wispy_vis = clamp(fow_vis * 1.38 - (1.0 - swirl) * 0.38 * (1.0 - fow_vis), 0.0, 1.0);
+        let mist_factor = 1.0 - smoothstep(0.06, 0.94, wispy_vis);
         if (mist_factor > 0.002) {
-            let t = u_scene.camera_pos_time.w;
-            let w1 = sin(in.world_pos.x * 0.42 + t * 0.55) * cos(in.world_pos.z * 0.38 - t * 0.42);
-            let w2 = sin((in.world_pos.x - in.world_pos.z) * 0.27 + t * 0.34);
-            let swirl = 0.5 + 0.5 * (w1 * 0.65 + w2 * 0.35);
-            let shroud = mist_base * (0.85 + 0.55 * swirl) + u_scene.sun_color_mist.rgb * (0.016 * swirl);
+            let edge_wisp = mist_factor * (1.0 - mist_factor) * 4.0;
+            let shroud = mist_base * (0.86 + 0.48 * swirl)
+                + u_scene.sun_color_mist.rgb * (0.024 * swirl + 0.045 * edge_wisp * swirl);
             lit = mix(lit, shroud, mist_factor);
         }
     }
@@ -244,8 +250,11 @@ fn shade_alpha_linear(in: WorldOut, tex: vec4<f32>, fow_vis: f32) -> vec3<f32> {
         let em_hdr = mix(0.85, 1.45 + emissive * 1.40, smoothstep(0.05, 0.95, emissive));
         lit = max(lit, base * em_hdr);
     }
-    if (u_scene.mist_color_params.w > 0.5) {
-        let mist_factor = 1.0 - smoothstep(0.08, 0.88, fow_vis);
+    if (u_scene.mist_color_params.w > 0.5 && fow_vis < 0.995) {
+        let t = u_scene.camera_pos_time.w;
+        let swirl = 0.5 + 0.5 * sin((in.world_pos.x - in.world_pos.z) * 0.45 + t * 0.55);
+        let wispy_vis = clamp(fow_vis * 1.38 - (1.0 - swirl) * 0.38 * (1.0 - fow_vis), 0.0, 1.0);
+        let mist_factor = 1.0 - smoothstep(0.06, 0.94, wispy_vis);
         lit = mix(lit, u_scene.mist_color_params.rgb, mist_factor);
     }
     return clamp(lit * u_scene.ambient_hdr.w, vec3<f32>(0.0), vec3<f32>(64.0));

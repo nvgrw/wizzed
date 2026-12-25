@@ -89,11 +89,17 @@ pub struct Renderer {
     hud_uni_buf: wgpu::Buffer,
     hud_uni_bg: wgpu::BindGroup,
 
-    // Pipelines, offscreen targets & per-tile Fog-of-War discovery mask
+    // Pipelines, offscreen targets & animated per-tile Fog-of-War discovery mask
     pipelines: Pipelines,
     targets: RenderTargets,
     fow: FowTarget,
     fow_cpu: Vec<u8>,
+    fow_display: Vec<f32>,
+    fow_upload: Vec<u8>,
+    fow_animating: bool,
+    fow_wave_origin: glam::Vec2,
+    fow_wave_elapsed: f32,
+    fow_floor_key: (u16, u16, BiomeKind, u32),
     cached_fow_sig: (u16, u16, u32, u64),
 
     // Cached 16×16-chunked static 3D dungeon mesh (rebuilt ONLY on `tiles_rev` / biome change!)
@@ -594,6 +600,12 @@ impl Renderer {
             targets,
             fow,
             fow_cpu: Vec::with_capacity(120 * 90),
+            fow_display: Vec::with_capacity(120 * 90),
+            fow_upload: Vec::with_capacity(120 * 90),
+            fow_animating: false,
+            fow_wave_origin: glam::Vec2::ZERO,
+            fow_wave_elapsed: 0.0,
+            fow_floor_key: (0, 0, BiomeKind::HighlandRuins, u32::MAX),
             cached_fow_sig: (0, 0, u32::MAX, u64::MAX),
             dungeon_cpu: CpuMesh::with_capacity(4096, 6144),
             dungeon_chunks: Vec::with_capacity(64),
@@ -754,12 +766,12 @@ impl Renderer {
             hdr_h,
         );
 
-        // 1b. Refresh cached Fog-of-War discovery mask BEFORE particles/scene/lighting so
-        // water, ice, oil, fire, steam, props & lights are 100% airtightly gated on `fow_cpu`!
-        self.ensure_fow_cached(snap);
+        // 1b. Refresh & smoothly dissolve Fog-of-War discovery mask BEFORE particles/scene/lighting so
+        // water, ice, oil, fire, steam, props & lights are airtightly gated while mist wisps away!
+        self.ensure_fow_cached(snap, cam.focus_xz, clamped_dt);
 
         // Update 3D particles & rolling boulder spin
-        self.particles.update(snap, &self.fow_cpu, cam.focus_xz, clamped_dt);
+        self.particles.update(snap, &self.fow_upload, cam.focus_xz, clamped_dt);
         self.frame_lists.update_boulder_spins(snap, clamped_dt);
 
         // 2. Acquire swapchain texture BEFORE uploading uniforms/instance buffers!
@@ -781,7 +793,7 @@ impl Renderer {
         self.frame_lists.build_scene_3d(
             snap,
             &self.particles,
-            &self.fow_cpu,
+            &self.fow_upload,
             active_cam_pos,
             cam.cam_fwd,
             cam.focus_xz,
@@ -805,7 +817,7 @@ impl Renderer {
 
         let (main_scene_uni, refl_scene_uni) = self.lighting.build_scene_uniforms(
             snap,
-            &self.fow_cpu,
+            &self.fow_upload,
             active_cam_pos,
             cam.cam_fwd,
             cam.focus_xz,
@@ -1243,31 +1255,107 @@ impl Renderer {
         self.lighting.rebuild_wall_occluders(snap);
     }
 
-    /// Upload the per-tile `R8Unorm` Fog-of-War discovery mask texture ONLY when map dimensions,
-    /// `tiles_rev`, or room discovery bitmask changes (zero per-frame GPU texture churn!).
-    fn ensure_fow_cached(&mut self, snap: &WorldSnapshot) {
+    /// Smoothly animate & upload the per-tile `R8Unorm` Fog-of-War discovery mask.
+    /// - Floor/Hub switches snap immediately so new floors start cleanly shrouded.
+    /// - Discovering a new room on the same floor triggers a rolling radial wispy wavefront from
+    ///   `focus_xz` (~0.85s dissolve), stopping all GPU uploads once converged!
+    fn ensure_fow_cached(&mut self, snap: &WorldSnapshot, focus_xz: glam::Vec2, dt: f32) {
         let sig = fow_discovery_signature(snap);
-        if self.cached_fow_sig == sig {
-            return;
-        }
-        self.cached_fow_sig = sig;
-
         let w = (snap.map.width as u32).max(1);
         let h = (snap.map.height as u32).max(1);
-        if self.fow.width != w || self.fow.height != h {
-            self.fow = create_fow_target(
-                &self.device,
-                &self.queue,
-                w,
-                h,
-                &self.atlas_view,
-                &self.nearest_sampler,
-                &self.linear_sampler,
-                &self.pipelines.dual_tex_bgl,
-            );
+        let total = (w * h) as usize;
+        let floor_key = (
+            snap.map.width,
+            snap.map.height,
+            snap.map.biome,
+            snap.map.biome_seed,
+        );
+        let floor_changed = self.fow_floor_key != floor_key || self.fow_display.len() != total;
+        let mut needs_upload = false;
+
+        if self.cached_fow_sig != sig || floor_changed {
+            self.cached_fow_sig = sig;
+            if self.fow.width != w || self.fow.height != h {
+                self.fow = create_fow_target(
+                    &self.device,
+                    &self.queue,
+                    w,
+                    h,
+                    &self.atlas_view,
+                    &self.nearest_sampler,
+                    &self.linear_sampler,
+                    &self.pipelines.dual_tex_bgl,
+                );
+            }
+            build_fow_mask(snap, &mut self.fow_cpu);
+            if floor_changed {
+                self.fow_floor_key = floor_key;
+                self.fow_display.resize(total, 0.0);
+                self.fow_upload.resize(total, 0);
+                for i in 0..total {
+                    let v = self.fow_cpu.get(i).copied().unwrap_or(255);
+                    self.fow_display[i] = v as f32;
+                    self.fow_upload[i] = v;
+                }
+                self.fow_animating = false;
+                needs_upload = true;
+            } else {
+                // New room discovered on the same floor -> wisp away along a rolling radial wavefront!
+                self.fow_wave_origin = focus_xz;
+                self.fow_wave_elapsed = 0.0;
+                self.fow_animating = true;
+            }
         }
-        build_fow_mask(snap, &mut self.fow_cpu);
-        if self.fow_cpu.len() == (w * h) as usize {
+
+        if self.fow_animating && self.fow_cpu.len() == total && self.fow_display.len() == total {
+            self.fow_wave_elapsed += dt;
+            let wave_r = self.fow_wave_elapsed * 20.0 + 2.5;
+            let ease = 1.0 - (-4.2 * dt).exp();
+            let min_step = 260.0 * dt;
+            let mut still_moving = false;
+            let wi = w as usize;
+
+            for i in 0..total {
+                let target = self.fow_cpu[i] as f32;
+                let cur = self.fow_display[i];
+                let diff = target - cur;
+                if diff.abs() < 0.5 {
+                    if cur != target {
+                        self.fow_display[i] = target;
+                        self.fow_upload[i] = self.fow_cpu[i];
+                        needs_upload = true;
+                    }
+                    continue;
+                }
+                still_moving = true;
+                if diff > 0.0 {
+                    let tx = (i % wi) as f32 + 0.5;
+                    let ty = (i / wi) as f32 + 0.5;
+                    let dist = ((tx - self.fow_wave_origin.x).powi(2)
+                        + (ty - self.fow_wave_origin.y).powi(2))
+                    .sqrt();
+                    let jitter = (((i.wrapping_mul(2654435761)) >> 24) as f32 / 255.0) * 3.2;
+                    if dist <= wave_r + jitter {
+                        let step = (diff * ease).max(min_step * 0.45).min(diff);
+                        let next = (cur + step).min(target);
+                        self.fow_display[i] = next;
+                        self.fow_upload[i] = next.round().clamp(0.0, 255.0) as u8;
+                        needs_upload = true;
+                    }
+                } else {
+                    let step = ((-diff) * ease).max(min_step).min(-diff);
+                    let next = (cur - step).max(target);
+                    self.fow_display[i] = next;
+                    self.fow_upload[i] = next.round().clamp(0.0, 255.0) as u8;
+                    needs_upload = true;
+                }
+            }
+            if !still_moving {
+                self.fow_animating = false;
+            }
+        }
+
+        if needs_upload && self.fow_upload.len() == total {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.fow.tex,
@@ -1275,7 +1363,7 @@ impl Renderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &self.fow_cpu,
+                &self.fow_upload,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(w),

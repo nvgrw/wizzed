@@ -4,8 +4,8 @@
 use crate::pipelines::{GpuLight3D, Scene3DUniform};
 use crate::shaders::{MAX_LIGHTS, MAX_OCCLUDERS, MAX_SHADOW_LIGHTS};
 use gaem_proto::{
-    BiomeKind, ChannelKind, Element, EnemyKind, ProjectileKind, PropKind, RoomKind, TileKind,
-    TileOverlayKind, WorldSnapshot,
+    BiomeKind, ChannelKind, Element, EnemyKind, GamePhase, ProjectileKind, PropKind, RoomKind,
+    TileKind, TileOverlayKind, WorldSnapshot,
 };
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::VecDeque;
@@ -196,12 +196,14 @@ pub fn build_fow_mask(snap: &WorldSnapshot, out: &mut Vec<u8>) {
     if total == 0 {
         return;
     }
-    if snap.map.rooms.is_empty() || snap.map.rooms.iter().all(|r| r.discovered) {
+    let all_clear_hub =
+        matches!(snap.phase, GamePhase::Hub) && snap.map.rooms.iter().all(|r| r.discovered);
+    if snap.map.rooms.is_empty() || all_clear_hub {
         out.fill(255);
         return;
     }
 
-    // Tag every tile inside an undiscovered room so corridor flood-fill NEVER enters it!
+    // Tag every tile inside an explicitly undiscovered room (when present, e.g. headless tests)
     let mut in_undiscovered = vec![false; total];
     for r in &snap.map.rooms {
         if !r.discovered {
@@ -218,7 +220,7 @@ pub fn build_fow_mask(snap: &WorldSnapshot, out: &mut Vec<u8>) {
     }
 
     let mut raw = vec![0u8; total];
-    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut queue: VecDeque<(usize, usize, u8)> = VecDeque::new();
 
     // 1. Reveal every discovered room + its 1-tile surrounding border walls
     for r in &snap.map.rooms {
@@ -245,16 +247,21 @@ pub fn build_fow_mask(snap: &WorldSnapshot, out: &mut Vec<u8>) {
         for ty in ry0..ry1 {
             for tx in rx0..rx1 {
                 if tx == rx0 || tx + 1 == rx1 || ty == ry0 || ty + 1 == ry1 {
-                    queue.push_back((tx, ty));
+                    queue.push_back((tx, ty, 0));
                 }
             }
         }
     }
 
-    // 2. Flood-fill connecting trails/corridors outside undiscovered rooms so trails stay visible
+    // 2. Flood-fill connecting trails/corridors outside undiscovered rooms (capped at 6 tiles so
+    //    even with server-culled undiscovered rooms, corridor fill stops cleanly at the doorway!)
+    const MAX_CORRIDOR_DEPTH: u8 = 6;
     let has_tiles = snap.map.tiles.len() == total;
     let mut visited_corridor = vec![false; total];
-    while let Some((cx, cy)) = queue.pop_front() {
+    while let Some((cx, cy, depth)) = queue.pop_front() {
+        if depth >= MAX_CORRIDOR_DEPTH {
+            continue;
+        }
         for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
             let nx = cx as isize + dx;
             let ny = cy as isize + dy;
@@ -283,7 +290,7 @@ pub fn build_fow_mask(snap: &WorldSnapshot, out: &mut Vec<u8>) {
             ) {
                 visited_corridor[idx] = true;
                 raw[idx] = 255;
-                queue.push_back((ux, uy));
+                queue.push_back((ux, uy, depth + 1));
                 // Reveal 1-tile corridor wall edges (never piercing into undiscovered rooms!)
                 for oy in -1isize..=1 {
                     for ox in -1isize..=1 {
@@ -855,7 +862,9 @@ impl LightingState {
 
         let map_w = (snap.map.width.max(1)) as f32;
         let map_h = (snap.map.height.max(1)) as f32;
-        let has_undiscovered = snap.map.rooms.iter().any(|r| !r.discovered);
+        let all_clear_hub =
+            matches!(snap.phase, GamePhase::Hub) && snap.map.rooms.iter().all(|r| r.discovered);
+        let has_undiscovered = !all_clear_hub && !snap.map.rooms.is_empty();
 
         let main_uni = Scene3DUniform {
             view_proj: main_vp.to_cols_array_2d(),
