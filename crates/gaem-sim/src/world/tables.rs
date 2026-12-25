@@ -163,7 +163,10 @@ pub(super) fn prop_stats(kind: PropKind) -> PropBaseStats {
         PropKind::ShieldDome => PropBaseStats { radius: 1.35, hp: 90.0, ttl: Some(12.0) },
         PropKind::MoltenBell => PropBaseStats { radius: 1.40, hp: 120.0, ttl: Some(2.2) },
         PropKind::IceWall => PropBaseStats { radius: 0.72, hp: 45.0, ttl: Some(12.0) },
-        PropKind::Torch => PropBaseStats { radius: 0.26, hp: 9999.0, ttl: None },
+        PropKind::Brazier => PropBaseStats { radius: 0.30, hp: 9999.0, ttl: None },
+        PropKind::Campfire => PropBaseStats { radius: 0.38, hp: 9999.0, ttl: None },
+        PropKind::LanternPost => PropBaseStats { radius: 0.28, hp: 9999.0, ttl: None },
+        PropKind::ConduitGrate => PropBaseStats { radius: 0.42, hp: 9999.0, ttl: None },
         PropKind::RelicPickup => PropBaseStats { radius: 0.48, hp: 9999.0, ttl: None },
         PropKind::CursedAltarProp => PropBaseStats { radius: 0.65, hp: 9999.0, ttl: None },
     }

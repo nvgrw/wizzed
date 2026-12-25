@@ -856,7 +856,10 @@ pub fn push_corner_minimap(
             | PropKind::ShieldDome
             | PropKind::MoltenBell
             | PropKind::IceWall
-            | PropKind::Torch
+            | PropKind::Brazier
+            | PropKind::Campfire
+            | PropKind::LanternPost
+            | PropKind::ConduitGrate
             | PropKind::RelicPickup
             | PropKind::CursedAltarProp => None,
         };

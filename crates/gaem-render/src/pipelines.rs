@@ -250,9 +250,13 @@ pub enum CharModel {
     DesertPalm = 27,
     IceSpire = 28,
     Campfire = 29,
+    ConduitGrate = 30,
+    RockOutcrop = 31,
+    VineCoil = 32,
+    SpiderWeb = 33,
 }
 
-pub const CHAR_MODEL_COUNT: usize = 30;
+pub const CHAR_MODEL_COUNT: usize = 34;
 
 pub struct CharMeshBatch {
     pub mesh: GpuMesh,

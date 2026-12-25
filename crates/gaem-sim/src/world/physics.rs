@@ -52,7 +52,7 @@ impl World {
         };
         if push_vel.length_squared() > 0.04 {
             for prop in &mut self.props {
-                if !prop.active {
+                if !prop.active || prop.vine_bound {
                     continue;
                 }
                 let nudge_strength = match prop.kind {
@@ -74,7 +74,10 @@ impl World {
                     | PropKind::ShieldDome
                     | PropKind::MoltenBell
                     | PropKind::IceWall
-                    | PropKind::Torch
+                    | PropKind::Brazier
+                    | PropKind::Campfire
+                    | PropKind::LanternPost
+                    | PropKind::ConduitGrate
                     | PropKind::RelicPickup
                     | PropKind::CursedAltarProp => 0.0,
                 };

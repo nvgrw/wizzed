@@ -421,6 +421,9 @@ impl World {
         let mut prisms_kinetic = Vec::new();
         let mut ice_walls = Vec::new();
         let mut domes = Vec::new();
+        let mut vines_to_burn = Vec::new();
+        let mut campfires_douse = Vec::new();
+        let mut campfires_relight = Vec::new();
 
         let mut props_in_range: Vec<usize> = Vec::new();
         for (i, prop) in self.props.iter().enumerate() {
@@ -472,14 +475,35 @@ impl World {
                         ice_walls.push(i);
                     }
                 }
+                PropKind::Campfire => {
+                    if kind == DamageKind::Ice && prop.heat > 0.1 {
+                        campfires_douse.push(i);
+                    } else if kind == DamageKind::Fire && prop.heat <= 0.1 {
+                        campfires_relight.push(i);
+                    }
+                }
                 PropKind::StoneBoulder
                 | PropKind::ShieldMonolith
                 | PropKind::TeslaTurret
                 | PropKind::MoltenBell
-                | PropKind::Torch
+                | PropKind::Brazier
+                | PropKind::LanternPost
+                | PropKind::ConduitGrate
                 | PropKind::RelicPickup
                 | PropKind::CursedAltarProp => {}
             }
+            if kind == DamageKind::Fire && prop.vine_bound {
+                vines_to_burn.push(i);
+            }
+        }
+        for idx in vines_to_burn {
+            self.burn_vine_prop(idx, owner);
+        }
+        for idx in campfires_douse {
+            self.douse_campfire(idx);
+        }
+        for idx in campfires_relight {
+            self.relight_campfire(idx);
         }
         for idx in casks {
             // Staggered 0.12s chain-detonation fuse when caught in an explosion/fire AoE!
@@ -572,6 +596,7 @@ impl World {
         self.map.set_tile(tx, ty, TileKind::Floor);
         self.flow_timer = 0.0;
         let pos = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+        self.trigger_puzzle_tile(PuzzleTriggerKind::BlastSeal, (tx, ty));
         if self.map.secret_wall_tiles.contains(&(tx, ty)) {
             // Clear the entire secret archway for easy passage
             for &(sx, sy) in &self.map.secret_wall_tiles.clone() {

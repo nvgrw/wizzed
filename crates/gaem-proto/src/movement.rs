@@ -14,6 +14,7 @@ pub const PLAYER_ACCEL_ICE: f32 = 4.2;
 pub const CHANNEL_SPEED_MULT: f32 = 0.55;
 pub const FROZEN_SPEED_MULT: f32 = 0.45;
 pub const OIL_SPEED_MULT: f32 = 0.82;
+pub const WEB_SPEED_MULT: f32 = 0.60;
 pub const ICE_SKATES_SPEED_MULT: f32 = 1.35;
 pub const SPEED_BOOST_MULT: f32 = 1.45;
 
@@ -48,7 +49,10 @@ pub fn is_solid_prop(kind: PropKind) -> bool {
             | PropKind::MagmaMine
             | PropKind::TeslaTurret
             | PropKind::IceWall
-            | PropKind::Torch
+            | PropKind::Brazier
+            | PropKind::Campfire
+            | PropKind::LanternPost
+            | PropKind::ConduitGrate
             | PropKind::CursedAltarProp
     )
 }
@@ -159,6 +163,9 @@ pub fn effective_walk_speed(params: &PlayerMotionParams, overlay: TileOverlayKin
     }
     if overlay == TileOverlayKind::Oil {
         speed *= OIL_SPEED_MULT;
+    }
+    if overlay == TileOverlayKind::Web {
+        speed *= WEB_SPEED_MULT;
     }
     if overlay == TileOverlayKind::Ice && params.has_frost_skates {
         speed *= ICE_SKATES_SPEED_MULT;

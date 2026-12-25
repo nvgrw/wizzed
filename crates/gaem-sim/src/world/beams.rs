@@ -176,11 +176,11 @@ impl World {
             }
         }
 
-        // Check if Flamethrower passes within 1.2 tiles of a lit Brazier/Torch -> +50% BLAZE BOOST!
+        // Check if Flamethrower passes within 1.2 tiles of a lit Brazier/Campfire -> +50% BLAZE BOOST!
         let mut brazier_boost = false;
         let mut boost_text_pos: Option<Vec2> = None;
         for prop in &mut self.props {
-            if prop.active && prop.kind == PropKind::Torch {
+            if super::prop_is_lit_fire(prop.kind, prop.active, prop.heat) {
                 prop.pulse_timer = (prop.pulse_timer - dt).max(0.0);
                 if dist_sq_point_to_segment(prop.pos, origin, end)
                     <= BRAZIER_BOOST_RANGE * BRAZIER_BOOST_RANGE
@@ -198,11 +198,13 @@ impl World {
         }
 
         // Affect props (respecting wall LOS): superheat ShieldDomes -> MoltenBell, heat + refract GlassPrisms,
-        // cremate BonePiles, ignite OilCasks, detonate Magma Landmines!
+        // cremate BonePiles, ignite OilCasks, detonate Magma Landmines, burn vines & relight campfires!
         let mut domes_to_convert = Vec::new();
         let mut bones_to_cremate = Vec::new();
         let mut casks_to_explode = Vec::new();
         let mut mines_to_detonate = Vec::new();
+        let mut vines_to_burn = Vec::new();
+        let mut campfires_relight = Vec::new();
         let mut refracted_prisms: Vec<Vec2> = Vec::new();
         let cone_props: Vec<usize> = self
             .props
@@ -223,6 +225,9 @@ impl World {
             .collect();
         for i in cone_props {
             let prop = &mut self.props[i];
+            if prop.vine_bound {
+                vines_to_burn.push(i);
+            }
             match prop.kind {
                 PropKind::ShieldDome => {
                     prop.heat += 1.65 * dt;
@@ -246,15 +251,27 @@ impl World {
                         casks_to_explode.push(i);
                     }
                 }
+                PropKind::Campfire if prop.heat <= 0.1 => {
+                    campfires_relight.push(i);
+                }
                 PropKind::StoneBoulder
                 | PropKind::ShieldMonolith
                 | PropKind::TeslaTurret
                 | PropKind::MoltenBell
                 | PropKind::IceWall
-                | PropKind::Torch
+                | PropKind::Brazier
+                | PropKind::Campfire
+                | PropKind::LanternPost
+                | PropKind::ConduitGrate
                 | PropKind::RelicPickup
                 | PropKind::CursedAltarProp => {}
             }
+        }
+        for idx in vines_to_burn {
+            self.burn_vine_prop(idx, Some(pid));
+        }
+        for idx in campfires_relight {
+            self.relight_campfire(idx);
         }
         for idx in domes_to_convert {
             self.convert_dome_to_molten_bell(idx, Some(pid));
@@ -405,9 +422,10 @@ impl World {
         let mut hit_prism: Option<(usize, EntityId, Vec2)> = None;
         let mut hit_ice_wall: Option<usize> = None;
         let mut hit_magma_mine: Option<usize> = None;
+        let mut douse_campfires: Vec<usize> = Vec::new();
         let mut hit_enemies: Vec<usize> = Vec::new();
         let mut hit_players: Vec<PlayerId> = Vec::new();
-        let mut sensors_triggered: Vec<(u16, u16)> = Vec::new();
+        let mut sensors_triggered: Vec<((u16, u16), u8)> = Vec::new();
         let mut water_tiles: Vec<(u16, u16)> = Vec::new();
 
         for s in 1..=steps {
@@ -416,11 +434,11 @@ impl World {
             let ty = pt.y.floor() as i32;
             let tile = self.map.tile(tx, ty);
 
-            // BeamSensor ONLY triggers on a refracted beam (passed through a GlassPrism, depth >= 1)!
+            // BeamSensor triggers on refracted beams (depth >= 1 for single prism, depth >= 2 for twin prism!)
             if tile == TileKind::BeamSensor && is_refracted {
                 let tcoord = (tx as u16, ty as u16);
-                if !sensors_triggered.contains(&tcoord) {
-                    sensors_triggered.push(tcoord);
+                if !sensors_triggered.iter().any(|(c, _)| *c == tcoord) {
+                    sensors_triggered.push((tcoord, depth));
                 }
             }
 
@@ -481,11 +499,18 @@ impl World {
                             stopped = true;
                             break;
                         }
+                        PropKind::Campfire => {
+                            if kind == ChannelKind::CryoBeam && prop.heat > 0.1 && !douse_campfires.contains(&i) {
+                                douse_campfires.push(i);
+                            }
+                        }
                         PropKind::OilCask
                         | PropKind::BonePile
                         | PropKind::ShieldDome
                         | PropKind::MoltenBell
-                        | PropKind::Torch
+                        | PropKind::Brazier
+                        | PropKind::LanternPost
+                        | PropKind::ConduitGrate
                         | PropKind::RelicPickup
                         | PropKind::CursedAltarProp => {}
                     }
@@ -532,9 +557,17 @@ impl World {
             source_prism_id: ignore_prism,
         });
 
-        // Trigger beam sensors
-        for st in sensors_triggered {
-            self.trigger_puzzle_tile(PuzzleTriggerKind::BeamSensor, st);
+        // Trigger beam sensors (depth >= 1 for BeamSensor, depth >= 2 for DoubleBeamSensor!)
+        for (st, sdepth) in sensors_triggered {
+            if sdepth >= 1 {
+                self.trigger_puzzle_tile(PuzzleTriggerKind::BeamSensor, st);
+            }
+            if sdepth >= 2 {
+                self.trigger_puzzle_tile(PuzzleTriggerKind::DoubleBeamSensor, st);
+            }
+        }
+        for cidx in douse_campfires {
+            self.douse_campfire(cidx);
         }
 
         // Electrify or freeze water/steam
@@ -625,13 +658,16 @@ impl World {
                 if has_prism_split {
                     out_dirs.push(dir);
                 }
-                // Rewarding +-4.5 deg magnetic snap toward aligned BeamSensors
+                // Rewarding +-4.5 deg magnetic snap toward aligned BeamSensors & companion GlassPrisms!
                 let snap_cos = 4.5_f32.to_radians().cos();
                 for od in &mut out_dirs {
                     let mut best_dot = snap_cos;
                     let mut snapped = *od;
                     for link in &self.map.puzzle_links {
-                        if link.trigger_kind == PuzzleTriggerKind::BeamSensor {
+                        if matches!(
+                            link.trigger_kind,
+                            PuzzleTriggerKind::BeamSensor | PuzzleTriggerKind::DoubleBeamSensor
+                        ) {
                             let sensor_pos = Vec2::new(
                                 link.trigger_tile.0 as f32 + 0.5,
                                 link.trigger_tile.1 as f32 + 0.5,
@@ -640,6 +676,20 @@ impl World {
                             let d = to_sensor.length();
                             if d > 0.5 && d <= max_dist {
                                 let nd = to_sensor / d;
+                                let dot = od.dot(nd);
+                                if dot > best_dot {
+                                    best_dot = dot;
+                                    snapped = nd;
+                                }
+                            }
+                        }
+                    }
+                    for other in &self.props {
+                        if other.active && other.kind == PropKind::GlassPrism && other.id != p_id {
+                            let to_p = other.pos - p_pos;
+                            let d = to_p.length();
+                            if d > 0.5 && d <= max_dist {
+                                let nd = to_p / d;
                                 let dot = od.dot(nd);
                                 if dot > best_dot {
                                     best_dot = dot;

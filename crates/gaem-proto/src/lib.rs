@@ -4,7 +4,7 @@ pub mod movement;
 
 /// Wire protocol version checked during WebSocket `Welcome` handshake so stale
 /// browser tabs detect breaking protocol deployments and cleanly auto-reload.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 pub type PlayerId = u32;
 pub type EntityId = u32;
@@ -264,6 +264,8 @@ pub enum TileKind {
     RelicPedestal = 12,
     CursedAltar = 13,
     BeamSensor = 14,
+    RockOutcrop = 15,
+    InteriorTree = 16,
 }
 
 impl TileKind {
@@ -284,6 +286,8 @@ impl TileKind {
             12 => TileKind::RelicPedestal,
             13 => TileKind::CursedAltar,
             14 => TileKind::BeamSensor,
+            15 => TileKind::RockOutcrop,
+            16 => TileKind::InteriorTree,
             _ => TileKind::Void,
         }
     }
@@ -291,12 +295,20 @@ impl TileKind {
     pub fn is_solid(self) -> bool {
         matches!(
             self,
-            TileKind::Void | TileKind::Wall | TileKind::CrackedWall | TileKind::PortcullisClosed
+            TileKind::Void
+                | TileKind::Wall
+                | TileKind::CrackedWall
+                | TileKind::PortcullisClosed
+                | TileKind::RockOutcrop
+                | TileKind::InteriorTree
         )
     }
 
     pub fn blocks_light(self) -> bool {
-        matches!(self, TileKind::Wall | TileKind::CrackedWall)
+        matches!(
+            self,
+            TileKind::Wall | TileKind::CrackedWall | TileKind::RockOutcrop | TileKind::InteriorTree
+        )
     }
 }
 
@@ -312,6 +324,8 @@ pub enum TileOverlayKind {
     Steam = 4,
     Electrified = 5,
     GlassShards = 6,
+    Vines = 7,
+    Web = 8,
 }
 
 impl TileOverlayKind {
@@ -323,6 +337,8 @@ impl TileOverlayKind {
             4 => TileOverlayKind::Steam,
             5 => TileOverlayKind::Electrified,
             6 => TileOverlayKind::GlassShards,
+            7 => TileOverlayKind::Vines,
+            8 => TileOverlayKind::Web,
             _ => TileOverlayKind::None,
         }
     }
@@ -836,11 +852,14 @@ pub enum PropKind {
     ShieldDome = 5,
     MoltenBell = 6,
     IceWall = 7,
-    Torch = 8,
+    Brazier = 8,
     RelicPickup = 9,
     CursedAltarProp = 10,
     MagmaMine = 11,
     TeslaTurret = 12,
+    Campfire = 13,
+    LanternPost = 14,
+    ConduitGrate = 15,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -868,6 +887,15 @@ pub struct PropSnapshot {
     pub owner: Option<PlayerId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relic_kind: Option<RelicKind>,
+    /// True when this prop is tangled in burnable vines (blocks Shield shoving until burned with Fire!).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vine_bound: bool,
+    /// Optional world X coordinate of the wall/tree/outcrop anchoring this prop's vine tether.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anchor_x: f32,
+    /// Optional world Y coordinate of the wall/tree/outcrop anchoring this prop's vine tether.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anchor_y: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

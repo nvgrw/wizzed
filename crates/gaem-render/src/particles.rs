@@ -760,54 +760,79 @@ impl ParticleSystem {
                 continue;
             }
             match prop.kind {
-                PropKind::Torch => {
-                    // Rising curling warm embers from lit torch braziers!
-                    if self.rng.f32() < 0.52 {
-                        let is_high_ember = self.rng.f32() < 0.45;
+                PropKind::Brazier | PropKind::Campfire => {
+                    let is_lit = prop.kind == PropKind::Brazier || prop.heat > 0.1;
+                    if is_lit {
+                        // Rising curling warm embers from lit braziers & campfires!
+                        if self.rng.f32() < 0.52 {
+                            let is_high_ember = self.rng.f32() < 0.45;
+                            let base_y = if prop.kind == PropKind::Campfire { 0.42 } else { 0.78 };
+                            self.spawn_with(|rng| Particle {
+                                pos: Vec3::new(
+                                    prop.x + rng.range(-0.16, 0.16),
+                                    base_y + rng.range(0.0, 0.14),
+                                    prop.y + rng.range(-0.16, 0.16),
+                                ),
+                                vel: Vec3::new(
+                                    rng.range(-0.48, 0.48),
+                                    if is_high_ember {
+                                        rng.range(0.75, 1.45)
+                                    } else {
+                                        rng.range(1.1, 1.9)
+                                    },
+                                    rng.range(-0.48, 0.48),
+                                ),
+                                drag: if is_high_ember { 0.85 } else { 1.4 },
+                                gravity_y: if is_high_ember { 0.42 } else { 0.65 },
+                                size: if is_high_ember {
+                                    rng.range(0.06, 0.10)
+                                } else {
+                                    rng.range(0.08, 0.12)
+                                },
+                                color: if is_high_ember {
+                                    [1.0, 0.88, 0.42]
+                                } else {
+                                    [1.0, 0.74, 0.24]
+                                },
+                                end_color: [0.95, 0.24, 0.06],
+                                age: 0.0,
+                                lifetime: if is_high_ember {
+                                    rng.range(0.65, 1.30)
+                                } else {
+                                    rng.range(0.32, 0.65)
+                                },
+                                shape: if is_high_ember {
+                                    ParticleShape::Spark
+                                } else {
+                                    ParticleShape::Pixel
+                                },
+                                emissive: true,
+                                bounce: false,
+                            });
+                        }
+                    } else if self.rng.f32() < 0.22 {
+                        // Gentle wisps of pale smoke rising from a doused Campfire!
                         self.spawn_with(|rng| Particle {
                             pos: Vec3::new(
-                                prop.x + rng.range(-0.16, 0.16),
-                                0.78 + rng.range(0.0, 0.14),
-                                prop.y + rng.range(-0.16, 0.16),
+                                prop.x + rng.range(-0.14, 0.14),
+                                0.30,
+                                prop.y + rng.range(-0.14, 0.14),
                             ),
-                            vel: Vec3::new(
-                                rng.range(-0.48, 0.48),
-                                if is_high_ember {
-                                    rng.range(0.75, 1.45)
-                                } else {
-                                    rng.range(1.1, 1.9)
-                                },
-                                rng.range(-0.48, 0.48),
-                            ),
-                            drag: if is_high_ember { 0.85 } else { 1.4 },
-                            gravity_y: if is_high_ember { 0.42 } else { 0.65 },
-                            size: if is_high_ember {
-                                rng.range(0.06, 0.10)
-                            } else {
-                                rng.range(0.08, 0.12)
-                            },
-                            color: if is_high_ember {
-                                [1.0, 0.88, 0.42]
-                            } else {
-                                [1.0, 0.74, 0.24]
-                            },
-                            end_color: [0.95, 0.24, 0.06],
+                            vel: Vec3::new(rng.range(-0.15, 0.15), rng.range(0.55, 0.95), rng.range(-0.15, 0.15)),
+                            drag: 0.6,
+                            gravity_y: 0.0,
+                            size: rng.range(0.14, 0.22),
+                            color: [0.72, 0.78, 0.84],
+                            end_color: [0.42, 0.46, 0.52],
                             age: 0.0,
-                            lifetime: if is_high_ember {
-                                rng.range(0.65, 1.30)
-                            } else {
-                                rng.range(0.32, 0.65)
-                            },
-                            shape: if is_high_ember {
-                                ParticleShape::Spark
-                            } else {
-                                ParticleShape::Pixel
-                            },
-                            emissive: true,
+                            lifetime: rng.range(0.8, 1.4),
+                            shape: ParticleShape::Circle,
+                            emissive: false,
                             bounce: false,
                         });
                     }
                 }
+                PropKind::LanternPost | PropKind::ConduitGrate => {}
                 PropKind::MoltenBell => {
                     if self.rng.f32() < 0.65 {
                         let r = prop.radius;

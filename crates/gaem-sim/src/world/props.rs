@@ -27,6 +27,7 @@ impl World {
         let mut mine_detonations: Vec<(usize, Option<PlayerId>)> = Vec::new();
         let mut prism_shatters: Vec<(usize, bool, Option<PlayerId>)> = Vec::new();
         let mut bones_to_cremate: Vec<(usize, Option<PlayerId>)> = Vec::new();
+        let mut vines_to_burn: Vec<(usize, Option<PlayerId>)> = Vec::new();
 
         for i in 0..prop_count {
             if !self.props[i].active {
@@ -195,11 +196,23 @@ impl World {
                 _ => {}
             }
 
-            // Movable prop physics (StoneBoulder, OilCask, GlassPrism, BonePile)
-            if matches!(
-                kind,
-                PropKind::StoneBoulder | PropKind::OilCask | PropKind::GlassPrism | PropKind::BonePile
-            ) {
+            // Burn vine-bound props if standing on Fire overlay!
+            if self.props[i].vine_bound {
+                let pos = self.props[i].pos;
+                if self.map.overlay(pos.x.floor() as i32, pos.y.floor() as i32) == TileOverlayKind::Fire {
+                    vines_to_burn.push((i, self.props[i].last_shover));
+                } else {
+                    self.props[i].vel = Vec2::ZERO;
+                }
+            }
+
+            // Movable prop physics (StoneBoulder, OilCask, GlassPrism, BonePile) — locked while vine_bound!
+            if !self.props[i].vine_bound
+                && matches!(
+                    kind,
+                    PropKind::StoneBoulder | PropKind::OilCask | PropKind::GlassPrism | PropKind::BonePile
+                )
+            {
                 let pos = self.props[i].pos;
                 let vel_now = self.props[i].vel;
                 let lead_pos = pos + vel_now.normalize_or_zero() * (self.props[i].radius + 0.15);
@@ -293,7 +306,10 @@ impl World {
                                     | PropKind::ShieldDome
                                     | PropKind::MoltenBell
                                     | PropKind::IceWall
-                                    | PropKind::Torch
+                                    | PropKind::Brazier
+                                    | PropKind::Campfire
+                                    | PropKind::LanternPost
+                                    | PropKind::ConduitGrate
                                     | PropKind::RelicPickup
                                     | PropKind::CursedAltarProp => {}
                                 }
@@ -523,9 +539,69 @@ impl World {
         for (idx, owner) in bones_to_cremate {
             self.cremate_bone_pile(idx, owner);
         }
+        for (idx, owner) in vines_to_burn {
+            self.burn_vine_prop(idx, owner);
+        }
 
         // Remove inactive props
         self.props.retain(|p| p.active);
+
+        // Check DualPressurePlate ("Twin Scales") and BowlingImpact ("Glacier Bowl") puzzle triggers!
+        let dual_plate_hits: Vec<(u16, u16)> = self
+            .map
+            .puzzle_links
+            .iter()
+            .filter(|l| !l.unlocked && l.trigger_kind == PuzzleTriggerKind::DualPressurePlate)
+            .filter_map(|l| {
+                let b_tile = l.secondary_tile?;
+                let is_weighted = |tile: (u16, u16)| -> bool {
+                    let c = Vec2::new(tile.0 as f32 + 0.5, tile.1 as f32 + 0.5);
+                    self.props.iter().any(|p| {
+                        p.active
+                            && matches!(
+                                p.kind,
+                                PropKind::StoneBoulder
+                                    | PropKind::ShieldMonolith
+                                    | PropKind::IceWall
+                                    | PropKind::OilCask
+                            )
+                            && p.pos.distance(c) <= 0.85
+                    }) || self
+                        .players
+                        .iter()
+                        .any(|p| p.alive && p.pos.distance(c) <= 0.72)
+                };
+                if is_weighted(l.trigger_tile) && is_weighted(b_tile) {
+                    Some(l.trigger_tile)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for pt in dual_plate_hits {
+            self.trigger_puzzle_tile(PuzzleTriggerKind::DualPressurePlate, pt);
+        }
+
+        let bowling_hits: Vec<(u16, u16)> = self
+            .map
+            .puzzle_links
+            .iter()
+            .filter(|l| !l.unlocked && l.trigger_kind == PuzzleTriggerKind::BowlingImpact)
+            .filter_map(|l| {
+                let c = Vec2::new(l.trigger_tile.0 as f32 + 0.5, l.trigger_tile.1 as f32 + 0.5);
+                let struck = self.players.iter().any(|p| {
+                    p.alive && p.self_frozen > 0.0 && p.pos.distance(c) <= 0.95
+                });
+                if struck {
+                    Some(l.trigger_tile)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for pt in bowling_hits {
+            self.trigger_puzzle_tile(PuzzleTriggerKind::BowlingImpact, pt);
+        }
 
         // Respawn shattered GlassPrisms on their PrismPedestals after 2.5s!
         let mut respawns = Vec::new();
@@ -557,6 +633,120 @@ impl World {
             ));
             self.spawn_floating_text(pos, "PRISM RESTORED", [140, 235, 255], 0.95);
         }
+
+        // Respawn puzzle OilCasks on their pedestals after 2.5s while BlastSeal puzzles remain unsolved!
+        let has_unsolved_blast = self
+            .map
+            .puzzle_links
+            .iter()
+            .any(|l| !l.unlocked && l.trigger_kind == PuzzleTriggerKind::BlastSeal);
+        if has_unsolved_blast {
+            let mut cask_respawns = Vec::new();
+            for ped in &mut self.map.cask_pedestals {
+                let has_cask = self
+                    .props
+                    .iter()
+                    .any(|p| p.kind == PropKind::OilCask && p.pedestal_tile == Some(ped.tile));
+                if has_cask {
+                    ped.respawn_timer = 0.0;
+                } else {
+                    ped.respawn_timer += dt;
+                    if ped.respawn_timer >= PRISM_RESPAWN_SECS {
+                        ped.respawn_timer = 0.0;
+                        cask_respawns.push(ped.tile);
+                    }
+                }
+            }
+            for tile in cask_respawns {
+                let id = self.alloc_entity_id();
+                let pos = Vec2::new(tile.0 as f32 + 0.5, tile.1 as f32 + 0.5);
+                self.props.push(Self::make_prop(
+                    id,
+                    PropKind::OilCask,
+                    pos,
+                    None,
+                    None,
+                    Some(tile),
+                ));
+                self.spawn_floating_text(pos, "CASK RESTORED", [255, 196, 112], 0.95);
+            }
+        }
+    }
+
+    /// Burns vines off a vine-tethered prop, freeing it for Shield shoving & igniting nearby ground vines!
+    pub(super) fn burn_vine_prop(&mut self, prop_idx: usize, owner: Option<PlayerId>) {
+        if prop_idx >= self.props.len() || !self.props[prop_idx].active || !self.props[prop_idx].vine_bound {
+            return;
+        }
+        let pos = self.props[prop_idx].pos;
+        let is_cask = self.props[prop_idx].kind == PropKind::OilCask;
+        self.props[prop_idx].vine_bound = false;
+        self.props[prop_idx].anchor_pos = None;
+        self.spawn_floating_text(pos, "VINES BURNED!", [255, 170, 64], 1.1);
+        self.pending_events.push(SimEvent::Explosion {
+            x: pos.x,
+            y: pos.y,
+            radius: 1.1,
+            element: Element::Fire,
+        });
+        // Ignite any adjacent Vines overlay tiles so burning a vine-bound boulder can light a Briar Fuse!
+        let min_x = (pos.x - 1.6).floor().max(1.0) as u16;
+        let max_x = (pos.x + 1.6).ceil().min((self.map.width - 2) as f32) as u16;
+        let min_y = (pos.y - 1.6).floor().max(1.0) as u16;
+        let max_y = (pos.y + 1.6).ceil().min((self.map.height - 2) as f32) as u16;
+        for ty in min_y..=max_y {
+            for tx in min_x..=max_x {
+                if self.map.overlay(tx as i32, ty as i32) == TileOverlayKind::Vines {
+                    self.map.set_overlay(tx, ty, TileOverlayKind::Fire, 4.5);
+                }
+            }
+        }
+        if is_cask {
+            self.ignite_oil_cask(prop_idx, owner, true);
+        }
+    }
+
+    /// Burns any vine-bound props within `radius` of `center`.
+    pub(super) fn burn_vines_near(&mut self, center: Vec2, radius: f32, owner: Option<PlayerId>) {
+        let hits: Vec<usize> = self
+            .props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.active && p.vine_bound && p.pos.distance(center) <= radius)
+            .map(|(i, _)| i)
+            .collect();
+        for idx in hits {
+            self.burn_vine_prop(idx, owner);
+        }
+    }
+
+    /// Douses a lit `PropKind::Campfire` with Ice into smoking embers + a Steam puff!
+    pub(super) fn douse_campfire(&mut self, prop_idx: usize) {
+        if prop_idx >= self.props.len()
+            || !self.props[prop_idx].active
+            || self.props[prop_idx].kind != PropKind::Campfire
+            || self.props[prop_idx].heat <= 0.1
+        {
+            return;
+        }
+        self.props[prop_idx].heat = 0.0;
+        let pos = self.props[prop_idx].pos;
+        self.paint_overlay_circle(pos, 1.4, TileOverlayKind::Steam, 4.5, None);
+        self.spawn_floating_text(pos, "DOUSED!", [150, 225, 255], 0.95);
+    }
+
+    /// Relights a doused `PropKind::Campfire` with Fire!
+    pub(super) fn relight_campfire(&mut self, prop_idx: usize) {
+        if prop_idx >= self.props.len()
+            || !self.props[prop_idx].active
+            || self.props[prop_idx].kind != PropKind::Campfire
+            || self.props[prop_idx].heat > 0.1
+        {
+            return;
+        }
+        self.props[prop_idx].heat = 1.0;
+        let pos = self.props[prop_idx].pos;
+        self.spawn_floating_text(pos, "RELIT!", [255, 180, 68], 0.95);
     }
 
     pub(super) fn convert_dome_to_molten_bell(&mut self, prop_idx: usize, heater: Option<PlayerId>) {
@@ -599,6 +789,23 @@ impl World {
         });
         self.paint_overlay_circle(pos, radius * 0.75, TileOverlayKind::Fire, 6.0, owner);
         self.break_cracked_walls_in_radius(pos, radius);
+        // Trigger ResonanceLock ("Bell Alcove") puzzles when a MoltenBell detonates near their bell shrine!
+        let bell_hits: Vec<(u16, u16)> = self
+            .map
+            .puzzle_links
+            .iter()
+            .filter(|l| {
+                !l.unlocked
+                    && l.trigger_kind == PuzzleTriggerKind::ResonanceBell
+                    && Vec2::new(l.trigger_tile.0 as f32 + 0.5, l.trigger_tile.1 as f32 + 0.5)
+                        .distance(pos)
+                        <= radius + 0.4
+            })
+            .map(|l| l.trigger_tile)
+            .collect();
+        for bt in bell_hits {
+            self.trigger_puzzle_tile(PuzzleTriggerKind::ResonanceBell, bt);
+        }
         self.pending_events.push(SimEvent::Explosion {
             x: pos.x,
             y: pos.y,

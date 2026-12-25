@@ -196,6 +196,15 @@ struct Prop {
     stuck_timer: f32,
     last_shover: Option<PlayerId>,
     crush_hit_cds: Vec<(EntityId, f32)>,
+    vine_bound: bool,
+    anchor_pos: Option<Vec2>,
+}
+
+/// True when a prop is an actively burning open fire source (Brazier or a lit Campfire).
+/// LanternPost, ConduitGrate, and doused Campfires return `false`.
+#[inline]
+pub(super) fn prop_is_lit_fire(kind: PropKind, active: bool, heat: f32) -> bool {
+    active && (kind == PropKind::Brazier || (kind == PropKind::Campfire && heat > 0.1))
 }
 
 #[derive(Debug, Clone)]

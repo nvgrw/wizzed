@@ -31,6 +31,22 @@ pub struct PropSpawn {
     pub y: f32,
     pub relic_kind: Option<RelicKind>,
     pub pedestal_tile: Option<(u16, u16)>,
+    pub vine_bound: bool,
+    pub anchor_pos: Option<(f32, f32)>,
+}
+
+impl PropSpawn {
+    pub fn simple(kind: PropKind, x: f32, y: f32) -> Self {
+        Self {
+            kind,
+            x,
+            y,
+            relic_kind: None,
+            pedestal_tile: None,
+            vine_bound: false,
+            anchor_pos: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +54,11 @@ pub enum PuzzleTriggerKind {
     PressurePlate,
     BeamSensor,
     ConductiveChannel,
+    BlastSeal,
+    DoubleBeamSensor,
+    ResonanceBell,
+    DualPressurePlate,
+    BowlingImpact,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +66,7 @@ pub struct PuzzleLink {
     pub id: u8,
     pub trigger_kind: PuzzleTriggerKind,
     pub trigger_tile: (u16, u16),
+    pub secondary_tile: Option<(u16, u16)>,
     pub gate_tiles: Vec<(u16, u16)>,
     pub unlocked: bool,
 }
@@ -75,6 +97,7 @@ pub struct DungeonMap {
     pub initial_props: Vec<PropSpawn>,
     pub puzzle_links: Vec<PuzzleLink>,
     pub prism_pedestals: Vec<PrismPedestalState>,
+    pub cask_pedestals: Vec<PrismPedestalState>,
     pub boss_room_id: Option<u8>,
     pub boss_gate_tiles: Vec<(u16, u16)>,
     pub boss_entry_pull: (f32, f32),
@@ -102,6 +125,7 @@ impl DungeonMap {
             initial_props: Vec::new(),
             puzzle_links: Vec::new(),
             prism_pedestals: Vec::new(),
+            cask_pedestals: Vec::new(),
             boss_room_id: None,
             boss_gate_tiles: Vec::new(),
             boss_entry_pull: (0.0, 0.0),
@@ -221,11 +245,14 @@ pub fn build_hub_map() -> DungeonMap {
         map.set_tile(wx, wy, TileKind::Wall);
     }
 
-    // 4 mossy ruined columns framing the central Summon Circle clearing
-    for &(px, py) in &[
-        (8, 8), (19, 8), (8, 11), (19, 11),
-        (11, 2), (16, 2), (11, 17), (16, 17),
-    ] {
+    // Sculpted 3D interior meadow pines & a 2×2 mossy rock outcrop framing the Summon Circle clearing!
+    for &(tx, ty) in &[(8, 8), (19, 8), (8, 11), (19, 11)] {
+        map.set_tile(tx, ty, TileKind::InteriorTree);
+    }
+    for &(ox, oy) in &[(11, 2), (12, 2), (11, 3), (12, 3)] {
+        map.set_tile(ox, oy, TileKind::RockOutcrop);
+    }
+    for &(px, py) in &[(16, 2), (11, 17), (16, 17)] {
         map.set_tile(px, py, TileKind::Wall);
     }
 
@@ -252,14 +279,9 @@ pub fn build_hub_map() -> DungeonMap {
     // Pressure plate practice pad near upper boulder lane
     map.set_tile(15, 4, TileKind::PressurePlate);
 
-    // Single cozy campsite hearth in Meadow Camp (no cluttering a sunny meadow with 8 fire pits!)
-    map.initial_props.push(PropSpawn {
-        kind: PropKind::Torch,
-        x: 4.5,
-        y: 3.5,
-        relic_kind: None,
-        pedestal_tile: None,
-    });
+    // Single cozy stone-ringed Campfire hearth + lantern post in Meadow Camp (honest props!)
+    map.initial_props.push(PropSpawn::simple(PropKind::Campfire, 4.5, 3.5));
+    map.initial_props.push(PropSpawn::simple(PropKind::LanternPost, 16.5, 15.5));
 
     map.initial_props.push(PropSpawn {
         kind: PropKind::StoneBoulder,
@@ -267,6 +289,8 @@ pub fn build_hub_map() -> DungeonMap {
         y: 4.5,
         relic_kind: None,
         pedestal_tile: Some((7, 4)),
+        vine_bound: false,
+        anchor_pos: None,
     });
     map.initial_props.push(PropSpawn {
         kind: PropKind::GlassPrism,
@@ -274,21 +298,11 @@ pub fn build_hub_map() -> DungeonMap {
         y: 14.5,
         relic_kind: None,
         pedestal_tile: Some((20, 14)),
+        vine_bound: false,
+        anchor_pos: None,
     });
-    map.initial_props.push(PropSpawn {
-        kind: PropKind::OilCask,
-        x: 23.5,
-        y: 12.5,
-        relic_kind: None,
-        pedestal_tile: None,
-    });
-    map.initial_props.push(PropSpawn {
-        kind: PropKind::BonePile,
-        x: 19.5,
-        y: 5.5,
-        relic_kind: None,
-        pedestal_tile: None,
-    });
+    map.initial_props.push(PropSpawn::simple(PropKind::OilCask, 23.5, 12.5));
+    map.initial_props.push(PropSpawn::simple(PropKind::BonePile, 19.5, 5.5));
 
     // Training dummy in upper-right
     map.initial_enemies.push(EnemySpawn {
@@ -325,6 +339,12 @@ enum PuzzleVariant {
     IceBoulder,
     GlassPrism,
     VoltSluice,
+    OvergrownLock,
+    DoubleRefraction,
+    DemolitionVault,
+    ResonanceLock,
+    WeightAndIce,
+    IceAlley,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,14 +415,19 @@ impl Cardinal {
     }
 }
 
-/// Only dark indoor dungeons and snowy FrostTundra need ambient perimeter fire pits/torches;
-/// bright daytime outdoor worlds stay clean unless a room rolls `HazardDressing::BrazierHall`!
+/// Honest per-biome ambient light prop (zero visual masquerading of a single `Torch` variant!):
+/// - `MidnightCrypt` / `ObsidianCitadel`: iron `PropKind::Brazier`
+/// - `FrostTundra`: dousable wood-and-stone `PropKind::Campfire`
+/// - `AutumnSanctuary`: carved stone pagoda `PropKind::LanternPost`
+/// - `HighlandRuins` / `DesertOasis`: open sunlit sky (no ambient fires unless `BrazierHall`!)
 #[inline]
-fn biome_uses_ambient_fires(biome: BiomeKind) -> bool {
-    matches!(
-        biome,
-        BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel | BiomeKind::FrostTundra
-    )
+fn ambient_light_prop_for_biome(biome: BiomeKind) -> Option<PropKind> {
+    match biome {
+        BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel => Some(PropKind::Brazier),
+        BiomeKind::FrostTundra => Some(PropKind::Campfire),
+        BiomeKind::AutumnSanctuary => Some(PropKind::LanternPost),
+        BiomeKind::HighlandRuins | BiomeKind::DesertOasis => None,
+    }
 }
 
 /// Picks a run-shuffled 6-biome rotation where Floor 1 ALWAYS randomly selects from all
@@ -690,11 +715,37 @@ fn dress_combat_room(
 
     carve_organic_corners(map, rx, ry, rw, rh, biome.is_outdoor());
 
-    // 1. Spacious 18x12 architectural templates (keep W(0,4..8), E(17,4..8), N(7..11,0), S(7..11,11) open!)
+    // 1. Spacious 18x12 organic templates (keep W(0,4..8), E(17,4..8), N(7..11,0), S(7..11,11) open!)
+    // Outdoor biomes replace generic 1×1 stone pillars with sculpted interior 3D trees/palms/spires
+    // and multi-tile (`2×2` / `2×1`) immovable rock outcrops!
+    let cover_tile = if biome.is_outdoor() {
+        TileKind::InteriorTree
+    } else {
+        TileKind::Wall
+    };
+    let mut vine_anchor_candidates: Vec<(f32, f32)> = Vec::new();
+    let mut put_tracked = |m: &mut DungeonMap, lx: u16, ly: u16, tk: TileKind, record_anchor: bool| {
+        let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+        m.set_tile(tx, ty, tk);
+        if record_anchor {
+            vine_anchor_candidates.push((tx as f32 + 0.5, ty as f32 + 0.5));
+        }
+    };
+
     match template {
         CombatTemplate::PillarNave => {
-            for &(dx, dy) in &[(4, 3), (13, 3), (4, 8), (13, 8)] {
-                put(map, dx, dy, TileKind::Wall);
+            if biome.is_outdoor() {
+                // Mix of interior 3D trees + a 2×1 mossy/sandstone/glacial rock outcrop
+                for &(dx, dy) in &[(4, 3), (13, 8)] {
+                    put_tracked(map, dx, dy, TileKind::InteriorTree, true);
+                }
+                for &(dx, dy) in &[(13, 3), (14, 3), (4, 8), (5, 8)] {
+                    put_tracked(map, dx, dy, TileKind::RockOutcrop, true);
+                }
+            } else {
+                for &(dx, dy) in &[(4, 3), (13, 3), (4, 8), (13, 8)] {
+                    put(map, dx, dy, TileKind::Wall);
+                }
             }
         }
         CombatTemplate::TwinBridgeCistern => {
@@ -710,7 +761,7 @@ fn dress_combat_room(
                 }
             }
             for &(dx, dy) in &[(4, 3), (4, 8), (13, 3), (13, 8)] {
-                put(map, dx, dy, TileKind::Wall);
+                put_tracked(map, dx, dy, cover_tile, true);
             }
         }
         CombatTemplate::ChasmPitRing => {
@@ -722,38 +773,89 @@ fn dress_combat_room(
             ] {
                 put(map, dx, dy, TileKind::Pit);
             }
-            put(map, 8, 5, TileKind::Wall);
-            put(map, 9, 6, TileKind::Wall);
+            // Sculpted 2×2 immovable megalithic rock outcrop centerpiece (plenty of 3-tile lanes around it!)
+            for &(dx, dy) in &[(8, 5), (9, 5), (8, 6), (9, 6)] {
+                put_tracked(map, dx, dy, TileKind::RockOutcrop, true);
+            }
         }
         CombatTemplate::CruciformButtresses => {
-            for &(dx, dy) in &[(5, 3), (12, 8), (5, 8), (12, 3)] {
-                put(map, dx, dy, TileKind::Wall);
+            if biome.is_outdoor() {
+                for &(dx, dy) in &[(5, 3), (12, 8)] {
+                    put_tracked(map, dx, dy, TileKind::InteriorTree, true);
+                }
+                for &(dx, dy) in &[(5, 8), (12, 3)] {
+                    put_tracked(map, dx, dy, TileKind::Wall, true);
+                }
+            } else {
+                // Indoor gothic pillars + fractured 2×1 basalt outcrop
+                for &(dx, dy) in &[(5, 3), (12, 8)] {
+                    put(map, dx, dy, TileKind::Wall);
+                }
+                for &(dx, dy) in &[(5, 8), (6, 8), (11, 3), (12, 3)] {
+                    put(map, dx, dy, TileKind::RockOutcrop);
+                }
             }
         }
         CombatTemplate::CornerAlcoves => {
-            for &(dx, dy) in &[(4, 0), (13, 0), (4, 11), (13, 11), (6, 5), (11, 6)] {
+            for &(dx, dy) in &[(4, 0), (13, 0), (4, 11), (13, 11)] {
                 put(map, dx, dy, TileKind::Wall);
+            }
+            // Twin 2×1 rock outcrops flanking center lane
+            for &(dx, dy) in &[(5, 5), (6, 5), (11, 6), (12, 6)] {
+                put_tracked(map, dx, dy, TileKind::RockOutcrop, true);
             }
         }
         CombatTemplate::CentralDais => {
-            for &(dx, dy) in &[(6, 4), (11, 4), (6, 7), (11, 7)] {
-                put(map, dx, dy, TileKind::Wall);
+            if biome.is_outdoor() {
+                // 2×2 centerpiece boulder outcrop + flanking interior trees
+                for &(dx, dy) in &[(8, 5), (9, 5), (8, 6), (9, 6)] {
+                    put_tracked(map, dx, dy, TileKind::RockOutcrop, true);
+                }
+                for &(dx, dy) in &[(4, 3), (13, 8)] {
+                    put_tracked(map, dx, dy, TileKind::InteriorTree, true);
+                }
+            } else {
+                for &(dx, dy) in &[(6, 4), (11, 4), (6, 7), (11, 7)] {
+                    put(map, dx, dy, TileKind::Wall);
+                }
             }
         }
     }
 
-    // Perimeter torches/bonfires ONLY in dark dungeons & snowy tundra (not cluttered in bright daylight!)
-    if biome_uses_ambient_fires(biome) {
-        for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
+    // Honest biome-matched ambient light props (Brazier in Crypt/Citadel, Campfire in Tundra, LanternPost in Glade)
+    if let Some(light_kind) = ambient_light_prop_for_biome(biome) {
+        let spots: &[(u16, u16)] = if light_kind == PropKind::LanternPost {
+            &[(2, 2), (15, 9)]
+        } else {
+            &[(2, 2), (15, 2), (2, 9), (15, 9)]
+        };
+        for &(dx, dy) in spots {
             let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
             if !map.tile(tx as i32, ty as i32).is_solid() && map.tile(tx as i32, ty as i32) != TileKind::Pit {
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::Torch,
-                    x: tx as f32 + 0.5,
-                    y: ty as f32 + 0.5,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(light_kind, tx as f32 + 0.5, ty as f32 + 0.5));
+            }
+        }
+    }
+
+    // Biome-specific interactive floor foliage:
+    // - Crypt & Citadel: sticky burnable Spiderweb clusters tucked near corners & alcoves!
+    // - Meadow & The Glade: creeping burnable ground Vines patches near outcrops/edges!
+    if matches!(biome, BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel) {
+        for &(cx, cy) in &[(2, 1), (3, 1), (2, 2), (14, 1), (15, 1), (15, 2), (2, 9), (2, 10), (3, 10), (15, 9), (15, 10), (14, 10)] {
+            if rng.gen_bool(0.65) {
+                let (tx, ty) = map_local(rx, ry, rw, rh, cx, cy, flip_x, flip_y);
+                if map.tile(tx as i32, ty as i32) == TileKind::Floor && map.overlay(tx as i32, ty as i32) == TileOverlayKind::None {
+                    map.set_overlay(tx, ty, TileOverlayKind::Web, PERMANENT_OVERLAY_TTL);
+                }
+            }
+        }
+    } else if matches!(biome, BiomeKind::HighlandRuins | BiomeKind::AutumnSanctuary) {
+        for &(vx, vy) in &[(3, 2), (4, 2), (3, 3), (13, 9), (14, 9), (14, 8)] {
+            if rng.gen_bool(0.60) {
+                let (tx, ty) = map_local(rx, ry, rw, rh, vx, vy, flip_x, flip_y);
+                if map.tile(tx as i32, ty as i32) == TileKind::Floor && map.overlay(tx as i32, ty as i32) == TileOverlayKind::None {
+                    map.set_overlay(tx, ty, TileOverlayKind::Vines, PERMANENT_OVERLAY_TTL);
+                }
             }
         }
     }
@@ -773,13 +875,7 @@ fn dress_combat_room(
             }
             for &(dx, dy) in &[(5, 7), (12, 4)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::OilCask,
-                    x: px,
-                    y: py,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(PropKind::OilCask, px, py));
             }
         }
         HazardDressing::OilField => {
@@ -794,13 +890,7 @@ fn dress_combat_room(
             }
             for &(dx, dy) in &[(6, 5), (11, 6), (8, 8)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::OilCask,
-                    x: px,
-                    y: py,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(PropKind::OilCask, px, py));
             }
         }
         HazardDressing::PitChasms => {
@@ -813,54 +903,24 @@ fn dress_combat_room(
                 }
             }
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 9, ry + 5, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::OilCask,
-                x: px,
-                y: py,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::OilCask, px, py));
         }
         HazardDressing::BoneYard => {
             for &(dx, dy) in &[(6, 4), (11, 5), (7, 8), (12, 8)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::BonePile,
-                    x: px,
-                    y: py,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(PropKind::BonePile, px, py));
             }
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 9, ry + 4, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::OilCask,
-                x: px,
-                y: py,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::OilCask, px, py));
         }
         HazardDressing::BrazierHall => {
             for &(dx, dy) in &[(6, 5), (11, 5), (8, 8)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::Torch,
-                    x: px,
-                    y: py,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(PropKind::Brazier, px, py));
             }
             for &(dx, dy) in &[(8, 4), (10, 7)] {
                 let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + dx, ry + dy, rng);
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::OilCask,
-                    x: px,
-                    y: py,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(PropKind::OilCask, px, py));
             }
         }
         HazardDressing::FrostRink => {
@@ -874,85 +934,66 @@ fn dress_combat_room(
                 }
             }
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 6, ry + 6, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::StoneBoulder,
-                x: px,
-                y: py,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::StoneBoulder, px, py));
         }
     }
 
-    // Biome-flavored bonus tactical prop (boulders in Highland/Tundra, oil jars & braziers in Oasis, etc.)
+    // Biome-flavored bonus tactical prop (incl. interactive Vine-Tethered boulders/casks in Meadow & Glade!)
+    let nearest_anchor = |px: f32, py: f32| -> Option<(f32, f32)> {
+        vine_anchor_candidates
+            .iter()
+            .copied()
+            .filter(|&(ax, ay)| (ax - px).hypot(ay - py) <= 4.2)
+            .min_by(|a, b| {
+                let da = (a.0 - px).hypot(a.1 - py);
+                let db = (b.0 - px).hypot(b.1 - py);
+                da.total_cmp(&db)
+            })
+    };
     match biome {
         BiomeKind::HighlandRuins => {
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 5, ry + 6, rng);
+            let anchor = nearest_anchor(px, py);
             map.initial_props.push(PropSpawn {
                 kind: PropKind::StoneBoulder,
                 x: px,
                 y: py,
                 relic_kind: None,
                 pedestal_tile: None,
+                vine_bound: anchor.is_some(),
+                anchor_pos: anchor,
             });
         }
         BiomeKind::AutumnSanctuary => {
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 12, ry + 6, rng);
+            let anchor = nearest_anchor(px, py);
             map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
+                kind: PropKind::OilCask,
                 x: px,
                 y: py,
                 relic_kind: None,
                 pedestal_tile: None,
+                vine_bound: anchor.is_some(),
+                anchor_pos: anchor,
             });
         }
         BiomeKind::DesertOasis => {
-            // Sunlit Oasis: sandstone oil jar + warm sun brazier for explosive oasis ambushes
+            // Sunlit Oasis: sandstone oil jar + sun fire-bowl brazier for explosive oasis ambushes
             let (ox, oy) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 6, ry + 5, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::OilCask,
-                x: ox,
-                y: oy,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::OilCask, ox, oy));
             let (tx, ty) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 11, ry + 6, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: tx,
-                y: ty,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::Brazier, tx, ty));
         }
         BiomeKind::FrostTundra => {
             // Glacial Tundra: curling boulder + refracting ice-crystal prism
             let (bx, by) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 5, ry + 6, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::StoneBoulder,
-                x: bx,
-                y: by,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::StoneBoulder, bx, by));
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 12, ry + 6, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::GlassPrism,
-                x: px,
-                y: py,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::GlassPrism, px, py));
         }
         BiomeKind::ObsidianCitadel => {
             let (px, py) = pick_safe_floor_in_room(map, rx, ry, rw, rh, rx + 9, ry + 6, rng);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::GlassPrism,
-                x: px,
-                y: py,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(PropKind::GlassPrism, px, py));
         }
         BiomeKind::MidnightCrypt => {}
     }
@@ -1105,17 +1146,16 @@ fn dress_puzzle_room(
 ) -> String {
     carve_organic_corners(map, rx, ry, rw, rh, biome.is_outdoor());
 
-    // Outer corner braziers well clear of doorway sockets & puzzle lanes (dark/winter biomes only)
-    if biome_uses_ambient_fires(biome) {
-        for &(dx, dy) in &[(2, 2), (15, 2), (2, 9), (15, 9)] {
+    // Outer corner ambient lights well clear of doorway sockets & puzzle lanes (honest biome-matched props!)
+    if let Some(light_kind) = ambient_light_prop_for_biome(biome) {
+        let spots: &[(u16, u16)] = if light_kind == PropKind::LanternPost {
+            &[(2, 2), (15, 9)]
+        } else {
+            &[(2, 2), (15, 2), (2, 9), (15, 9)]
+        };
+        for &(dx, dy) in spots {
             let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: tx as f32 + 0.5,
-                y: ty as f32 + 0.5,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(light_kind, tx as f32 + 0.5, ty as f32 + 0.5));
         }
     }
 
@@ -1146,11 +1186,14 @@ fn dress_puzzle_room(
                 y: boulder_tile.1 as f32 + 0.5,
                 relic_kind: None,
                 pedestal_tile: Some(boulder_tile),
+                vine_bound: false,
+                anchor_pos: None,
             });
             map.puzzle_links.push(PuzzleLink {
                 id: puzzle_id,
                 trigger_kind: PuzzleTriggerKind::PressurePlate,
                 trigger_tile: plate_tile,
+                secondary_tile: None,
                 gate_tiles,
                 unlocked: false,
             });
@@ -1189,11 +1232,14 @@ fn dress_puzzle_room(
                 y: prism_tile.1 as f32 + 0.5,
                 relic_kind: None,
                 pedestal_tile: Some(prism_tile),
+                vine_bound: false,
+                anchor_pos: None,
             });
             map.puzzle_links.push(PuzzleLink {
                 id: puzzle_id,
                 trigger_kind: PuzzleTriggerKind::BeamSensor,
                 trigger_tile: sensor_tile,
+                secondary_tile: None,
                 gate_tiles,
                 unlocked: false,
             });
@@ -1203,11 +1249,11 @@ fn dress_puzzle_room(
         PuzzleVariant::VoltSluice => {
             // Hardened 3-tile-thick baffled L-bend Volt Sluice inside 18x12:
             // - Player-side Water pool at (4, 4..=7) + (5, 6..=7)
-            // - Dry Floor conduit bend: (6, 6) -> (7, 6) [Torch bollard] -> (8, 6) -> (8, 5) -> (8, 4)
+            // - Dry Floor conduit bend: (6, 6) -> (7, 6) [ConduitGrate] -> (8, 6) -> (8, 5) -> (8, 4)
             // - Far-side Water vault sealed by 3-tile inner baffle (5..=7, 4..=5) + outer walls:
             //   (9..=12, 4) Water touching BeamSensor at (13, 4).
             // - ZERO straight or diagonal ray angle from ANY reachable tile can hit far-side water!
-            // - Torch bollard at (7, 6) + full-path Blink collision stops walking or blinking into vault!
+            // - Honest `PropKind::ConduitGrate` storm-grate bollard at (7, 6) stops walking/blinking while Steam flows through!
             for wy in 4..=7 {
                 let (tx, ty) = map_local(rx, ry, rw, rh, 4, wy, flip_x, flip_y);
                 map.set_tile(tx, ty, TileKind::Water);
@@ -1220,19 +1266,16 @@ fn dress_puzzle_room(
                 let (tx, ty) = map_local(rx, ry, rw, rh, wx, 4, flip_x, flip_y);
                 map.set_tile(tx, ty, TileKind::Water);
             }
-            // Top vault wall (5..=14, 3)
             for wx in 5..=14 {
                 let (tx, ty) = map_local(rx, ry, rw, rh, wx, 3, flip_x, flip_y);
                 map.set_tile(tx, ty, TileKind::Wall);
             }
-            // Thick 3x2 inner baffle (5..=7, 4..=5) — mathematically eliminates every diagonal angle!
             for wx in 5..=7 {
                 for wy in 4..=5 {
                     let (tx, ty) = map_local(rx, ry, rw, rh, wx, wy, flip_x, flip_y);
                     map.set_tile(tx, ty, TileKind::Wall);
                 }
             }
-            // Lower capacitor wall (9..=14, 5), east cap (14, 4), elbow cap (9, 6), south wall (6..=9, 7)
             for wx in 9..=14 {
                 let (tx, ty) = map_local(rx, ry, rw, rh, wx, 5, flip_x, flip_y);
                 map.set_tile(tx, ty, TileKind::Wall);
@@ -1246,15 +1289,13 @@ fn dress_puzzle_room(
                 map.set_tile(tx, ty, TileKind::Wall);
             }
 
-            // Torch bollard at (7, 6) blocks walking/blinking into the conduit while Steam flows cleanly around it
+            // Honest storm-grate bollard at (7, 6) blocks walking/blinking while Steam & Shock pass cleanly!
             let bollard = map_local(rx, ry, rw, rh, 7, 6, flip_x, flip_y);
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: bollard.0 as f32 + 0.5,
-                y: bollard.1 as f32 + 0.5,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+            map.initial_props.push(PropSpawn::simple(
+                PropKind::ConduitGrate,
+                bollard.0 as f32 + 0.5,
+                bollard.1 as f32 + 0.5,
+            ));
 
             let sensor_tile = map_local(rx, ry, rw, rh, 13, 4, flip_x, flip_y);
             map.set_tile(sensor_tile.0, sensor_tile.1, TileKind::BeamSensor);
@@ -1262,10 +1303,329 @@ fn dress_puzzle_room(
                 id: puzzle_id,
                 trigger_kind: PuzzleTriggerKind::ConductiveChannel,
                 trigger_tile: sensor_tile,
+                secondary_tile: None,
                 gate_tiles,
                 unlocked: false,
             });
             "Sluice".to_string()
+        }
+
+        PuzzleVariant::OvergrownLock => {
+            // Overgrown Lock ("Briar Fuse"):
+            // - Thick 3x2 L-baffle wall (5..=7, 4..=5) + outer vault walls seal a recessed CrackedWall BlastSeal at (13, 4)
+            //   with a trapped OilCask sitting right beside it at (12, 4).
+            // - A `ConduitGrate` at (7, 6) prevents walking/blinking into the fuse bend.
+            // - A continuous burnable `TileOverlayKind::Vines` fuse winds from the player-side mouth (5, 6) through
+            //   the grate (6..=8, 6) -> (8, 5) -> (8, 4) -> (9..=12, 4) right into the OilCask!
+            // - A Vine-Bound `StoneBoulder` at (4, 6) tethered to a 2x1 `RockOutcrop` at (3, 4..=5) lets players
+            //   burn the vines free AND ignite the briar fuse in one satisfying Fire spell!
+            for wx in 5..=14 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, wx, 3, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
+            for wx in 5..=7 {
+                for wy in 4..=5 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, wx, wy, flip_x, flip_y);
+                    map.set_tile(tx, ty, TileKind::Wall);
+                }
+            }
+            for wx in 9..=14 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, wx, 5, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
+            let (ec_x, ec_y) = map_local(rx, ry, rw, rh, 14, 4, flip_x, flip_y);
+            map.set_tile(ec_x, ec_y, TileKind::Wall);
+            let (eb_x, eb_y) = map_local(rx, ry, rw, rh, 9, 6, flip_x, flip_y);
+            map.set_tile(eb_x, eb_y, TileKind::Wall);
+            for wx in 6..=9 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, wx, 7, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
+            // Anchor RockOutcrop next to the player-side boulder
+            let anchor_a = map_local(rx, ry, rw, rh, 3, 4, flip_x, flip_y);
+            let anchor_b = map_local(rx, ry, rw, rh, 3, 5, flip_x, flip_y);
+            map.set_tile(anchor_a.0, anchor_a.1, TileKind::RockOutcrop);
+            map.set_tile(anchor_b.0, anchor_b.1, TileKind::RockOutcrop);
+
+            // ConduitGrate blocks walking/blinking into the vine channel
+            let grate = map_local(rx, ry, rw, rh, 7, 6, flip_x, flip_y);
+            map.initial_props.push(PropSpawn::simple(
+                PropKind::ConduitGrate,
+                grate.0 as f32 + 0.5,
+                grate.1 as f32 + 0.5,
+            ));
+
+            // Continuous burnable Vine fuse trail through the grate to the trapped OilCask
+            for &(lx, ly) in &[
+                (5, 6), (6, 6), (7, 6), (8, 6),
+                (8, 5), (8, 4), (9, 4), (10, 4), (11, 4), (12, 4),
+            ] {
+                let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                map.set_overlay(tx, ty, TileOverlayKind::Vines, PERMANENT_OVERLAY_TTL);
+            }
+
+            // Vine-bound StoneBoulder at (4, 6) tethered to the RockOutcrop
+            let b_tile = map_local(rx, ry, rw, rh, 4, 6, flip_x, flip_y);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::StoneBoulder,
+                x: b_tile.0 as f32 + 0.5,
+                y: b_tile.1 as f32 + 0.5,
+                relic_kind: None,
+                pedestal_tile: None,
+                vine_bound: true,
+                anchor_pos: Some((anchor_b.0 as f32 + 0.5, anchor_b.1 as f32 + 0.5)),
+            });
+
+            // Trapped OilCask at (12, 4) right beside the BlastSeal CrackedWall at (13, 4)
+            let cask_tile = map_local(rx, ry, rw, rh, 12, 4, flip_x, flip_y);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::OilCask,
+                x: cask_tile.0 as f32 + 0.5,
+                y: cask_tile.1 as f32 + 0.5,
+                relic_kind: None,
+                pedestal_tile: Some(cask_tile),
+                vine_bound: true,
+                anchor_pos: Some((ec_x as f32 + 0.5, ec_y as f32 + 0.5)),
+            });
+            map.cask_pedestals.push(PrismPedestalState {
+                tile: cask_tile,
+                respawn_timer: 0.0,
+            });
+
+            let seal_tile = map_local(rx, ry, rw, rh, 13, 4, flip_x, flip_y);
+            map.set_tile(seal_tile.0, seal_tile.1, TileKind::CrackedWall);
+            map.puzzle_links.push(PuzzleLink {
+                id: puzzle_id,
+                trigger_kind: PuzzleTriggerKind::BlastSeal,
+                trigger_tile: seal_tile,
+                secondary_tile: None,
+                gate_tiles,
+                unlocked: false,
+            });
+            "Briar Fuse".to_string()
+        }
+
+        PuzzleVariant::DoubleRefraction => {
+            // Double Refraction ("Twin Prisms"):
+            // - Prism A on PrismPedestal at (6, 8) (player-accessible).
+            // - Pit chasm at (7..=10, 8) separating Prism A from Prism B at (11, 8).
+            // - Wall screen at (7..=10, 4..=7) + south blocker (11, 9) + east wall (12, 4..=8) + north cap (11, 3)
+            //   seals Prism B and the BeamSensor at (11, 4) behind a Pit chute (11, 5..=7)!
+            // - Player zaps Prism A from N/S -> 90° refract East across Pit -> Prism B -> 90° refract North -> BeamSensor (depth >= 2)!
+            for wy in 4..=7 {
+                for wx in 7..=10 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, wx, wy, flip_x, flip_y);
+                    map.set_tile(tx, ty, TileKind::Wall);
+                }
+            }
+            for wy in 3..=9 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, 12, wy, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
+            let (nc_x, nc_y) = map_local(rx, ry, rw, rh, 11, 3, flip_x, flip_y);
+            let (sc_x, sc_y) = map_local(rx, ry, rw, rh, 11, 9, flip_x, flip_y);
+            let (sw_x, sw_y) = map_local(rx, ry, rw, rh, 10, 9, flip_x, flip_y);
+            map.set_tile(nc_x, nc_y, TileKind::Wall);
+            map.set_tile(sc_x, sc_y, TileKind::Wall);
+            map.set_tile(sw_x, sw_y, TileKind::Wall);
+
+            for px in 7..=10 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, px, 8, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Pit);
+            }
+            for py in 5..=7 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, 11, py, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Pit);
+            }
+
+            let prism_a = map_local(rx, ry, rw, rh, 6, 8, flip_x, flip_y);
+            let prism_b = map_local(rx, ry, rw, rh, 11, 8, flip_x, flip_y);
+            let sensor_tile = map_local(rx, ry, rw, rh, 11, 4, flip_x, flip_y);
+
+            for pt in [prism_a, prism_b] {
+                map.set_tile(pt.0, pt.1, TileKind::PrismPedestal);
+                map.prism_pedestals.push(PrismPedestalState {
+                    tile: pt,
+                    respawn_timer: 0.0,
+                });
+                map.initial_props.push(PropSpawn {
+                    kind: PropKind::GlassPrism,
+                    x: pt.0 as f32 + 0.5,
+                    y: pt.1 as f32 + 0.5,
+                    relic_kind: None,
+                    pedestal_tile: Some(pt),
+                    vine_bound: false,
+                    anchor_pos: None,
+                });
+            }
+            map.set_tile(sensor_tile.0, sensor_tile.1, TileKind::BeamSensor);
+            map.puzzle_links.push(PuzzleLink {
+                id: puzzle_id,
+                trigger_kind: PuzzleTriggerKind::DoubleBeamSensor,
+                trigger_tile: sensor_tile,
+                secondary_tile: Some(prism_b),
+                gate_tiles,
+                unlocked: false,
+            });
+            "Twin Prisms".to_string()
+        }
+
+        PuzzleVariant::DemolitionVault => {
+            // Demolition Vault ("Powder Run"):
+            // - A water moat (6..=11, 5..=7) leads to a recessed CrackedWall BlastSeal at (12, 6),
+            //   flanked by thick stone bunker walls (6..=12, 4), (6..=12, 8), (13, 5..=7).
+            // - Respawning OilCask sits at (4, 6). Freeze the water lane, Shield-shove the OilCask
+            //   down the ice right against the CrackedWall, then ignite it (or drop a heavy explosion) to blow the seal!
+            for ly in 5..=7 {
+                for lx in 6..=11 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                    map.set_tile(tx, ty, TileKind::Water);
+                }
+            }
+            for lx in 6..=13 {
+                let (nx, ny) = map_local(rx, ry, rw, rh, lx, 4, flip_x, flip_y);
+                let (sx, sy) = map_local(rx, ry, rw, rh, lx, 8, flip_x, flip_y);
+                map.set_tile(nx, ny, TileKind::Wall);
+                map.set_tile(sx, sy, TileKind::Wall);
+            }
+            for ly in 5..=7 {
+                let (ex, ey) = map_local(rx, ry, rw, rh, 13, ly, flip_x, flip_y);
+                map.set_tile(ex, ey, TileKind::Wall);
+            }
+            let cask_tile = map_local(rx, ry, rw, rh, 4, 6, flip_x, flip_y);
+            map.cask_pedestals.push(PrismPedestalState {
+                tile: cask_tile,
+                respawn_timer: 0.0,
+            });
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::OilCask,
+                x: cask_tile.0 as f32 + 0.5,
+                y: cask_tile.1 as f32 + 0.5,
+                relic_kind: None,
+                pedestal_tile: Some(cask_tile),
+                vine_bound: false,
+                anchor_pos: None,
+            });
+
+            let seal_tile = map_local(rx, ry, rw, rh, 12, 6, flip_x, flip_y);
+            map.set_tile(seal_tile.0, seal_tile.1, TileKind::CrackedWall);
+            map.puzzle_links.push(PuzzleLink {
+                id: puzzle_id,
+                trigger_kind: PuzzleTriggerKind::BlastSeal,
+                trigger_tile: seal_tile,
+                secondary_tile: None,
+                gate_tiles,
+                unlocked: false,
+            });
+            "Powder Run".to_string()
+        }
+
+        PuzzleVariant::ResonanceLock => {
+            // Resonance Lock ("Bell Alcove"):
+            // - A resonant altar tile (`BeamSensor` visually glowing at center (9, 6)) surrounded by a shallow
+            //   water ring (8..=10, 5..=7) and four flanking stone pillars at (6, 4), (12, 4), (6, 8), (12, 8).
+            // - Normal beams/Fireballs/boulders do NOT trip `ResonanceBell` — raise a `ShieldDome` (`S+S` Forward)
+            //   near the alcove and superheat it with `Fire` into a `MoltenBell` so its resonant detonation unlocks the gate!
+            for ly in 5..=7 {
+                for lx in 8..=10 {
+                    if lx == 9 && ly == 6 {
+                        continue;
+                    }
+                    let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                    map.set_tile(tx, ty, TileKind::Water);
+                }
+            }
+            for &(dx, dy) in &[(6, 4), (12, 4), (6, 8), (12, 8)] {
+                let (tx, ty) = map_local(rx, ry, rw, rh, dx, dy, flip_x, flip_y);
+                map.set_tile(tx, ty, TileKind::Wall);
+            }
+            let bell_tile = map_local(rx, ry, rw, rh, 9, 6, flip_x, flip_y);
+            map.set_tile(bell_tile.0, bell_tile.1, TileKind::BeamSensor);
+            map.puzzle_links.push(PuzzleLink {
+                id: puzzle_id,
+                trigger_kind: PuzzleTriggerKind::ResonanceBell,
+                trigger_tile: bell_tile,
+                secondary_tile: None,
+                gate_tiles,
+                unlocked: false,
+            });
+            "Bell Alcove".to_string()
+        }
+
+        PuzzleVariant::WeightAndIce => {
+            // Weight & Ice ("Twin Scales"):
+            // - Two PressurePlates spaced 6 tiles apart: Plate A at (6, 4) and Plate B at (12, 8).
+            // - A StoneBoulder spawns at (4, 4) — shove it onto Plate A to lock Plate A down,
+            //   then weight Plate B with a `ShieldMonolith` / `IceWall` / your wizard (or a co-op partner)!
+            // - Both plates must be weighted simultaneously to unlock the gate!
+            let plate_a = map_local(rx, ry, rw, rh, 6, 4, flip_x, flip_y);
+            let plate_b = map_local(rx, ry, rw, rh, 12, 8, flip_x, flip_y);
+            map.set_tile(plate_a.0, plate_a.1, TileKind::PressurePlate);
+            map.set_tile(plate_b.0, plate_b.1, TileKind::PressurePlate);
+
+            // Neat stone bumper behind Plate A so the boulder stops cleanly right on top of it!
+            let bumper = map_local(rx, ry, rw, rh, 7, 4, flip_x, flip_y);
+            map.set_tile(bumper.0, bumper.1, TileKind::Wall);
+            // Decorative central water basin separating the two scales cleanly
+            for ly in 5..=7 {
+                for lx in 8..=10 {
+                    let (tx, ty) = map_local(rx, ry, rw, rh, lx, ly, flip_x, flip_y);
+                    map.set_tile(tx, ty, TileKind::Water);
+                }
+            }
+
+            let boulder_tile = map_local(rx, ry, rw, rh, 4, 4, flip_x, flip_y);
+            map.initial_props.push(PropSpawn {
+                kind: PropKind::StoneBoulder,
+                x: boulder_tile.0 as f32 + 0.5,
+                y: boulder_tile.1 as f32 + 0.5,
+                relic_kind: None,
+                pedestal_tile: Some(boulder_tile),
+                vine_bound: false,
+                anchor_pos: None,
+            });
+            map.puzzle_links.push(PuzzleLink {
+                id: puzzle_id,
+                trigger_kind: PuzzleTriggerKind::DualPressurePlate,
+                trigger_tile: plate_a,
+                secondary_tile: Some(plate_b),
+                gate_tiles,
+                unlocked: false,
+            });
+            "Twin Scales".to_string()
+        }
+
+        PuzzleVariant::IceAlley => {
+            // Ice Alley ("Glacier Bowl"):
+            // - A gleaming 1-tile bowling lane (6..=12, 6) flanked by Pit gutters (6..=12, 5) & (6..=12, 7)
+            //   and a stone bumper at (13, 6).
+            // - Pre-laid Ice runway (5..=11, 6) invites a running start — freeze the lane or sprint in and
+            //   hit `Self-Cast Ice` to slide as a frozen ice block straight into the recessed PressurePlate at (12, 6)!
+            for lx in 6..=12 {
+                let (nx, ny) = map_local(rx, ry, rw, rh, lx, 5, flip_x, flip_y);
+                let (sx, sy) = map_local(rx, ry, rw, rh, lx, 7, flip_x, flip_y);
+                map.set_tile(nx, ny, TileKind::Pit);
+                map.set_tile(sx, sy, TileKind::Pit);
+            }
+            for ly in 5..=7 {
+                let (ex, ey) = map_local(rx, ry, rw, rh, 13, ly, flip_x, flip_y);
+                map.set_tile(ex, ey, TileKind::Wall);
+            }
+            for lx in 5..=11 {
+                let (tx, ty) = map_local(rx, ry, rw, rh, lx, 6, flip_x, flip_y);
+                map.set_overlay(tx, ty, TileOverlayKind::Ice, PERMANENT_OVERLAY_TTL);
+            }
+            let plate_tile = map_local(rx, ry, rw, rh, 12, 6, flip_x, flip_y);
+            map.set_tile(plate_tile.0, plate_tile.1, TileKind::PressurePlate);
+            map.puzzle_links.push(PuzzleLink {
+                id: puzzle_id,
+                trigger_kind: PuzzleTriggerKind::BowlingImpact,
+                trigger_tile: plate_tile,
+                secondary_tile: None,
+                gate_tiles,
+                unlocked: false,
+            });
+            "Glacier Bowl".to_string()
         }
     }
 }
@@ -1372,15 +1732,28 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
     let relic_branch = find_free_neighbor(&[1, 3, 2, 0], &mut occupied, &mut rng);
     let secret_branch = find_free_neighbor(&[3, 1, 2, 4, 0], &mut occupied, &mut rng);
 
-    // 3. Shuffle-bag of 3 puzzle types -> pick 2 distinct puzzles for this floor!
+    // 3. Shuffle-bag of all 9 puzzle variants -> pick 2 distinct puzzle mechanics for this floor!
     let mut puzzle_bag = [
         PuzzleVariant::IceBoulder,
         PuzzleVariant::GlassPrism,
         PuzzleVariant::VoltSluice,
+        PuzzleVariant::OvergrownLock,
+        PuzzleVariant::DoubleRefraction,
+        PuzzleVariant::DemolitionVault,
+        PuzzleVariant::ResonanceLock,
+        PuzzleVariant::WeightAndIce,
+        PuzzleVariant::IceAlley,
     ];
     for i in (1..puzzle_bag.len()).rev() {
         let j = rng.gen_range(0..=i);
         puzzle_bag.swap(i, j);
+    }
+    // Ensure Gate I and Gate II never both roll BlastSeal (`OvergrownLock` + `DemolitionVault`)
+    let is_blast = |v: PuzzleVariant| {
+        matches!(v, PuzzleVariant::OvergrownLock | PuzzleVariant::DemolitionVault)
+    };
+    if is_blast(puzzle_bag[0]) && is_blast(puzzle_bag[1]) {
+        puzzle_bag.swap(1, 2);
     }
 
     let mut templates = [
@@ -1462,15 +1835,18 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         (r0x as f32 + 9.5, r0y as f32 + 5.5),
         (r0x as f32 + 9.5, r0y as f32 + 7.5),
     ];
-    if biome_uses_ambient_fires(b0) {
-        for &(dx, dy) in &[(3, 2), (14, 2), (3, 9), (14, 9)] {
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: (r0x + dx) as f32 + 0.5,
-                y: (r0y + dy) as f32 + 0.5,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+    if let Some(light_kind) = ambient_light_prop_for_biome(b0) {
+        let spots: &[(u16, u16)] = if light_kind == PropKind::LanternPost {
+            &[(3, 2), (14, 9)]
+        } else {
+            &[(3, 2), (14, 2), (3, 9), (14, 9)]
+        };
+        for &(dx, dy) in spots {
+            map.initial_props.push(PropSpawn::simple(
+                light_kind,
+                (r0x + dx) as f32 + 0.5,
+                (r0y + dy) as f32 + 0.5,
+            ));
         }
     }
     let r0 = RoomInfo {
@@ -1650,35 +2026,36 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             y: ptile.1 as f32 + 0.5,
             relic_kind: None,
             pedestal_tile: Some(ptile),
+            vine_bound: false,
+            anchor_pos: None,
         });
     }
     for &(dx, dy) in &[(5, 5), (12, 6)] {
-        map.initial_props.push(PropSpawn {
-            kind: PropKind::StoneBoulder,
-            x: (r5x + dx) as f32 + 0.5,
-            y: (r5y + dy) as f32 + 0.5,
-            relic_kind: None,
-            pedestal_tile: None,
-        });
+        map.initial_props.push(PropSpawn::simple(
+            PropKind::StoneBoulder,
+            (r5x + dx) as f32 + 0.5,
+            (r5y + dy) as f32 + 0.5,
+        ));
     }
     for &(dx, dy) in &[(14, 3), (14, 8)] {
-        map.initial_props.push(PropSpawn {
-            kind: PropKind::OilCask,
-            x: (r5x + dx) as f32 + 0.5,
-            y: (r5y + dy) as f32 + 0.5,
-            relic_kind: None,
-            pedestal_tile: None,
-        });
+        map.initial_props.push(PropSpawn::simple(
+            PropKind::OilCask,
+            (r5x + dx) as f32 + 0.5,
+            (r5y + dy) as f32 + 0.5,
+        ));
     }
-    if biome_uses_ambient_fires(b5) {
-        for &(dx, dy) in &[(3, 3), (15, 2), (3, 8), (15, 9)] {
-            map.initial_props.push(PropSpawn {
-                kind: PropKind::Torch,
-                x: (r5x + dx) as f32 + 0.5,
-                y: (r5y + dy) as f32 + 0.5,
-                relic_kind: None,
-                pedestal_tile: None,
-            });
+    if let Some(light_kind) = ambient_light_prop_for_biome(b5) {
+        let spots: &[(u16, u16)] = if light_kind == PropKind::LanternPost {
+            &[(3, 3), (15, 9)]
+        } else {
+            &[(3, 3), (15, 2), (3, 8), (15, 9)]
+        };
+        for &(dx, dy) in spots {
+            map.initial_props.push(PropSpawn::simple(
+                light_kind,
+                (r5x + dx) as f32 + 0.5,
+                (r5y + dy) as f32 + 0.5,
+            ));
         }
     }
 
@@ -1742,6 +2119,8 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             y: (sy + 6) as f32 + 0.5,
             relic_kind: Some(secret_relic),
             pedestal_tile: None,
+            vine_bound: false,
+            anchor_pos: None,
         });
         map.initial_props.push(PropSpawn {
             kind: PropKind::CursedAltarProp,
@@ -1749,16 +2128,16 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             y: (sy + 6) as f32 + 0.5,
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
+            vine_bound: false,
+            anchor_pos: None,
         });
-        if biome_uses_ambient_fires(b6) {
+        if let Some(light_kind) = ambient_light_prop_for_biome(b6) {
             for &(dx, dy) in &[(3, 3), (14, 8)] {
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::Torch,
-                    x: (sx + dx) as f32 + 0.5,
-                    y: (sy + dy) as f32 + 0.5,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(
+                    light_kind,
+                    (sx + dx) as f32 + 0.5,
+                    (sy + dy) as f32 + 0.5,
+                ));
             }
         }
         rooms.push(RoomInfo {
@@ -1801,6 +2180,8 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             y: (by + 6) as f32 + 0.5,
             relic_kind: Some(side_relic),
             pedestal_tile: None,
+            vine_bound: false,
+            anchor_pos: None,
         });
         map.initial_props.push(PropSpawn {
             kind: PropKind::CursedAltarProp,
@@ -1808,16 +2189,16 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             y: (by + 6) as f32 + 0.5,
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
+            vine_bound: false,
+            anchor_pos: None,
         });
-        if biome_uses_ambient_fires(b7) {
+        if let Some(light_kind) = ambient_light_prop_for_biome(b7) {
             for &(dx, dy) in &[(3, 3), (14, 8)] {
-                map.initial_props.push(PropSpawn {
-                    kind: PropKind::Torch,
-                    x: (bx + dx) as f32 + 0.5,
-                    y: (by + dy) as f32 + 0.5,
-                    relic_kind: None,
-                    pedestal_tile: None,
-                });
+                map.initial_props.push(PropSpawn::simple(
+                    light_kind,
+                    (bx + dx) as f32 + 0.5,
+                    (by + dy) as f32 + 0.5,
+                ));
             }
         }
         rooms.push(RoomInfo {
@@ -1882,7 +2263,11 @@ fn bfs_reachable(
             }
             let t = map.tile(nx, ny);
             let passable = match t {
-                TileKind::Wall | TileKind::Void | TileKind::Pit => false,
+                TileKind::Wall
+                | TileKind::Void
+                | TileKind::Pit
+                | TileKind::RockOutcrop
+                | TileKind::InteriorTree => false,
                 TileKind::PortcullisClosed => pass_gates,
                 TileKind::CrackedWall => pass_cracked,
                 _ => true,
@@ -2027,6 +2412,57 @@ pub fn verify_floor_solvable(map: &DungeonMap) -> Result<(), String> {
                 let player_pool_x = (sx as i32 + dir_to_pool * 9) as u16;
                 if !reach[map.idx(player_pool_x, sy)] {
                     return Err("VoltSluice player-side water channel is not reachable".into());
+                }
+            }
+            PuzzleTriggerKind::BlastSeal => {
+                let (sx, sy) = link.trigger_tile;
+                if map.tile(sx as i32, sy as i32) != TileKind::CrackedWall {
+                    return Err(format!("BlastSeal tile ({}, {}) is not CrackedWall", sx, sy));
+                }
+                if map.cask_pedestals.is_empty() {
+                    return Err("BlastSeal puzzle missing respawning OilCask pedestal".into());
+                }
+            }
+            PuzzleTriggerKind::DoubleBeamSensor => {
+                let (sx, sy) = link.trigger_tile;
+                let pb = link
+                    .secondary_tile
+                    .ok_or_else(|| "DoubleBeamSensor missing secondary Prism B tile".to_string())?;
+                if pb.0 != sx || pb.1 == sy {
+                    return Err("DoubleBeamSensor Prism B must align vertically with BeamSensor".into());
+                }
+                let pa = map
+                    .prism_pedestals
+                    .iter()
+                    .find(|p| p.tile.1 == pb.1 && p.tile.0 != pb.0 && p.tile.0.abs_diff(pb.0) <= 6)
+                    .ok_or_else(|| "DoubleBeamSensor missing aligned Prism A".to_string())?;
+                if !reach[map.idx(pa.tile.0, pa.tile.1)] {
+                    return Err("DoubleBeamSensor Prism A is not reachable".into());
+                }
+            }
+            PuzzleTriggerKind::ResonanceBell => {
+                let (bx, by) = link.trigger_tile;
+                // Verify player can reach within 3 tiles of the bell shrine to raise a ShieldDome!
+                let near_ok = [(bx.saturating_sub(2), by), (bx + 2, by), (bx, by.saturating_sub(2)), (bx, by + 2)]
+                    .iter()
+                    .any(|&(nx, ny)| map.in_bounds(nx as i32, ny as i32) && reach[map.idx(nx, ny)]);
+                if !near_ok {
+                    return Err("ResonanceBell shrine is not reachable within Dome radius".into());
+                }
+            }
+            PuzzleTriggerKind::DualPressurePlate => {
+                let (ax, ay) = link.trigger_tile;
+                let (bx, by) = link
+                    .secondary_tile
+                    .ok_or_else(|| "DualPressurePlate missing secondary plate".to_string())?;
+                if !reach[map.idx(ax, ay)] || !reach[map.idx(bx, by)] {
+                    return Err("DualPressurePlate plates must both be reachable".into());
+                }
+            }
+            PuzzleTriggerKind::BowlingImpact => {
+                let (px, py) = link.trigger_tile;
+                if !reach[map.idx(px, py)] {
+                    return Err("IceAlley bowling PressurePlate is not reachable".into());
                 }
             }
         }

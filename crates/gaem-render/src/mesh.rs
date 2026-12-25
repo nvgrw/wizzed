@@ -20,6 +20,71 @@ pub const WATER_Y: f32 = -0.12;
 pub const WATER_FLOOR_Y: f32 = -0.24;
 pub const PIT_DEPTH: f32 = -2.2;
 
+/// Purely visual, deterministic smooth 3D outdoor ground heightfield (`0.0 .. +0.14` tiles).
+/// Smoothly clamps to `0.0` in indoor biomes and within `1.5` tiles of walls, water, pits,
+/// doors, gates, pedestals, plates, rock outcrops, and interior trees — zero seams, zero physics drift!
+#[inline]
+pub fn ground_height(snap: &WorldSnapshot, x: f32, z: f32) -> f32 {
+    let biome = biome_at_pos(snap, x, z);
+    if !biome.is_outdoor() {
+        return 0.0;
+    }
+    let w = snap.map.width as i32;
+    let h = snap.map.height as i32;
+    if w <= 0 || h <= 0 || snap.map.tiles.len() != (w * h) as usize {
+        return 0.0;
+    }
+    // Clamp smoothly to 0.0 whenever any non-Floor tile lies within ~1.5 tiles!
+    let cx = x.floor() as i32;
+    let cz = z.floor() as i32;
+    let mut min_flat_d2 = 9.0_f32;
+    for ty in (cz - 2)..=(cz + 2) {
+        for tx in (cx - 2)..=(cx + 2) {
+            let t = if tx < 0 || ty < 0 || tx >= w || ty >= h {
+                TileKind::Void
+            } else {
+                snap.map.tiles[(ty * w + tx) as usize]
+            };
+            if t != TileKind::Floor {
+                let bx = x.clamp(tx as f32, tx as f32 + 1.0);
+                let bz = z.clamp(ty as f32, ty as f32 + 1.0);
+                let d2 = (x - bx) * (x - bx) + (z - bz) * (z - bz);
+                if d2 < min_flat_d2 {
+                    min_flat_d2 = d2;
+                }
+            }
+        }
+    }
+    if min_flat_d2 <= 0.15 * 0.15 {
+        return 0.0;
+    }
+    let edge_t = ((min_flat_d2.sqrt() - 0.15) / 1.35).clamp(0.0, 1.0);
+    let mask = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+    let phase = (snap.map.biome_seed & 1023) as f32 * 0.017;
+    let raw = match biome {
+        BiomeKind::DesertOasis => {
+            // Sweeping diagonal wind-carved sand dunes
+            let u = x * 0.42 + z * 0.24 + phase;
+            let v = -x * 0.18 + z * 0.36 - phase * 0.6;
+            0.5 + 0.36 * u.sin() + 0.14 * v.cos()
+        }
+        BiomeKind::FrostTundra => {
+            // Broad pillowy alpine snowdrifts
+            let w1 = (x * 0.32 + phase).sin() * (z * 0.28 - phase).cos();
+            let w2 = ((x - z) * 0.22 + phase * 0.7).sin();
+            0.5 + 0.34 * w1 + 0.16 * w2
+        }
+        BiomeKind::HighlandRuins | BiomeKind::AutumnSanctuary => {
+            // Gentle rolling meadow / autumn glade knolls
+            let w1 = (x * 0.35 + phase).sin() * (z * 0.33 + phase * 0.5).cos();
+            let w2 = ((x + z) * 0.26 - phase).cos();
+            0.5 + 0.32 * w1 + 0.18 * w2
+        }
+        _ => 0.0,
+    };
+    (raw.clamp(0.0, 1.0) * 0.135) * mask
+}
+
 /// 16×16-tile static geometry chunk index range + world XZ AABB for fast frustum/radius culling.
 #[derive(Debug, Clone, Copy)]
 pub struct DungeonChunk {
@@ -510,6 +575,11 @@ pub fn build_dungeon_chunks(
                     if tile == TileKind::Void {
                         continue;
                     }
+                    // RockOutcrop & InteriorTree render sculpted 3D formations in `scene.rs` atop natural biome ground!
+                    let visual_tile = match tile {
+                        TileKind::RockOutcrop | TileKind::InteriorTree => TileKind::Floor,
+                        other => other,
+                    };
                     let x0 = tx as f32;
                     let x1 = x0 + 1.0;
                     let z0 = ty as f32;
@@ -600,7 +670,7 @@ pub fn build_dungeon_chunks(
                     }
 
                     // 2. Solid walls, cracked secret walls, closed portcullises
-                    if is_wall_block(tile) {
+                    if is_wall_block(visual_tile) {
                         let (top_uv, side_uv, em) = match tile {
                             TileKind::CrackedWall => (wall_top_uv, cracked_uv, 0.14),
                             TileKind::PortcullisClosed => (portcullis_uv, portcullis_uv, 0.0),
@@ -924,7 +994,7 @@ pub fn build_dungeon_chunks(
                     let adj_wall = adj_wall_n || adj_wall_s || adj_wall_e || adj_wall_w;
 
                     let mut is_carpet = false;
-                    let (floor_sp, em) = match tile {
+                    let (floor_sp, em) = match visual_tile {
                         TileKind::Floor => {
                             let mut chosen: Option<(SpriteId, f32)> = None;
 
@@ -1050,12 +1120,29 @@ pub fn build_dungeon_chunks(
                     let c_se = corner_ao(1, 1);
                     let c_sw = corner_ao(-1, 1);
 
+                    // Subtle 3D outdoor ground undulations evaluated at shared integer corners (zero cracks!)
+                    let (h00, h10, h11, h01, floor_n) = if pal.outdoor && visual_tile == TileKind::Floor {
+                        let y00 = ground_height(snap, x0, z0);
+                        let y10 = ground_height(snap, x1, z0);
+                        let y11 = ground_height(snap, x1, z1);
+                        let y01 = ground_height(snap, x0, z1);
+                        let n = Vec3::new(
+                            (y00 - y10) + (y01 - y11),
+                            2.0,
+                            (y00 - y01) + (y10 - y11),
+                        )
+                        .normalize_or_zero();
+                        (y00, y10, y11, y01, n.to_array())
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0, [0.0, 1.0, 0.0])
+                    };
+
                     out.push_quad(
-                        [x0, 0.0, z0],
-                        [x1, 0.0, z0],
-                        [x1, 0.0, z1],
-                        [x0, 0.0, z1],
-                        [0.0, 1.0, 0.0],
+                        [x0, h00, z0],
+                        [x1, h10, z0],
+                        [x1, h11, z1],
+                        [x0, h01, z1],
+                        floor_n,
                         floor_sp.uv_rect(),
                         c_nw,
                         c_ne,

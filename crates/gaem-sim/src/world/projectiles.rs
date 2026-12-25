@@ -113,11 +113,10 @@ impl World {
             let sweep_end = tile_hit.map(|(_, p)| p).unwrap_or(step_pos);
             let rad = self.projectiles[i].radius;
 
-            // Brazier Blaze Boost: Fireball passing within 1.2 tiles of a lit Brazier/Torch gains +50% damage!
+            // Brazier/Campfire Blaze Boost: Fireball passing within 1.2 tiles of a lit fire gains +50% damage!
             if kind == ProjectileKind::Fireball && !self.projectiles[i].brazier_boosted {
                 let boosted_pos = self.props.iter().find_map(|pr| {
-                    if pr.active
-                        && pr.kind == PropKind::Torch
+                    if super::prop_is_lit_fire(pr.kind, pr.active, pr.heat)
                         && segment_circle_hit_t(prev_pos, sweep_end, pr.pos, BRAZIER_BOOST_RANGE).is_some()
                     {
                         Some(pr.pos)
@@ -147,9 +146,21 @@ impl World {
                 }
                 if matches!(
                     prop.kind,
-                    PropKind::Torch | PropKind::RelicPickup | PropKind::CursedAltarProp
+                    PropKind::Brazier
+                        | PropKind::LanternPost
+                        | PropKind::ConduitGrate
+                        | PropKind::RelicPickup
+                        | PropKind::CursedAltarProp
                 ) {
                     continue;
+                }
+                // Let Fireballs fly over lit Campfires for Blaze Boost; only collide to relight doused ones or douse with Ice!
+                if prop.kind == PropKind::Campfire {
+                    let should_hit = (kind == ProjectileKind::Icicle && prop.heat > 0.1)
+                        || (kind == ProjectileKind::Fireball && prop.heat <= 0.1);
+                    if !should_hit {
+                        continue;
+                    }
                 }
                 if let Some(t) = segment_circle_hit_t(prev_pos, sweep_end, prop.pos, prop.radius + rad)
                 {
@@ -224,6 +235,16 @@ impl World {
             }
 
             self.projectiles[i].pos = step_pos;
+            if kind == ProjectileKind::Fireball {
+                let ftx = step_pos.x.floor() as i32;
+                let fty = step_pos.y.floor() as i32;
+                if matches!(
+                    self.map.overlay(ftx, fty),
+                    TileOverlayKind::Vines | TileOverlayKind::Web
+                ) {
+                    self.paint_tile_overlay(ftx as u16, fty as u16, TileOverlayKind::Fire, 4.5, owner);
+                }
+            }
             if self.projectiles[i].ttl <= 0.0 {
                 to_remove[i] = true;
                 if matches!(
@@ -403,13 +424,28 @@ impl World {
                     }
                 }
             }
+            PropKind::Campfire => {
+                if proj.kind == ProjectileKind::Icicle {
+                    self.douse_campfire(prop_idx);
+                } else if proj.kind == ProjectileKind::Fireball {
+                    self.relight_campfire(prop_idx);
+                }
+            }
             PropKind::StoneBoulder
             | PropKind::ShieldMonolith
             | PropKind::TeslaTurret
             | PropKind::MoltenBell
-            | PropKind::Torch
+            | PropKind::Brazier
+            | PropKind::LanternPost
+            | PropKind::ConduitGrate
             | PropKind::RelicPickup
             | PropKind::CursedAltarProp => {}
+        }
+        if proj.kind == ProjectileKind::Fireball
+            && prop_idx < self.props.len()
+            && self.props[prop_idx].vine_bound
+        {
+            self.burn_vine_prop(prop_idx, proj.owner);
         }
     }
 

@@ -160,7 +160,7 @@ fn solve_puzzle(
                 .initial_props
                 .iter()
                 .filter(|p| {
-                    p.kind == PropKind::Torch
+                    p.kind == PropKind::ConduitGrate
                         && p.x >= rx
                         && p.x < rx + room.w as f32
                         && p.y >= ry
@@ -177,10 +177,9 @@ fn solve_puzzle(
                 world.debug_teleport_player(p1, bollard.x - dir_x * 1.0, bollard.y);
                 queue_and_cast(world, p1, &[Element::Fire, Element::Ice], (dir_x, 0.0), CastMode::AoE);
                 step_and_collect(world, 3, all_events);
-
                 world.debug_teleport_player(p2, bollard.x - dir_x * 4.5, bollard.y);
                 queue_and_cast(world, p2, &[Element::Shock], (dir_x, 0.0), CastMode::Forward);
-                for _ in 0..15 {
+                for _ in 0..12 {
                     world.apply_input(
                         p2,
                         PlayerInput {
@@ -192,17 +191,128 @@ fn solve_puzzle(
                     );
                     step_and_collect(world, 1, all_events);
                 }
+                world.apply_input(p2, PlayerInput { cast_forward_down: false, ..Default::default() });
+                step_and_collect(world, 5, all_events);
+            }
+        }
+        PuzzleTriggerKind::BlastSeal => {
+            // Either Briar Fuse (has ConduitGrate + vine-bound boulder) OR Powder Run (respawning OilCask on player side)
+            let has_grate = world.map().initial_props.iter().any(|p| {
+                p.kind == PropKind::ConduitGrate
+                    && p.x >= rx
+                    && p.x < rx + room.w as f32
+                    && p.y >= ry
+                    && p.y < ry + room.h as f32
+            });
+            if has_grate {
+                if let Some(grate) = world.map().initial_props.iter().find(|p| {
+                    p.kind == PropKind::ConduitGrate
+                        && p.x >= rx
+                        && p.x < rx + room.w as f32
+                        && p.y >= ry
+                        && p.y < ry + room.h as f32
+                }).cloned() {
+                    let dir_x = ((trigger_tile.0 as f32 + 0.5) - grate.x).signum();
+                    world.debug_teleport_player(p1, grate.x - dir_x * 1.6, grate.y);
+                    queue_and_cast(world, p1, &[Element::Fire], (dir_x, 0.0), CastMode::AoE);
+                    step_and_collect(world, 140, all_events);
+                }
+            } else if let Some(cask) = world.map().initial_props.iter().find(|p| {
+                p.kind == PropKind::OilCask
+                    && p.x >= rx
+                    && p.x < rx + room.w as f32
+                    && p.y >= ry
+                    && p.y < ry + room.h as f32
+            }).cloned() {
+                let dx = ((trigger_tile.0 as f32 + 0.5) - cask.x).signum();
+                world.debug_teleport_player(p2, cask.x + dx * 1.0, cask.y);
+                queue_and_cast(world, p2, &[Element::Ice, Element::Ice], (dx, 0.0), CastMode::Forward);
+                step_and_collect(world, 60, all_events);
+                world.debug_teleport_player(p1, cask.x - dx * 1.1, cask.y);
+                queue_and_cast(world, p1, &[Element::Shield, Element::Shield], (dx, 0.0), CastMode::AoE);
+                step_and_collect(world, 60, all_events);
+                world.debug_teleport_player(p1, cask.x + dx * 1.0, cask.y);
+                queue_and_cast(world, p1, &[Element::Fire], (dx, 0.0), CastMode::Forward);
+                step_and_collect(world, 60, all_events);
+            }
+        }
+        PuzzleTriggerKind::DoubleBeamSensor => {
+            if let Some(link) = world
+                .map()
+                .puzzle_links
+                .iter()
+                .find(|l| l.trigger_kind == PuzzleTriggerKind::DoubleBeamSensor && l.trigger_tile == trigger_tile)
+                .cloned()
+            {
+                if let Some(pb) = link.secondary_tile {
+                    if let Some(pa) = world.map().prism_pedestals.iter().find(|p| p.tile.1 == pb.1 && p.tile.0 != pb.0).cloned() {
+                        let (px, py) = (pa.tile.0 as f32 + 0.5, pa.tile.1 as f32 + 0.5);
+                        let stand_dy = if (py - ry) >= room.h as f32 * 0.5 { -1.0 } else { 1.0 };
+                        let aim_y = -stand_dy;
+                        world.debug_teleport_player(p2, px, py + stand_dy * 3.0);
+                        queue_and_cast(world, p2, &[Element::Shock], (0.0, aim_y), CastMode::Forward);
+                        for _ in 0..15 {
+                            world.apply_input(
+                                p2,
+                                PlayerInput {
+                                    aim_x: 0.0,
+                                    aim_y,
+                                    cast_forward_down: true,
+                                    ..Default::default()
+                                },
+                            );
+                            step_and_collect(world, 1, all_events);
+                        }
+                        world.apply_input(p2, PlayerInput { cast_forward_down: false, ..Default::default() });
+                        step_and_collect(world, 5, all_events);
+                    }
+                }
+            }
+        }
+        PuzzleTriggerKind::ResonanceBell => {
+            let (bx, by) = (trigger_tile.0 as f32 + 0.5, trigger_tile.1 as f32 + 0.5);
+            world.debug_teleport_player(p1, bx - 2.5, by);
+            queue_and_cast(world, p1, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::Forward);
+            step_and_collect(world, 4, all_events);
+            queue_and_cast(world, p1, &[Element::Fire, Element::Fire], (1.0, 0.0), CastMode::Forward);
+            step_and_collect(world, 20, all_events);
+            queue_and_cast(world, p1, &[Element::Fire, Element::Fire], (1.0, 0.0), CastMode::Forward);
+            step_and_collect(world, 150, all_events);
+        }
+        PuzzleTriggerKind::DualPressurePlate => {
+            if let Some(link) = world
+                .map()
+                .puzzle_links
+                .iter()
+                .find(|l| l.trigger_kind == PuzzleTriggerKind::DualPressurePlate && l.trigger_tile == trigger_tile)
+                .cloned()
+            {
+                if let Some(pb) = link.secondary_tile {
+                    world.debug_teleport_player(p1, trigger_tile.0 as f32 + 0.5, trigger_tile.1 as f32 + 0.5);
+                    world.debug_teleport_player(p2, pb.0 as f32 + 0.5, pb.1 as f32 + 0.5);
+                    step_and_collect(world, 6, all_events);
+                }
+            }
+        }
+        PuzzleTriggerKind::BowlingImpact => {
+            let (px, py) = (trigger_tile.0 as f32 + 0.5, trigger_tile.1 as f32 + 0.5);
+            let dir_x = if px > rx + room.w as f32 * 0.5 { 1.0 } else { -1.0 };
+            world.debug_teleport_player(p1, px - dir_x * 4.5, py);
+            for _ in 0..24 {
                 world.apply_input(
-                    p2,
+                    p1,
                     PlayerInput {
+                        move_x: dir_x,
+                        move_y: 0.0,
                         aim_x: dir_x,
                         aim_y: 0.0,
-                        cast_forward_down: false,
                         ..Default::default()
                     },
                 );
-                step_and_collect(world, 5, all_events);
+                step_and_collect(world, 1, all_events);
             }
+            queue_and_cast(world, p1, &[Element::Ice], (dir_x, 0.0), CastMode::SelfCast);
+            step_and_collect(world, 60, all_events);
         }
     }
 }

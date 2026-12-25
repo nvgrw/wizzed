@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use gaem_proto::{Element, EnemyKind, PlayerId, RelicKind, SimEvent, TileKind, TileOverlayKind};
+use gaem_proto::{
+    Element, EnemyKind, PlayerId, PropKind, RelicKind, SimEvent, TileKind, TileOverlayKind,
+};
 use glam::Vec2;
 
 use crate::dungeon::PuzzleTriggerKind;
@@ -177,6 +179,15 @@ impl World {
                     self.spawn_floating_text(tile_pos, "STEAM BLAST!", [180, 240, 255], 1.0);
                 }
             }
+            // Fire onto Vines -> Ignite into Fire fuse & free nearby vine-bound props!
+            (TileOverlayKind::Vines, TileOverlayKind::Fire) => {
+                self.map.set_overlay(tx, ty, TileOverlayKind::Fire, 4.5);
+                self.burn_vines_near(tile_pos, 1.5, owner);
+            }
+            // Fire onto Web -> Instant chain-burn flash across connected Crypt/Citadel spiderwebs!
+            (TileOverlayKind::Web, TileOverlayKind::Fire) => {
+                self.chain_burn_webs_from(tx, ty);
+            }
             // Fire onto Water -> Steam
             (_, TileOverlayKind::Fire) if base == TileKind::Water => {
                 self.map.set_overlay(tx, ty, TileOverlayKind::Steam, 5.5);
@@ -258,12 +269,14 @@ impl World {
         let w = self.map.width as usize;
         let h = self.map.height as usize;
 
-        // Fire propagation through adjacent Oil tiles (sparse O(active_overlays), never scans 4,368 tiles!)
+        // Fire propagation through adjacent Oil & creeping Vines fuse tiles (sparse O(active_overlays)!)
         self.fire_spread_timer -= dt;
         if self.fire_spread_timer <= 0.0 {
-            self.fire_spread_timer = 0.14;
+            self.fire_spread_timer = 0.12;
             if !self.map.active_overlays.is_empty() {
-                let mut ignite_coords = Vec::new();
+                let mut ignite_oil = Vec::new();
+                let mut ignite_vines = Vec::new();
+                let mut burn_webs = Vec::new();
                 for &idx in &self.map.active_overlays {
                     if self.map.overlays[idx] != TileOverlayKind::Fire {
                         continue;
@@ -277,13 +290,39 @@ impl World {
                         let nx = (x as isize + dx) as usize;
                         let ny = (y as isize + dy) as usize;
                         let nidx = ny * w + nx;
-                        if self.map.overlays[nidx] == TileOverlayKind::Oil {
-                            ignite_coords.push((nx as u16, ny as u16));
+                        match self.map.overlays[nidx] {
+                            TileOverlayKind::Oil => ignite_oil.push((nx as u16, ny as u16)),
+                            TileOverlayKind::Vines => ignite_vines.push((nx as u16, ny as u16)),
+                            TileOverlayKind::Web => burn_webs.push((nx as u16, ny as u16)),
+                            _ => {}
                         }
                     }
                 }
-                for (ix, iy) in ignite_coords {
+                for (ix, iy) in ignite_oil {
                     self.map.set_overlay(ix, iy, TileOverlayKind::Fire, 5.5);
+                }
+                for (ix, iy) in ignite_vines {
+                    self.map.set_overlay(ix, iy, TileOverlayKind::Fire, 4.5);
+                    let pos = Vec2::new(ix as f32 + 0.5, iy as f32 + 0.5);
+                    self.burn_vines_near(pos, 1.45, None);
+                    // Also ignite any OilCask resting on or directly adjacent to the burning vine fuse!
+                    let casks: Vec<usize> = self
+                        .props
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            p.active
+                                && p.kind == PropKind::OilCask
+                                && p.pos.distance(pos) <= 1.25
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    for cidx in casks {
+                        self.ignite_oil_cask(cidx, None, true);
+                    }
+                }
+                for (wx, wy) in burn_webs {
+                    self.chain_burn_webs_from(wx, wy);
                 }
             }
         }
@@ -420,4 +459,41 @@ impl World {
         }
     }
 
+    /// Instantly chain-burns a connected cluster of Crypt/Citadel spiderwebs (`TileOverlayKind::Web`)
+    /// into a brief 0.85s flame flash!
+    pub(super) fn chain_burn_webs_from(&mut self, start_x: u16, start_y: u16) {
+        if self.map.overlay(start_x as i32, start_y as i32) != TileOverlayKind::Web {
+            return;
+        }
+        let mut q = VecDeque::with_capacity(24);
+        let mut visited: Vec<(u16, u16)> = Vec::with_capacity(24);
+        q.push_back((start_x, start_y));
+        visited.push((start_x, start_y));
+        let mut burned = 0usize;
+        while let Some((cx, cy)) = q.pop_front() {
+            if burned >= 24 {
+                break;
+            }
+            if self.map.overlay(cx as i32, cy as i32) == TileOverlayKind::Web {
+                self.map.set_overlay(cx, cy, TileOverlayKind::Fire, 0.85);
+                burned += 1;
+                for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if !self.map.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let nc = (nx as u16, ny as u16);
+                    if self.map.overlay(nx, ny) == TileOverlayKind::Web && !visited.contains(&nc) {
+                        visited.push(nc);
+                        q.push_back(nc);
+                    }
+                }
+            }
+        }
+        if burned > 0 {
+            let pos = Vec2::new(start_x as f32 + 0.5, start_y as f32 + 0.5);
+            self.spawn_floating_text(pos, "WEB BURNED!", [255, 168, 72], 0.95);
+        }
+    }
 }

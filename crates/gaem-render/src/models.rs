@@ -1804,6 +1804,130 @@ pub fn build_cursed_altar_mesh() -> CpuMesh {
     m
 }
 
+/// Sculpted 3D Iron-and-Stone Storm-Grate Bollard (`CharModel::ConduitGrate`):
+/// unmistakable non-flammable sluice/alley grate — heavy chamfered stone base + 4 vertical dark-iron
+/// bars + bolted iron crossbar cap so bodies/boulders stop while Steam & Shock clearly pass through!
+pub fn build_conduit_grate_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    let stone_lo = [0.36, 0.38, 0.44, 0.0];
+    let stone_hi = [0.66, 0.68, 0.74, 0.0];
+    let iron_lo = [0.18, 0.20, 0.26, -0.70];
+    let iron_hi = [0.46, 0.50, 0.58, -0.85];
+
+    // Heavy beveled stone conduit curb base (`Y = 0.0..0.18`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 0.18, 0.44, 0.44, 0.38, 0.38, 4, stone_lo, stone_hi, true, true, 0.04);
+    // 4 forged dark-iron vertical storm-grate posts (`Y = 0.16..0.94`)
+    for &(bx, bz) in &[(-0.24_f32, -0.24_f32), (0.24, -0.24), (0.24, 0.24), (-0.24, 0.24)] {
+        push_limb(&mut m, Vec3::new(bx, 0.16, bz), Vec3::new(bx, 0.94, bz), 0.052, 0.048, 6, iron_lo, iron_hi, true);
+    }
+    // 2 inner thinner grate bars for unmistakable storm-grate silhouette
+    for &(bx, bz) in &[(-0.08_f32, 0.0_f32), (0.08, 0.0)] {
+        push_limb(&mut m, Vec3::new(bx, 0.16, bz), Vec3::new(bx, 0.90, bz), 0.036, 0.036, 5, iron_lo, iron_hi, true);
+    }
+    // Bolted horizontal iron collar & top rail (`Y = 0.52` and `Y = 0.92`)
+    push_angled_box(&mut m, Vec3::new(0.0, 0.54, 0.0), Vec3::new(0.32, 0.042, 0.30), Vec3::ZERO, iron_hi, iron_lo);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.94, 0.0), Vec3::new(0.35, 0.055, 0.34), Vec3::ZERO, iron_hi, iron_lo);
+    m
+}
+
+/// Sculpted multi-lobe 3D Immovable Rock Outcrop (`CharModel::RockOutcrop`):
+/// wide-based layered craggy megalith formation (~1.05 radius before cluster scaling) with mossy/snowy
+/// shelf facets — clearly anchored & distinct from compact rollable `StoneBoulder`s!
+pub fn build_rock_outcrop_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(420, 630);
+    let rock_lo = [0.44, 0.44, 0.46, 0.0];
+    let rock_mid = [0.70, 0.70, 0.72, 0.0];
+    let rock_hi = [0.92, 0.92, 0.94, 0.0];
+
+    // Broad grounded anchor crag (`Y = 0.0..0.95`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 0.52, 0.88, 0.82, 0.74, 0.68, 7, rock_lo, rock_mid, true, false, 0.12);
+    push_frustum(&mut m, 0.0, 0.0, 0.52, 0.96, 0.74, 0.68, 0.34, 0.30, 7, rock_mid, rock_hi, false, true, 0.12);
+    // Secondary offset peak lobe (`Y = 0.0..1.28`)
+    push_frustum(&mut m, -0.28, -0.14, 0.0, 0.76, 0.58, 0.54, 0.44, 0.40, 6, rock_lo, rock_mid, true, false, 0.14);
+    push_frustum(&mut m, -0.28, -0.14, 0.76, 1.24, 0.44, 0.40, 0.14, 0.12, 6, rock_mid, rock_hi, false, true, 0.14);
+    // Low flanking shoulder boulder (`Y = 0.0..0.64`)
+    push_frustum(&mut m, 0.44, 0.24, 0.0, 0.42, 0.48, 0.44, 0.36, 0.32, 6, rock_lo, rock_mid, true, false, 0.10);
+    push_frustum(&mut m, 0.44, 0.24, 0.42, 0.66, 0.36, 0.32, 0.16, 0.14, 6, rock_mid, rock_hi, false, true, 0.10);
+    // Low rear buttress crag (`Y = 0.0..0.58`)
+    push_frustum(&mut m, 0.18, -0.44, 0.0, 0.56, 0.42, 0.38, 0.20, 0.18, 5, rock_lo, rock_hi, true, true, 0.12);
+    m
+}
+
+/// Sculpted 3D Creeping & Tethering Vine Cluster (`CharModel::VineCoil`):
+/// organic twisting braided vine tendrils with small triangular leaves (used for burnable ground
+/// vine fuses, prop-binding vine wraps, and taut vine tether cords!).
+pub fn build_vine_coil_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    let stem_lo = [0.24, 0.52, 0.18, 0.0];
+    let stem_hi = [0.46, 0.84, 0.30, 0.0];
+    let leaf_hi = [0.62, 0.96, 0.38, 0.06];
+
+    // Two intertwined sinuous vine stalks hugging Y = 0.04..0.14
+    let pts_a = [
+        Vec3::new(-0.46, 0.05, -0.18),
+        Vec3::new(-0.14, 0.10, 0.16),
+        Vec3::new(0.18, 0.08, -0.14),
+        Vec3::new(0.46, 0.05, 0.14),
+    ];
+    for w in pts_a.windows(2) {
+        push_limb(&mut m, w[0], w[1], 0.048, 0.044, 5, stem_lo, stem_hi, true);
+    }
+    let pts_b = [
+        Vec3::new(-0.34, 0.06, 0.28),
+        Vec3::new(0.0, 0.12, -0.04),
+        Vec3::new(0.36, 0.06, -0.26),
+    ];
+    for w in pts_b.windows(2) {
+        push_limb(&mut m, w[0], w[1], 0.042, 0.038, 5, stem_lo, stem_hi, true);
+    }
+    // 5 plump sculpted vine leaves sprouting along the tendrils
+    for &(lx, ly, lz, yaw) in &[
+        (-0.26_f32, 0.12_f32, 0.08_f32, 0.4_f32),
+        (0.04, 0.15, -0.02, -0.7),
+        (0.28, 0.11, -0.12, 0.9),
+        (-0.08, 0.11, -0.22, 1.5),
+        (0.16, 0.11, 0.22, -1.2),
+    ] {
+        push_angled_box(
+            &mut m,
+            Vec3::new(lx, ly, lz),
+            Vec3::new(0.11, 0.026, 0.065),
+            Vec3::new(0.18, yaw, 0.12),
+            leaf_hi,
+            stem_lo,
+        );
+    }
+    m
+}
+
+/// Sculpted 3D Radial Silk Spiderweb (`CharModel::SpiderWeb`):
+/// delicate pale-silver radial spokes and 2 concentric silk rings for Crypt & Citadel sticky webs!
+pub fn build_spider_web_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(320, 480);
+    let silk_lo = [0.72, 0.76, 0.86, 0.08];
+    let silk_hi = [0.96, 0.98, 1.0, 0.18];
+
+    let spokes = 8usize;
+    let max_r = 0.54_f32;
+    let y_mid = 0.075_f32;
+    for i in 0..spokes {
+        let ang = (i as f32 / spokes as f32) * TAU;
+        let tip = Vec3::new(ang.cos() * max_r, 0.045, ang.sin() * max_r);
+        push_limb(&mut m, Vec3::new(0.0, y_mid, 0.0), tip, 0.014, 0.010, 4, silk_hi, silk_lo, true);
+    }
+    for &ring_r in &[0.22_f32, 0.40_f32] {
+        let ry = if ring_r < 0.3 { 0.068 } else { 0.056 };
+        for i in 0..spokes {
+            let a0 = (i as f32 / spokes as f32) * TAU;
+            let a1 = ((i + 1) as f32 / spokes as f32) * TAU;
+            let p0 = Vec3::new(a0.cos() * ring_r, ry, a0.sin() * ring_r);
+            let p1 = Vec3::new(a1.cos() * ring_r, ry, a1.sin() * ring_r);
+            push_limb(&mut m, p0, p1, 0.011, 0.011, 4, silk_lo, silk_hi, false);
+        }
+    }
+    m
+}
+
 /// Validate that a `CpuMesh` is non-empty, triangle-aligned, has valid index bounds,
 /// unit-length normals, and outward CCW winding (`CullMode::Back`-safe!).
 #[cfg(test)]

@@ -168,6 +168,9 @@ impl World {
                     active: p.active,
                     owner: p.owner,
                     relic_kind: p.relic_kind,
+                    vine_bound: p.vine_bound,
+                    anchor_x: p.anchor_pos.map(|a| a.x).unwrap_or(0.0),
+                    anchor_y: p.anchor_pos.map(|a| a.y).unwrap_or(0.0),
                 })
                 .collect(),
             projectiles: self
@@ -355,6 +358,9 @@ impl World {
                     active: p.active,
                     owner: p.owner,
                     relic_kind: p.relic_kind,
+                    vine_bound: p.vine_bound,
+                    anchor_x: p.anchor_pos.map(|a| a.x).unwrap_or(0.0),
+                    anchor_y: p.anchor_pos.map(|a| a.y).unwrap_or(0.0),
                 })
                 .collect(),
             projectiles: self
@@ -433,6 +439,8 @@ impl World {
                     TileKind::RelicPedestal => '$',
                     TileKind::CursedAltar => '&',
                     TileKind::BeamSensor => '*',
+                    TileKind::RockOutcrop => 'R',
+                    TileKind::InteriorTree => 'Y',
                     TileKind::Floor => '.',
                 };
                 grid[y][x] = if matches!(tile, TileKind::Floor | TileKind::Water) && ov != TileOverlayKind::None {
@@ -443,6 +451,8 @@ impl World {
                         TileOverlayKind::Steam => 's',
                         TileOverlayKind::Electrified => 'z',
                         TileOverlayKind::GlassShards => ':',
+                        TileOverlayKind::Vines => 'v',
+                        TileOverlayKind::Web => 'w',
                         TileOverlayKind::None => ch,
                     }
                 } else {
@@ -465,7 +475,10 @@ impl World {
                     PropKind::TeslaTurret => 'T',
                     PropKind::MoltenBell => 'M',
                     PropKind::IceWall => 'I',
-                    PropKind::Torch => 't',
+                    PropKind::Brazier => 't',
+                    PropKind::Campfire => 'c',
+                    PropKind::LanternPost => 'l',
+                    PropKind::ConduitGrate => 'g',
                     PropKind::RelicPickup => 'R',
                     PropKind::CursedAltarProp => '&',
                 };
@@ -526,6 +539,10 @@ impl World {
     pub fn debug_set_tile(&mut self, x: u16, y: u16, kind: TileKind) {
         self.map.set_tile(x, y, kind);
         self.flow_timer = 0.0;
+    }
+
+    pub fn debug_set_overlay(&mut self, x: u16, y: u16, kind: TileOverlayKind, ttl: f32) {
+        self.map.set_overlay(x, y, kind, ttl);
     }
 
     pub fn debug_clear_enemies(&mut self) {

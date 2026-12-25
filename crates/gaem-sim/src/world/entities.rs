@@ -187,14 +187,17 @@ impl World {
         let prop_spawns = self.map.initial_props.clone();
         for ps in prop_spawns {
             let id = self.alloc_entity_id();
-            self.props.push(Self::make_prop(
+            let mut prop = Self::make_prop(
                 id,
                 ps.kind,
                 Vec2::new(ps.x, ps.y),
                 None,
                 ps.relic_kind,
                 ps.pedestal_tile,
-            ));
+            );
+            prop.vine_bound = ps.vine_bound;
+            prop.anchor_pos = ps.anchor_pos.map(|(ax, ay)| Vec2::new(ax, ay));
+            self.props.push(prop);
         }
     }
 
@@ -271,7 +274,7 @@ impl World {
             radius,
             hp,
             max_hp: hp,
-            heat: 0.0,
+            heat: if kind == PropKind::Campfire { 1.0 } else { 0.0 },
             charge: 0.0,
             angle: 0.0,
             active: true,
@@ -284,6 +287,8 @@ impl World {
             stuck_timer: 0.0,
             last_shover: owner,
             crush_hit_cds: Vec::new(),
+            vine_bound: false,
+            anchor_pos: None,
         }
     }
 

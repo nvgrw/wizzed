@@ -589,30 +589,53 @@ impl LightingState {
                 continue;
             }
             match prop.kind {
-                PropKind::Torch => {
+                PropKind::Brazier => {
                     let flick = torch_flicker(t, prop.id);
                     let r_mod = 1.0 + 0.11 * flick;
                     let i_mod = 1.0 + 0.15 * flick;
-                    let (ly, col, inten) = match biome_at_pos(snap, prop.x, prop.y) {
-                        BiomeKind::HighlandRuins => (0.76, [1.0, 0.66, 0.26], 1.54),
-                        BiomeKind::FrostTundra => (0.82, [1.0, 0.64, 0.24], 1.66),
-                        BiomeKind::AutumnSanctuary => (1.16, [1.0, 0.72, 0.30], 1.56),
-                        BiomeKind::DesertOasis => (1.14, [1.0, 0.68, 0.22], 1.60),
-                        BiomeKind::MidnightCrypt | BiomeKind::ObsidianCitadel => {
-                            (1.18, [1.0, 0.62, 0.22], 1.58)
-                        }
-                    };
                     push_light(
                         prop.x,
-                        ly,
+                        1.18,
                         prop.y,
                         8.9 * r_mod,
-                        inten * i_mod,
-                        col,
+                        1.58 * i_mod,
+                        [1.0, 0.62, 0.22],
                         true,
                         -12.0,
                     );
                 }
+                PropKind::Campfire => {
+                    // Only lit Campfires (`heat > 0.1`) emit warm firelight; doused hearths dim to coals!
+                    if prop.heat > 0.1 {
+                        let flick = torch_flicker(t, prop.id);
+                        let r_mod = 1.0 + 0.11 * flick;
+                        let i_mod = 1.0 + 0.15 * flick;
+                        push_light(
+                            prop.x,
+                            0.78,
+                            prop.y,
+                            8.8 * r_mod,
+                            1.60 * i_mod,
+                            [1.0, 0.65, 0.25],
+                            true,
+                            -12.0,
+                        );
+                    }
+                }
+                PropKind::LanternPost => {
+                    let flick = torch_flicker(t, prop.id);
+                    push_light(
+                        prop.x,
+                        1.16,
+                        prop.y,
+                        8.2 * (1.0 + 0.06 * flick),
+                        1.48 * (1.0 + 0.08 * flick),
+                        [1.0, 0.74, 0.34],
+                        true,
+                        -10.0,
+                    );
+                }
+                PropKind::ConduitGrate => {}
                 PropKind::MoltenBell => {
                     let pulse = 1.0 + 0.15 * (t * 11.0).sin();
                     push_light(

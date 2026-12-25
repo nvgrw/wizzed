@@ -45,8 +45,7 @@ impl World {
             {
                 let p_pos_warm = self.players[pidx].pos;
                 let near_brazier = self.props.iter().any(|pr| {
-                    pr.active
-                        && pr.kind == PropKind::Torch
+                    super::prop_is_lit_fire(pr.kind, pr.active, pr.heat)
                         && pr.pos.distance(p_pos_warm) <= BRAZIER_WARMTH_RANGE
                 });
                 let dry_mult = if near_brazier { 3.0 } else { 1.0 };
@@ -597,6 +596,7 @@ impl World {
 
                 let mut pushed_movable_prop = false;
                 let mut pushed_braziers: Vec<Vec2> = Vec::new();
+                let mut vine_blocked_pos: Vec<Vec2> = Vec::new();
                 let reached_props: Vec<usize> = self
                     .props
                     .iter()
@@ -610,7 +610,7 @@ impl World {
                     .collect();
                 for i in reached_props {
                     let prop = &mut self.props[i];
-                    if prop.kind == PropKind::Torch {
+                    if super::prop_is_lit_fire(prop.kind, prop.active, prop.heat) {
                         pushed_braziers.push(prop.pos);
                         continue;
                     }
@@ -621,6 +621,10 @@ impl World {
                             | PropKind::GlassPrism
                             | PropKind::BonePile
                     ) {
+                        if prop.vine_bound {
+                            vine_blocked_pos.push(prop.pos);
+                            continue;
+                        }
                         prop.vel += aim * shove_speed;
                         prop.last_shover = Some(pid);
                         if matches!(
@@ -630,6 +634,9 @@ impl World {
                             pushed_movable_prop = true;
                         }
                     }
+                }
+                for vpos in vine_blocked_pos {
+                    self.spawn_floating_text(vpos, "VINE-BOUND! BURN!", [112, 232, 118], 1.0);
                 }
                 for bpos in pushed_braziers {
                     self.spray_brazier_embers(bpos, aim, pid, dmg_mult);
@@ -879,9 +886,11 @@ impl World {
                 let radius = 3.2 + power as f32 * 0.45;
                 let shove_speed = (10.5 + power as f32 * 2.2) * mult;
 
-                // Shove movable props (wall-LOS gated) + spray embers from Braziers!
+                // Shove movable props (wall-LOS gated) + spray embers from lit Braziers/Campfires!
                 let mut prism_thermal = Vec::new();
                 let mut shoved_braziers: Vec<(Vec2, Vec2)> = Vec::new();
+                let mut vine_blocked_pos: Vec<Vec2> = Vec::new();
+                let mut vines_to_burn_nova: Vec<usize> = Vec::new();
                 let reached_props: Vec<usize> = self
                     .props
                     .iter()
@@ -903,6 +912,14 @@ impl World {
                         | PropKind::OilCask
                         | PropKind::GlassPrism
                         | PropKind::BonePile => {
+                            if prop.vine_bound {
+                                if bonus == Some(Element::Fire) {
+                                    vines_to_burn_nova.push(i);
+                                } else {
+                                    vine_blocked_pos.push(prop.pos);
+                                }
+                                continue;
+                            }
                             prop.vel += dir * shove_speed;
                             prop.last_shover = Some(pid);
                             if prop.kind == PropKind::GlassPrism && bonus == Some(Element::Ice) && prop.heat >= 0.45 {
@@ -912,8 +929,10 @@ impl World {
                                 prop.heat = (prop.heat + 0.8).min(2.0);
                             }
                         }
-                        PropKind::Torch => {
-                            shoved_braziers.push((prop.pos, dir));
+                        PropKind::Brazier | PropKind::Campfire => {
+                            if super::prop_is_lit_fire(prop.kind, prop.active, prop.heat) {
+                                shoved_braziers.push((prop.pos, dir));
+                            }
                         }
                         PropKind::ShieldMonolith
                         | PropKind::MagmaMine
@@ -921,9 +940,17 @@ impl World {
                         | PropKind::ShieldDome
                         | PropKind::MoltenBell
                         | PropKind::IceWall
+                        | PropKind::LanternPost
+                        | PropKind::ConduitGrate
                         | PropKind::RelicPickup
                         | PropKind::CursedAltarProp => {}
                     }
+                }
+                for vpos in vine_blocked_pos {
+                    self.spawn_floating_text(vpos, "VINE-BOUND! BURN!", [112, 232, 118], 1.0);
+                }
+                for idx in vines_to_burn_nova {
+                    self.burn_vine_prop(idx, Some(pid));
                 }
                 for (bpos, bdir) in shoved_braziers {
                     self.spray_brazier_embers(bpos, bdir, pid, dmg_mult);
@@ -1057,8 +1084,7 @@ impl World {
                         .props
                         .iter()
                         .filter(|pr| {
-                            pr.active
-                                && pr.kind == PropKind::Torch
+                            super::prop_is_lit_fire(pr.kind, pr.active, pr.heat)
                                 && pr.pos.distance(p_pos) <= radius
                                 && self.aoe_reaches(p_pos, pr.pos)
                         })

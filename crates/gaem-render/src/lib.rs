@@ -539,6 +539,10 @@ impl Renderer {
             CharMeshBatch::new(&device, "gaem-char-desert-palm", &models::build_desert_palm_mesh(), 48),
             CharMeshBatch::new(&device, "gaem-char-ice-spire", &models::build_ice_spire_mesh(), 32),
             CharMeshBatch::new(&device, "gaem-char-campfire", &models::build_campfire_mesh(), 48),
+            CharMeshBatch::new(&device, "gaem-char-conduit-grate", &models::build_conduit_grate_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-rock-outcrop", &models::build_rock_outcrop_mesh(), 48),
+            CharMeshBatch::new(&device, "gaem-char-vine-coil", &models::build_vine_coil_mesh(), 96),
+            CharMeshBatch::new(&device, "gaem-char-spider-web", &models::build_spider_web_mesh(), 64),
         ];
 
         let dungeon_vb = DynamicBuffer::new(
@@ -960,6 +964,8 @@ impl Renderer {
                         || x == pipelines::CharModel::BonePile as usize
                         || x == pipelines::CharModel::Campfire as usize
                         || x == pipelines::CharModel::FlamePlume as usize
+                        || x == pipelines::CharModel::VineCoil as usize
+                        || x == pipelines::CharModel::SpiderWeb as usize
                 );
                 if !skip_refl {
                     draw_instanced_mesh(&mut rpass, &batch.mesh, &batch.buf.buffer, batch.uploaded);
@@ -1858,6 +1864,10 @@ mod tests {
             ("desert_palm", models::build_desert_palm_mesh()),
             ("ice_spire", models::build_ice_spire_mesh()),
             ("campfire", models::build_campfire_mesh()),
+            ("conduit_grate", models::build_conduit_grate_mesh()),
+            ("rock_outcrop", models::build_rock_outcrop_mesh()),
+            ("vine_coil", models::build_vine_coil_mesh()),
+            ("spider_web", models::build_spider_web_mesh()),
         ];
         for (name, m) in char_meshes {
             models::assert_mesh_valid(name, &m);
@@ -2127,6 +2137,9 @@ mod tests {
                     active: true,
                     owner: None,
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
                 PropSnapshot {
                     id: 21,
@@ -2144,6 +2157,9 @@ mod tests {
                     active: true,
                     owner: None,
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
                 PropSnapshot {
                     id: 22,
@@ -2161,6 +2177,9 @@ mod tests {
                     active: true,
                     owner: Some(1),
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
                 PropSnapshot {
                     id: 23,
@@ -2178,6 +2197,9 @@ mod tests {
                     active: true,
                     owner: Some(1),
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
                 PropSnapshot {
                     id: 24,
@@ -2195,6 +2217,9 @@ mod tests {
                     active: true,
                     owner: Some(1),
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
             ],
             projectiles: vec![],
@@ -2600,16 +2625,16 @@ mod tests {
         assert!(uni.counts_flags[0] as usize >= 2); // dynamic lights for both telegraphs
         assert_eq!(uni.mist_color_params[3], 1.0); // FoW mist enabled while undiscovered rooms exist
 
-        // 5. Outdoor Meadow emits sculpted 3D Campfire + FlamePlume (for Torch) & OutdoorTrees on discovered perimeter walls
+        // 5. Honest PropKind::Campfire emits sculpted 3D Campfire + FlamePlume (lit) & OutdoorTrees on discovered perimeter walls
         let mut outdoor = base_snap(BiomeKind::HighlandRuins);
         outdoor.props.push(PropSnapshot {
             id: 99,
-            kind: PropKind::Torch,
+            kind: PropKind::Campfire,
             x: 5.0,
             y: 5.0,
             vx: 0.0,
             vy: 0.0,
-            radius: 0.35,
+            radius: 0.38,
             hp: 100.0,
             max_hp: 100.0,
             heat: 1.0,
@@ -2618,6 +2643,9 @@ mod tests {
             active: true,
             owner: None,
             relic_kind: None,
+            vine_bound: false,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
         });
         fl.build_scene_3d(&outdoor, &particles, &[], cam.cam_pos, cam.cam_fwd, Vec2::new(6.0, 6.0), 1.0, 0.016);
         assert_eq!(fl.char_insts[CharModel::Campfire as usize].len(), 1);
@@ -2719,6 +2747,9 @@ mod tests {
                     active: true,
                     owner: None,
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
                 PropSnapshot {
                     id: 2,
@@ -2736,6 +2767,9 @@ mod tests {
                     active: true,
                     owner: None,
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
             ],
             projectiles: vec![],
@@ -2805,16 +2839,16 @@ mod tests {
         fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
         assert!(!fl.char_insts[CharModel::IceSpire as usize].is_empty());
 
-        // Thematic biome-matched PropKind::Torch verification across all 6 biomes:
-        // Meadow & Tundra -> Campfire + FlamePlume; Autumn -> StoneLantern; Desert -> Sun Fire-Bowl; Crypt -> Iron Brazier
+        // Honest, purpose-built props verification:
+        // Campfire (lit vs doused), LanternPost, Brazier, and ConduitGrate render their own true 3D models!
         snap.props.push(PropSnapshot {
             id: 3,
-            kind: PropKind::Torch,
+            kind: PropKind::Campfire,
             x: 7.0,
             y: 6.0,
             vx: 0.0,
             vy: 0.0,
-            radius: 0.35,
+            radius: 0.38,
             hp: 100.0,
             max_hp: 100.0,
             heat: 1.0,
@@ -2823,37 +2857,76 @@ mod tests {
             active: true,
             owner: None,
             relic_kind: None,
+            vine_bound: false,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+        });
+        snap.props.push(PropSnapshot {
+            id: 4,
+            kind: PropKind::LanternPost,
+            x: 8.0,
+            y: 6.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.28,
+            hp: 100.0,
+            max_hp: 100.0,
+            heat: 0.0,
+            charge: 0.0,
+            angle: 0.0,
+            active: true,
+            owner: None,
+            relic_kind: None,
+            vine_bound: false,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+        });
+        snap.props.push(PropSnapshot {
+            id: 5,
+            kind: PropKind::Brazier,
+            x: 9.0,
+            y: 6.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.30,
+            hp: 100.0,
+            max_hp: 100.0,
+            heat: 1.0,
+            charge: 0.0,
+            angle: 0.0,
+            active: true,
+            owner: None,
+            relic_kind: None,
+            vine_bound: false,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+        });
+        snap.props.push(PropSnapshot {
+            id: 6,
+            kind: PropKind::ConduitGrate,
+            x: 10.0,
+            y: 6.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.42,
+            hp: 100.0,
+            max_hp: 100.0,
+            heat: 0.0,
+            charge: 0.0,
+            angle: 0.0,
+            active: true,
+            owner: None,
+            relic_kind: None,
+            vine_bound: false,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
         });
 
-        for (biome, exp_camp, exp_lantern, exp_brazier) in [
-            (BiomeKind::HighlandRuins, 1, 0, 0),
-            (BiomeKind::FrostTundra, 1, 0, 0),
-            (BiomeKind::AutumnSanctuary, 0, 1, 0),
-            (BiomeKind::DesertOasis, 0, 0, 1),
-            (BiomeKind::MidnightCrypt, 0, 0, 1),
-            (BiomeKind::ObsidianCitadel, 0, 0, 1),
-        ] {
-            snap.map.biome = biome;
-            for r in &mut snap.map.rooms {
-                r.biome = biome;
-            }
-            fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
-            assert_eq!(
-                fl.char_insts[CharModel::Campfire as usize].len(),
-                exp_camp,
-                "Campfire count mismatch for {biome:?}"
-            );
-            assert_eq!(
-                fl.char_insts[CharModel::StoneLantern as usize].len(),
-                exp_lantern,
-                "StoneLantern count mismatch for {biome:?}"
-            );
-            assert_eq!(
-                fl.brazier_insts.len(),
-                exp_brazier,
-                "Brazier count mismatch for {biome:?}"
-            );
-        }
+        fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
+        assert_eq!(fl.char_insts[CharModel::Campfire as usize].len(), 1);
+        assert_eq!(fl.char_insts[CharModel::StoneLantern as usize].len(), 1);
+        assert_eq!(fl.brazier_insts.len(), 1);
+        assert_eq!(fl.char_insts[CharModel::ConduitGrate as usize].len(), 1);
     }
 
     #[test]
@@ -2923,12 +2996,12 @@ mod tests {
             props: vec![
                 PropSnapshot {
                     id: 10,
-                    kind: PropKind::Torch,
+                    kind: PropKind::Brazier,
                     x: 6.0,
                     y: 6.0,
                     vx: 0.0,
                     vy: 0.0,
-                    radius: 0.35,
+                    radius: 0.30,
                     hp: 100.0,
                     max_hp: 100.0,
                     heat: 1.0,
@@ -2937,15 +3010,18 @@ mod tests {
                     active: true,
                     owner: None,
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
                 PropSnapshot {
                     id: 11,
-                    kind: PropKind::Torch,
+                    kind: PropKind::Brazier,
                     x: 22.0,
                     y: 6.0,
                     vx: 0.0,
                     vy: 0.0,
-                    radius: 0.35,
+                    radius: 0.30,
                     hp: 100.0,
                     max_hp: 100.0,
                     heat: 1.0,
@@ -2954,6 +3030,9 @@ mod tests {
                     active: true,
                     owner: None,
                     relic_kind: None,
+                    vine_bound: false,
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
                 },
             ],
             projectiles: vec![],

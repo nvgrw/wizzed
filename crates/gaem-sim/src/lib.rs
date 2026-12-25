@@ -434,7 +434,7 @@ mod tests {
             .initial_props
             .iter()
             .filter(|p| {
-                p.kind == PropKind::Torch
+                p.kind == PropKind::ConduitGrate
                     && p.x >= room.x as f32
                     && p.x < (room.x + room.w) as f32
                     && p.y >= room.y as f32
@@ -1205,7 +1205,8 @@ mod tests {
         for (label, kind, dt) in [
             ("StoneBoulder 20Hz", PropKind::StoneBoulder, 0.05_f32),
             ("StoneBoulder 60Hz", PropKind::StoneBoulder, 1.0 / 60.0),
-            ("Torch 20Hz", PropKind::Torch, 0.05_f32),
+            ("Brazier 20Hz", PropKind::Brazier, 0.05_f32),
+            ("ConduitGrate 20Hz", PropKind::ConduitGrate, 0.05_f32),
             ("ShieldMonolith 20Hz", PropKind::ShieldMonolith, 0.05_f32),
         ] {
             let mut world = World::new_hub();
@@ -2920,7 +2921,7 @@ mod tests {
                 .initial_props
                 .iter()
                 .filter(|p| {
-                    p.kind == PropKind::Torch
+                    p.kind == PropKind::ConduitGrate
                         && p.x >= room.x as f32
                         && p.x < (room.x + room.w) as f32
                         && p.y >= room.y as f32
@@ -3069,5 +3070,266 @@ mod tests {
             reached_around,
             "Walker Skeleton < 3.2t across a chasm Pit must route around the Pit via flow_walkers!"
         );
+    }
+
+    #[test]
+    fn test_campfire_douse_and_relight_and_web_chain_burn() {
+        let mut world = World::new_hub();
+        let pid = world.add_player("camper".into(), "Camper".into(), RobeColor::Ochre, WizardHat::PointedHood);
+
+        // Hub has an honest lit Campfire at (4.5, 3.5) with heat == 1.0
+        let s0 = world.snapshot();
+        let cf0 = s0.props.iter().find(|p| p.kind == PropKind::Campfire).expect("Hub Campfire missing");
+        assert!(cf0.heat > 0.5, "Campfire should start lit");
+        let (cx, cy) = (cf0.x, cf0.y);
+
+        // Ice AoE next to Campfire douses it into smoking embers + Steam!
+        world.debug_teleport_player(pid, cx + 1.2, cy);
+        push_and_cast(&mut world, pid, &[Element::Ice], (-1.0, 0.0), CastMode::AoE);
+        world.step(0.05);
+        let s1 = world.snapshot();
+        let cf1 = s1.props.iter().find(|p| p.kind == PropKind::Campfire).unwrap();
+        assert!(cf1.heat <= 0.1, "Ice must douse Campfire");
+
+        // Fire AoE relights the Campfire!
+        push_and_cast(&mut world, pid, &[Element::Fire], (-1.0, 0.0), CastMode::AoE);
+        world.step(0.05);
+        let s2 = world.snapshot();
+        let cf2 = s2.props.iter().find(|p| p.kind == PropKind::Campfire).unwrap();
+        assert!(cf2.heat > 0.5, "Fire must relight Campfire");
+
+        // Sticky Web cluster chain-burns in one Fire cast!
+        world.debug_set_overlay(10, 6, TileOverlayKind::Web, 999.0);
+        world.debug_set_overlay(11, 6, TileOverlayKind::Web, 999.0);
+        world.debug_set_overlay(12, 6, TileOverlayKind::Web, 999.0);
+        world.debug_teleport_player(pid, 9.5, 6.5);
+        push_and_cast(&mut world, pid, &[Element::Fire], (1.0, 0.0), CastMode::AoE);
+        world.step(0.05);
+        assert_eq!(world.map().overlay(10, 6), TileOverlayKind::Fire);
+        assert_eq!(world.map().overlay(12, 6), TileOverlayKind::Fire);
+    }
+
+    #[test]
+    fn test_six_new_puzzles_solvable_and_bypass_hardened() {
+        // 1. OvergrownLock ("Briar Fuse") — vine-bound boulder resists Shield shove until Fire burns vines & ignites fuse!
+        let mut seed_briar = None;
+        for s in 1..400u64 {
+            let m = generate_procedural_floor(s, 1);
+            if m.puzzle_links.iter().any(|l| {
+                l.trigger_kind == PuzzleTriggerKind::BlastSeal
+                    && m.rooms.iter().any(|r| {
+                        r.label == "Briar Fuse"
+                            && l.trigger_tile.0 >= r.x
+                            && l.trigger_tile.0 < r.x + r.w
+                            && l.trigger_tile.1 >= r.y
+                            && l.trigger_tile.1 < r.y + r.h
+                    })
+            }) {
+                seed_briar = Some(s);
+                break;
+            }
+        }
+        let sb = seed_briar.expect("Briar Fuse puzzle must appear in shuffle bag");
+        {
+            let mut world = World::new_run(sb, 1);
+            let p1 = world.add_player("b1".into(), "B1".into(), RobeColor::Emerald, WizardHat::PointedHood);
+            let link = world
+                .map()
+                .puzzle_links
+                .iter()
+                .find(|l| l.trigger_kind == PuzzleTriggerKind::BlastSeal)
+                .unwrap()
+                .clone();
+            let room = find_room_for_tile(world.map(), link.trigger_tile);
+            let (gx, gy) = link.gate_tiles[0];
+            let boulder = world
+                .map()
+                .initial_props
+                .iter()
+                .find(|p| {
+                    p.kind == PropKind::StoneBoulder
+                        && p.vine_bound
+                        && p.x >= room.x as f32
+                        && p.x < (room.x + room.w) as f32
+                        && p.y >= room.y as f32
+                        && p.y < (room.y + room.h) as f32
+                })
+                .expect("Briar Fuse must have vine-bound StoneBoulder")
+                .clone();
+            let dir_x = ((link.trigger_tile.0 as f32 + 0.5) - boulder.x).signum();
+
+            // Bypass test: Shield shove alone MUST NOT move the vine-bound boulder or open gate!
+            world.debug_teleport_player(p1, boulder.x - dir_x * 1.1, boulder.y);
+            push_and_cast(&mut world, p1, &[Element::Shield, Element::Shield], (dir_x, 0.0), CastMode::AoE);
+            for _ in 0..10 {
+                world.step(0.05);
+            }
+            let s_lock = world.snapshot();
+            let b_now = s_lock.props.iter().find(|p| p.kind == PropKind::StoneBoulder && p.vine_bound).unwrap();
+            assert!((b_now.x - boulder.x).abs() < 0.05, "Vine-bound boulder must resist Shield shove");
+            assert_eq!(s_lock.map.tiles[gy as usize * s_lock.map.width as usize + gx as usize], TileKind::PortcullisClosed);
+
+            // Real solution: Cast Fire on the vine-bound boulder / fuse mouth -> burns vines, races through grate, detonates OilCask & blows BlastSeal!
+            world.debug_teleport_player(p1, boulder.x + dir_x * 0.6, boulder.y);
+            push_and_cast(&mut world, p1, &[Element::Fire], (dir_x, 0.0), CastMode::AoE);
+            for _ in 0..90 {
+                world.step(0.05);
+            }
+            let s_open = world.snapshot();
+            assert_eq!(
+                s_open.map.tiles[gy as usize * s_open.map.width as usize + gx as usize],
+                TileKind::PortcullisOpen,
+                "Briar Fuse vine chain must detonate trapped OilCask and open gate!"
+            );
+        }
+
+        // 2. DoubleRefraction ("Twin Prisms") — requires depth >= 2 bounce through Prism A -> Prism B -> BeamSensor!
+        let s_dbl = find_seed_with_puzzle(PuzzleTriggerKind::DoubleBeamSensor);
+        {
+            let mut world = World::new_run(s_dbl, 1);
+            let p1 = world.add_player("d1".into(), "D1".into(), RobeColor::Cobalt, WizardHat::SparkCrown);
+            let link = world
+                .map()
+                .puzzle_links
+                .iter()
+                .find(|l| l.trigger_kind == PuzzleTriggerKind::DoubleBeamSensor)
+                .unwrap()
+                .clone();
+            let room = find_room_for_tile(world.map(), link.trigger_tile);
+            let (gx, gy) = link.gate_tiles[0];
+            let pb = link.secondary_tile.unwrap();
+            let pa = world
+                .map()
+                .prism_pedestals
+                .iter()
+                .find(|p| p.tile.1 == pb.1 && p.tile.0 != pb.0)
+                .unwrap()
+                .tile;
+            let (px, py) = (pa.0 as f32 + 0.5, pa.1 as f32 + 0.5);
+            let stand_dy = if (py - room.y as f32) >= room.h as f32 * 0.5 { -1.0 } else { 1.0 };
+            let aim_y = -stand_dy;
+
+            world.debug_teleport_player(p1, px, py + stand_dy * 3.0);
+            push_and_cast(&mut world, p1, &[Element::Shock], (0.0, aim_y), CastMode::Forward);
+            for _ in 0..10 {
+                world.apply_input(
+                    p1,
+                    PlayerInput {
+                        aim_x: 0.0,
+                        aim_y,
+                        cast_forward_down: true,
+                        ..Default::default()
+                    },
+                );
+                world.step(0.05);
+            }
+            let s_open = world.snapshot();
+            assert_eq!(
+                s_open.map.tiles[gy as usize * s_open.map.width as usize + gx as usize],
+                TileKind::PortcullisOpen,
+                "Twin Prisms double-refraction must unlock gate!"
+            );
+        }
+
+        // 3. ResonanceLock ("Bell Alcove") — ShockBeam must NOT open it; MoltenBell detonation opens it!
+        let s_res = find_seed_with_puzzle(PuzzleTriggerKind::ResonanceBell);
+        {
+            let mut world = World::new_run(s_res, 1);
+            let p1 = world.add_player("r1".into(), "R1".into(), RobeColor::Amethyst, WizardHat::PointedHood);
+            let link = world
+                .map()
+                .puzzle_links
+                .iter()
+                .find(|l| l.trigger_kind == PuzzleTriggerKind::ResonanceBell)
+                .unwrap()
+                .clone();
+            let (gx, gy) = link.gate_tiles[0];
+            let (bx, by) = (link.trigger_tile.0 as f32 + 0.5, link.trigger_tile.1 as f32 + 0.5);
+
+            // Bypass test: direct ShockBeam MUST NOT unlock Bell Alcove
+            world.debug_teleport_player(p1, bx - 2.5, by);
+            push_and_cast(&mut world, p1, &[Element::Shock], (1.0, 0.0), CastMode::Forward);
+            world.step(0.05);
+            world.apply_input(p1, PlayerInput { cast_forward_down: false, ..Default::default() });
+            world.step(0.05);
+            let s_no = world.snapshot();
+            assert_eq!(s_no.map.tiles[gy as usize * s_no.map.width as usize + gx as usize], TileKind::PortcullisClosed);
+
+            // Solution: Raise ShieldDome + superheat with Fire -> MoltenBell detonates and opens gate!
+            push_and_cast(&mut world, p1, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::Forward);
+            world.step(0.05);
+            push_and_cast(&mut world, p1, &[Element::Fire, Element::Fire], (1.0, 0.0), CastMode::Forward);
+            for _ in 0..8 {
+                world.step(0.05);
+            }
+            push_and_cast(&mut world, p1, &[Element::Fire, Element::Fire], (1.0, 0.0), CastMode::Forward);
+            for _ in 0..60 {
+                world.step(0.05);
+            }
+            let s_yes = world.snapshot();
+            assert_eq!(
+                s_yes.map.tiles[gy as usize * s_yes.map.width as usize + gx as usize],
+                TileKind::PortcullisOpen,
+                "MoltenBell detonation must unlock Bell Alcove!"
+            );
+        }
+
+        // 4. WeightAndIce ("Twin Scales") — single weighted plate must NOT unlock; both plates weighted simultaneously unlocks!
+        let s_dual = find_seed_with_puzzle(PuzzleTriggerKind::DualPressurePlate);
+        {
+            let mut world = World::new_run(s_dual, 1);
+            let p1 = world.add_player("w1".into(), "W1".into(), RobeColor::Teal, WizardHat::PointedHood);
+            let p2 = world.add_player("w2".into(), "W2".into(), RobeColor::Rose, WizardHat::TinBucket);
+            let link = world
+                .map()
+                .puzzle_links
+                .iter()
+                .find(|l| l.trigger_kind == PuzzleTriggerKind::DualPressurePlate)
+                .unwrap()
+                .clone();
+            let (gx, gy) = link.gate_tiles[0];
+            let pa = link.trigger_tile;
+            let pb = link.secondary_tile.unwrap();
+
+            // Bypass test: only Plate A weighted MUST NOT open gate
+            world.debug_teleport_player(p1, pa.0 as f32 + 0.5, pa.1 as f32 + 0.5);
+            world.step(0.05);
+            let s_one = world.snapshot();
+            assert_eq!(s_one.map.tiles[gy as usize * s_one.map.width as usize + gx as usize], TileKind::PortcullisClosed);
+
+            // Both plates weighted -> opens!
+            world.debug_teleport_player(p2, pb.0 as f32 + 0.5, pb.1 as f32 + 0.5);
+            world.step(0.05);
+            let s_two = world.snapshot();
+            assert_eq!(s_two.map.tiles[gy as usize * s_two.map.width as usize + gx as usize], TileKind::PortcullisOpen);
+        }
+
+        // 5. IceAlley ("Glacier Bowl") — normal walking onto plate MUST NOT unlock; Self-Freeze Bowling unlocks!
+        let s_bowl = find_seed_with_puzzle(PuzzleTriggerKind::BowlingImpact);
+        {
+            let mut world = World::new_run(s_bowl, 1);
+            let p1 = world.add_player("i1".into(), "I1".into(), RobeColor::Cobalt, WizardHat::JesterCowl);
+            let link = world
+                .map()
+                .puzzle_links
+                .iter()
+                .find(|l| l.trigger_kind == PuzzleTriggerKind::BowlingImpact)
+                .unwrap()
+                .clone();
+            let (gx, gy) = link.gate_tiles[0];
+            let (px, py) = (link.trigger_tile.0 as f32 + 0.5, link.trigger_tile.1 as f32 + 0.5);
+
+            // Bypass test: standing on plate normally MUST NOT unlock!
+            world.debug_teleport_player(p1, px, py);
+            world.step(0.05);
+            let s_walk = world.snapshot();
+            assert_eq!(s_walk.map.tiles[gy as usize * s_walk.map.width as usize + gx as usize], TileKind::PortcullisClosed);
+
+            // Self-Freeze Ice onto plate -> unlocks!
+            push_and_cast(&mut world, p1, &[Element::Ice], (1.0, 0.0), CastMode::SelfCast);
+            world.step(0.05);
+            let s_frozen = world.snapshot();
+            assert_eq!(s_frozen.map.tiles[gy as usize * s_frozen.map.width as usize + gx as usize], TileKind::PortcullisOpen);
+        }
     }
 }
