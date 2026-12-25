@@ -4,7 +4,7 @@ pub mod movement;
 
 /// Wire protocol version checked during WebSocket `Welcome` handshake so stale
 /// browser tabs detect breaking protocol deployments and cleanly auto-reload.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub type PlayerId = u32;
 pub type EntityId = u32;
@@ -663,6 +663,9 @@ pub struct RoomInfo {
     pub discovered: bool,
     pub cleared: bool,
     pub label: String,
+    /// Per-room biome palette so every chamber shifts cleanly into a new theme/biome!
+    #[serde(default)]
+    pub biome: BiomeKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

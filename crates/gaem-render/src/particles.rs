@@ -1433,7 +1433,7 @@ impl ParticleSystem {
 
         // Biome-specific atmospheric ambient particles (fireflies, autumn leaves, volcanic cinders, or crypt motes)
         if self.particles.len() < 440 {
-            match snap.map.biome {
+            match crate::lighting::active_room_biome(snap) {
                 BiomeKind::HighlandRuins => {
                     // Sunlit Meadow: warm golden pollen & fluttering sunlit butterflies!
                     if self.rng.f32() < 0.42 {

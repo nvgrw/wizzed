@@ -499,9 +499,11 @@ impl World {
                 self.active_room_id = rid;
                 if let Some(room) = self.map.rooms.iter_mut().find(|r| r.id == rid) {
                     room.discovered = true;
+                    let rbiome = room.biome;
                     if room.kind != RoomKind::BossSanctum && !entered_non_boss_rooms.contains(&rid) {
                         entered_non_boss_rooms.push(rid);
                     }
+                    self.map.biome = rbiome;
                 }
             }
         }

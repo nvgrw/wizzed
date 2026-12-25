@@ -310,6 +310,7 @@ pub fn build_hub_map() -> DungeonMap {
         discovered: true,
         cleared: true,
         label: "Camp".to_string(),
+        biome: BiomeKind::HighlandRuins,
     });
 
     map
@@ -1429,18 +1430,39 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         TileKind::Floor,
     );
 
+    // Assign a distinct biome to EVERY chamber along the 6-room spine (zero consecutive repeats!):
+    // Room 0 opens outdoors (`biome`); Rooms 1..=5 shuffle the remaining 5 biomes across the floor!
+    let mut rest_biomes: Vec<BiomeKind> = BiomeKind::ALL
+        .iter()
+        .copied()
+        .filter(|&b| b != biome)
+        .collect();
+    for i in (1..rest_biomes.len()).rev() {
+        let j = rng.gen_range(0..=i);
+        rest_biomes.swap(i, j);
+    }
+    let spine_biomes: [BiomeKind; 6] = [
+        biome,
+        rest_biomes[0],
+        rest_biomes[1],
+        rest_biomes[2],
+        rest_biomes[3],
+        rest_biomes[4],
+    ];
+
     // -------------------------------------------------------------------------
     // Room 0: Start Vestibule / Trailhead Clearing
     // -------------------------------------------------------------------------
+    let b0 = spine_biomes[0];
     let (r0x, r0y, r0w, r0h) = cell_room_rect(spine[0].0, spine[0].1);
-    carve_organic_corners(&mut map, r0x, r0y, r0w, r0h, biome.is_outdoor());
+    carve_organic_corners(&mut map, r0x, r0y, r0w, r0h, b0.is_outdoor());
     map.spawn_points = vec![
         (r0x as f32 + 7.5, r0y as f32 + 5.5),
         (r0x as f32 + 7.5, r0y as f32 + 7.5),
         (r0x as f32 + 9.5, r0y as f32 + 5.5),
         (r0x as f32 + 9.5, r0y as f32 + 7.5),
     ];
-    if biome_uses_ambient_fires(biome) {
+    if biome_uses_ambient_fires(b0) {
         for &(dx, dy) in &[(3, 2), (14, 2), (3, 9), (14, 9)] {
             map.initial_props.push(PropSpawn {
                 kind: PropKind::Torch,
@@ -1460,12 +1482,14 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         h: r0h,
         discovered: true,
         cleared: true,
-        label: format!("Floor {} — {}", floor, biome.display_name()),
+        label: format!("Floor {} — {}", floor, b0.display_name()),
+        biome: b0,
     };
 
     // -------------------------------------------------------------------------
     // Room 1: Combat Zone I
     // -------------------------------------------------------------------------
+    let b1 = spine_biomes[1];
     let (r1x, r1y, r1w, r1h) = cell_room_rect(spine[1].0, spine[1].1);
     let c1_fx = rng.gen_bool(0.5);
     let c1_fy = rng.gen_bool(0.5);
@@ -1477,7 +1501,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         r1w,
         r1h,
         floor,
-        biome,
+        b1,
         false,
         templates[0],
         hazards[0],
@@ -1495,11 +1519,13 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         discovered: false,
         cleared: false,
         label: r1_label,
+        biome: b1,
     };
 
     // -------------------------------------------------------------------------
     // Room 2: Calm Puzzle Gate I (mirrored for per-seed variety!)
     // -------------------------------------------------------------------------
+    let b2 = spine_biomes[2];
     let (r2x, r2y, r2w, r2h) = cell_room_rect(spine[2].0, spine[2].1);
     let p1_fx = rng.gen_bool(0.5);
     let p1_fy = rng.gen_bool(0.5);
@@ -1511,7 +1537,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         r2y,
         r2w,
         r2h,
-        biome,
+        b2,
         p1_fx,
         p1_fy,
         gate1_tiles,
@@ -1526,11 +1552,13 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         discovered: false,
         cleared: false,
         label: r2_label,
+        biome: b2,
     };
 
     // -------------------------------------------------------------------------
     // Room 3: Combat Zone II
     // -------------------------------------------------------------------------
+    let b3 = spine_biomes[3];
     let (r3x, r3y, r3w, r3h) = cell_room_rect(spine[3].0, spine[3].1);
     let c2_fx = rng.gen_bool(0.5);
     let c2_fy = rng.gen_bool(0.5);
@@ -1542,7 +1570,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         r3w,
         r3h,
         floor,
-        biome,
+        b3,
         true,
         templates[1],
         hazards[1],
@@ -1560,11 +1588,13 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         discovered: false,
         cleared: false,
         label: r3_label,
+        biome: b3,
     };
 
     // -------------------------------------------------------------------------
     // Room 4: Calm Puzzle Gate II (distinct from Gate I, mirrored per seed!)
     // -------------------------------------------------------------------------
+    let b4 = spine_biomes[4];
     let (r4x, r4y, r4w, r4h) = cell_room_rect(spine[4].0, spine[4].1);
     let p2_fx = rng.gen_bool(0.5);
     let p2_fy = rng.gen_bool(0.5);
@@ -1576,7 +1606,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         r4y,
         r4w,
         r4h,
-        biome,
+        b4,
         p2_fx,
         p2_fy,
         gate2_tiles,
@@ -1591,13 +1621,15 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         discovered: false,
         cleared: false,
         label: r4_label,
+        biome: b4,
     };
 
     // -------------------------------------------------------------------------
-    // Room 5: Boss Sanctum — The Reliquary Lich (spacious 18x12 arena!)
+    // Room 5: Boss Sanctum — The Lich (spacious 18x12 arena!)
     // -------------------------------------------------------------------------
+    let b5 = spine_biomes[5];
     let (r5x, r5y, r5w, r5h) = cell_room_rect(spine[5].0, spine[5].1);
-    carve_organic_corners(&mut map, r5x, r5y, r5w, r5h, biome.is_outdoor());
+    carve_organic_corners(&mut map, r5x, r5y, r5w, r5h, b5.is_outdoor());
     // 2 reflection pools + 2 tactical pillars + 2 prisms + 2 boulders + 2 oil casks (all clear of doorways!)
     map.carve_rect(r5x + 2, r5y + 1, 3, 2, TileKind::Water);
     map.carve_rect(r5x + 2, r5y + 9, 3, 2, TileKind::Water);
@@ -1638,7 +1670,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             pedestal_tile: None,
         });
     }
-    if biome_uses_ambient_fires(biome) {
+    if biome_uses_ambient_fires(b5) {
         for &(dx, dy) in &[(3, 3), (15, 2), (3, 8), (15, 9)] {
             map.initial_props.push(PropSpawn {
                 kind: PropKind::Torch,
@@ -1677,6 +1709,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
         discovered: false,
         cleared: false,
         label: "Lich's Keep".to_string(),
+        biome: b5,
     };
 
     let mut rooms = vec![r0, r1, r2, r3, r4, r5];
@@ -1685,8 +1718,11 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
     // Dead-End Branch 1: Secret Room (hidden behind CrackedWall!)
     // -------------------------------------------------------------------------
     if let Some((host_idx, scell)) = secret_branch {
+        let host_b = spine_biomes[host_idx.min(5)];
+        let b6 = spine_biomes[(host_idx + 2) % 6];
+        let b6 = if b6 == host_b { BiomeKind::ObsidianCitadel } else { b6 };
         let (sx, sy, sw, sh) = cell_room_rect(scell.0, scell.1);
-        carve_organic_corners(&mut map, sx, sy, sw, sh, biome.is_outdoor());
+        carve_organic_corners(&mut map, sx, sy, sw, sh, b6.is_outdoor());
         let (cracked_tiles, _) = carve_cell_corridor(
             &mut map,
             spine[host_idx],
@@ -1714,7 +1750,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
         });
-        if biome_uses_ambient_fires(biome) {
+        if biome_uses_ambient_fires(b6) {
             for &(dx, dy) in &[(3, 3), (14, 8)] {
                 map.initial_props.push(PropSpawn {
                     kind: PropKind::Torch,
@@ -1735,6 +1771,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             discovered: false,
             cleared: true,
             label: "The Vault".to_string(),
+            biome: b6,
         });
     }
 
@@ -1742,8 +1779,11 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
     // Dead-End Branch 2: Relic / Cursed Altar Side Room
     // -------------------------------------------------------------------------
     if let Some((host_idx, bcell)) = relic_branch {
+        let host_b = spine_biomes[host_idx.min(5)];
+        let b7 = spine_biomes[(host_idx + 3) % 6];
+        let b7 = if b7 == host_b { BiomeKind::AutumnSanctuary } else { b7 };
         let (bx, by, bw, bh) = cell_room_rect(bcell.0, bcell.1);
-        carve_organic_corners(&mut map, bx, by, bw, bh, biome.is_outdoor());
+        carve_organic_corners(&mut map, bx, by, bw, bh, b7.is_outdoor());
         let _ = carve_cell_corridor(
             &mut map,
             spine[host_idx],
@@ -1769,7 +1809,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             relic_kind: Some(RelicKind::CursedOvercharge),
             pedestal_tile: None,
         });
-        if biome_uses_ambient_fires(biome) {
+        if biome_uses_ambient_fires(b7) {
             for &(dx, dy) in &[(3, 3), (14, 8)] {
                 map.initial_props.push(PropSpawn {
                     kind: PropKind::Torch,
@@ -1790,6 +1830,7 @@ fn generate_procedural_floor_once(seed: u64, floor: u8, biome: BiomeKind, biome_
             discovered: false,
             cleared: true,
             label: "Shrine".to_string(),
+            biome: b7,
         });
     }
 

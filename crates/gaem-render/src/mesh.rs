@@ -9,6 +9,7 @@
 //! - Pits drop into dark abyss chasms (`Y = 0.0..-2.2`).
 
 use crate::atlas::SpriteId;
+use crate::lighting::biome_at_pos;
 use bytemuck::{Pod, Zeroable};
 use gaem_proto::{BiomeKind, RoomKind, TileKind, WorldSnapshot};
 use glam::{Vec2, Vec3};
@@ -417,7 +418,11 @@ pub fn build_dungeon_chunks(
         return;
     }
 
-    let pal = biome_mesh_palette(snap.map.biome, snap.map.biome_seed);
+    let pals: [BiomeMeshPalette; 6] =
+        BiomeKind::ALL.map(|b| biome_mesh_palette(b, snap.map.biome_seed));
+    let pal_at = |tx: i32, ty: i32| -> BiomeMeshPalette {
+        pals[biome_at_pos(snap, tx as f32 + 0.5, ty as f32 + 0.5).index() as usize]
+    };
 
     let tile_at = |tx: i32, ty: i32| -> TileKind {
         if tx < 0 || ty < 0 || tx >= w || ty >= h {
@@ -452,7 +457,7 @@ pub fn build_dungeon_chunks(
         (open_n + open_s + open_e + open_w) >= 3
     };
 
-    let wall_height_at = |tx: i32, ty: i32, tile: TileKind| -> f32 {
+    let wall_height_at = |tx: i32, ty: i32, tile: TileKind, pal: BiomeMeshPalette| -> f32 {
         if tile == TileKind::PortcullisClosed {
             return 1.42;
         }
@@ -478,38 +483,14 @@ pub fn build_dungeon_chunks(
         })
     };
 
-    let wall_uv = pal.wall_side_sp.uv_rect();
-    let wall_top_uv = pal.wall_top_sp.uv_rect();
     let cracked_uv = SpriteId::CrackedWall.uv_rect();
     let portcullis_uv = SpriteId::PortcullisClosed.uv_rect();
     let pit_uv = SpriteId::Pit.uv_rect();
     let water_uv = SpriteId::Water.uv_rect();
-    let pillar_uv = if pal.outdoor {
-        SpriteId::OutdoorWallSide.uv_rect()
-    } else {
-        SpriteId::PillarStone.uv_rect()
-    };
-    let trim_uv = if pal.outdoor {
-        SpriteId::OutdoorWallTop.uv_rect()
-    } else {
-        SpriteId::FloorTrim.uv_rect()
-    };
     let sarc_uv = SpriteId::SarcophagusTop.uv_rect();
     let banner_red_uv = SpriteId::BannerCrimson.uv_rect();
     let banner_vio_uv = SpriteId::BannerViolet.uv_rect();
     let white_uv = SpriteId::WhitePixel.uv_rect();
-
-    // Brick-face sub-rect: full height for outdoor embankment walls, lower masonry band for crypt walls
-    let brick_uv = if pal.outdoor {
-        wall_uv
-    } else {
-        [
-            wall_uv[0],
-            wall_uv[1] + (wall_uv[3] - wall_uv[1]) * 0.25,
-            wall_uv[2],
-            wall_uv[3],
-        ]
-    };
 
     let chunks_x = (w + CHUNK_SIZE - 1) / CHUNK_SIZE;
     let chunks_y = (h + CHUNK_SIZE - 1) / CHUNK_SIZE;
@@ -535,6 +516,30 @@ pub fn build_dungeon_chunks(
                     let z1 = z0 + 1.0;
                     let room_opt = room_for(tx, ty);
                     let room_kind = room_opt.map(|r| r.kind);
+                    let pal = pal_at(tx, ty);
+                    let wall_uv = pal.wall_side_sp.uv_rect();
+                    let wall_top_uv = pal.wall_top_sp.uv_rect();
+                    let pillar_uv = if pal.outdoor {
+                        SpriteId::OutdoorWallSide.uv_rect()
+                    } else {
+                        SpriteId::PillarStone.uv_rect()
+                    };
+                    let trim_uv = if pal.outdoor {
+                        SpriteId::OutdoorWallTop.uv_rect()
+                    } else {
+                        SpriteId::FloorTrim.uv_rect()
+                    };
+                    // Brick-face sub-rect: full height for outdoor embankment walls, lower masonry band for crypt walls
+                    let brick_uv = if pal.outdoor {
+                        wall_uv
+                    } else {
+                        [
+                            wall_uv[0],
+                            wall_uv[1] + (wall_uv[3] - wall_uv[1]) * 0.25,
+                            wall_uv[2],
+                            wall_uv[3],
+                        ]
+                    };
 
                     // 1. Ornate 3-tier Carved 3D Stone Column for isolated 1x1 pillars!
                     if is_isolated_pillar(tx, ty) {
@@ -601,7 +606,7 @@ pub fn build_dungeon_chunks(
                             TileKind::PortcullisClosed => (portcullis_uv, portcullis_uv, 0.0),
                             _ => (wall_top_uv, brick_uv, 0.0),
                         };
-                        let wh = wall_height_at(tx, ty, tile);
+                        let wh = wall_height_at(tx, ty, tile, pal);
                         let wtint = if tile == TileKind::CrackedWall && !pal.outdoor {
                             [0.64, 0.56, 0.78]
                         } else {
@@ -631,7 +636,7 @@ pub fn build_dungeon_chunks(
                             }
                             matches!(nt, TileKind::Wall | TileKind::CrackedWall)
                                 && !is_isolated_pillar(ntx, nty)
-                                && wall_height_at(ntx, nty, nt) >= wh - 0.01
+                                && wall_height_at(ntx, nty, nt, pal_at(ntx, nty)) >= wh - 0.01
                         };
 
                         // South front face (+Z, facing camera!) with grounded floor-edge vertex AO

@@ -24,6 +24,58 @@ pub fn fow_visible(fow_mask: &[u8], map_w: u16, map_h: u16, tx: i32, ty: i32) ->
     fow_mask.get(idx).copied().unwrap_or(0) > 0
 }
 
+/// Resolve the active room's biome theme (falling back to `snap.map.biome` if no active room exists).
+#[inline]
+pub fn active_room_biome(snap: &WorldSnapshot) -> BiomeKind {
+    snap.map
+        .rooms
+        .iter()
+        .find(|r| r.id == snap.map.active_room_id)
+        .map(|r| r.biome)
+        .unwrap_or(snap.map.biome)
+}
+
+/// Resolve the biome theme at world position `(x, y)` using per-room `RoomInfo::biome`.
+/// Tiles inside a room take that room's biome directly; perimeter walls, outdoor trees, and
+/// connecting corridors inherit the nearest room's biome (splitting cleanly at corridor midpoints).
+#[inline]
+pub fn biome_at_pos(snap: &WorldSnapshot, x: f32, y: f32) -> BiomeKind {
+    if snap.map.rooms.is_empty() {
+        return snap.map.biome;
+    }
+    let mut best_biome = snap.map.biome;
+    let mut best_d2 = f32::MAX;
+    for r in &snap.map.rooms {
+        let x0 = r.x as f32;
+        let y0 = r.y as f32;
+        let x1 = (r.x + r.w) as f32;
+        let y1 = (r.y + r.h) as f32;
+        let dx = if x < x0 {
+            x0 - x
+        } else if x > x1 {
+            x - x1
+        } else {
+            0.0
+        };
+        let dy = if y < y0 {
+            y0 - y
+        } else if y > y1 {
+            y - y1
+        } else {
+            0.0
+        };
+        let d2 = dx * dx + dy * dy;
+        if d2 == 0.0 {
+            return r.biome;
+        }
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_biome = r.biome;
+        }
+    }
+    best_biome
+}
+
 /// Data-driven visual atmosphere profile for each procedural biome (linear colors + sun/moon light).
 #[derive(Debug, Clone, Copy)]
 pub struct BiomeVisualProfile {
@@ -348,6 +400,12 @@ pub fn build_fow_mask(snap: &WorldSnapshot, out: &mut Vec<u8>) {
 /// Persistent CPU staging & ambient smoothing state for 3D scene lighting (zero wgpu dependency).
 pub struct LightingState {
     pub current_ambient: Vec3,
+    pub profile_initialized: bool,
+    pub cur_sun_dir: Vec3,
+    pub cur_sun_strength: f32,
+    pub cur_sun_color: Vec3,
+    pub cur_mist_color: Vec3,
+    pub cur_outdoor_mix: f32,
     pub light_candidates: Vec<(f32, GpuLight3D)>,
     pub occ_candidates: Vec<(f32, [f32; 4])>,
     pub cached_wall_occluders: Vec<[f32; 4]>,
@@ -363,6 +421,12 @@ impl LightingState {
     pub fn new() -> Self {
         Self {
             current_ambient: Vec3::new(0.20, 0.17, 0.33),
+            profile_initialized: false,
+            cur_sun_dir: Vec3::new(-0.42, 0.80, 0.44).normalize(),
+            cur_sun_strength: 0.78,
+            cur_sun_color: Vec3::ONE,
+            cur_mist_color: Vec3::new(0.15, 0.34, 0.56),
+            cur_outdoor_mix: 1.0,
             light_candidates: Vec::with_capacity(48),
             occ_candidates: Vec::with_capacity(96),
             cached_wall_occluders: Vec::with_capacity(128),
@@ -529,7 +593,7 @@ impl LightingState {
                     let flick = torch_flicker(t, prop.id);
                     let r_mod = 1.0 + 0.11 * flick;
                     let i_mod = 1.0 + 0.15 * flick;
-                    let (ly, col, inten) = match snap.map.biome {
+                    let (ly, col, inten) = match biome_at_pos(snap, prop.x, prop.y) {
                         BiomeKind::HighlandRuins => (0.76, [1.0, 0.66, 0.26], 1.54),
                         BiomeKind::FrostTundra => (0.82, [1.0, 0.64, 0.24], 1.66),
                         BiomeKind::AutumnSanctuary => (1.16, [1.0, 0.72, 0.30], 1.56),
@@ -832,33 +896,60 @@ impl LightingState {
             occluders[i] = seg;
         }
 
-        // Smooth biome + per-chamber atmospheric color mood (converted to calibrated linear ambient!)
-        let profile = biome_visual_profile(snap.map.biome, snap.map.biome_seed);
+        // Smooth per-room biome + chamber atmospheric cross-fade (silky transitions between biome rooms!)
+        let active_biome = active_room_biome(snap);
+        let profile = biome_visual_profile(active_biome, snap.map.biome_seed);
         let room_mood = room_ambient_mood(snap);
         let target_ambient = room_mood.lerp(profile.ambient_base_srgb, profile.ambient_blend);
-        let amb_alpha = 1.0 - (-3.0 * dt).exp();
-        self.current_ambient = self.current_ambient.lerp(target_ambient, amb_alpha);
+        let target_sun_dir = Vec3::from_array(profile.sun_dir).normalize_or_zero();
+        let target_sun_color = Vec3::from_array(profile.sun_color_linear);
+        let target_mist_color = Vec3::from_array(profile.mist_color_linear);
+        let target_outdoor_mix = if profile.is_outdoor { 1.0 } else { 0.0 };
+
+        if !self.profile_initialized {
+            self.profile_initialized = true;
+            self.current_ambient = target_ambient;
+            self.cur_sun_dir = target_sun_dir;
+            self.cur_sun_strength = profile.sun_strength;
+            self.cur_sun_color = target_sun_color;
+            self.cur_mist_color = target_mist_color;
+            self.cur_outdoor_mix = target_outdoor_mix;
+        } else {
+            let amb_alpha = 1.0 - (-3.0 * dt).exp();
+            let env_alpha = 1.0 - (-2.8 * dt).exp();
+            self.current_ambient = self.current_ambient.lerp(target_ambient, amb_alpha);
+            self.cur_sun_dir = self
+                .cur_sun_dir
+                .lerp(target_sun_dir, env_alpha)
+                .normalize_or_zero();
+            self.cur_sun_strength += (profile.sun_strength - self.cur_sun_strength) * env_alpha;
+            self.cur_sun_color = self.cur_sun_color.lerp(target_sun_color, env_alpha);
+            self.cur_mist_color = self.cur_mist_color.lerp(target_mist_color, env_alpha);
+            self.cur_outdoor_mix += (target_outdoor_mix - self.cur_outdoor_mix) * env_alpha;
+        }
+
         let amb_lin = srgb_to_linear_rgb([
             self.current_ambient.x,
             self.current_ambient.y,
             self.current_ambient.z,
         ]);
-        let ambient_hdr = if profile.is_outdoor {
-            // Bright cheerful sky-bounce ambient calibrated for daylight without clipping snow/sand into bloom!
-            [
-                amb_lin[0] * 0.95 + 0.085,
-                amb_lin[1] * 0.95 + 0.095,
-                amb_lin[2] * 0.95 + 0.115,
-                hdr_scale,
-            ]
-        } else {
-            [
-                amb_lin[0] * 3.8 + 0.045,
-                amb_lin[1] * 3.8 + 0.040,
-                amb_lin[2] * 3.8 + 0.065,
-                hdr_scale,
-            ]
-        };
+        let outdoor_amb = [
+            amb_lin[0] * 0.95 + 0.085,
+            amb_lin[1] * 0.95 + 0.095,
+            amb_lin[2] * 0.95 + 0.115,
+        ];
+        let indoor_amb = [
+            amb_lin[0] * 3.8 + 0.045,
+            amb_lin[1] * 3.8 + 0.040,
+            amb_lin[2] * 3.8 + 0.065,
+        ];
+        let om = self.cur_outdoor_mix.clamp(0.0, 1.0);
+        let ambient_hdr = [
+            indoor_amb[0] + (outdoor_amb[0] - indoor_amb[0]) * om,
+            indoor_amb[1] + (outdoor_amb[1] - indoor_amb[1]) * om,
+            indoor_amb[2] + (outdoor_amb[2] - indoor_amb[2]) * om,
+            hdr_scale,
+        ];
 
         let map_w = (snap.map.width.max(1)) as f32;
         let map_h = (snap.map.height.max(1)) as f32;
@@ -873,21 +964,21 @@ impl LightingState {
             cam_fwd_inv_hdr: [cam_fwd.x, cam_fwd.y, cam_fwd.z, inv_hdr_scale],
             counts_flags: [light_count as f32, occ_count as f32, impact_flash, 0.0],
             sun_dir_strength: [
-                profile.sun_dir[0],
-                profile.sun_dir[1],
-                profile.sun_dir[2],
-                profile.sun_strength,
+                self.cur_sun_dir.x,
+                self.cur_sun_dir.y,
+                self.cur_sun_dir.z,
+                self.cur_sun_strength,
             ],
             sun_color_mist: [
-                profile.sun_color_linear[0],
-                profile.sun_color_linear[1],
-                profile.sun_color_linear[2],
-                if profile.is_outdoor { 1.0 } else { 0.0 },
+                self.cur_sun_color.x,
+                self.cur_sun_color.y,
+                self.cur_sun_color.z,
+                om,
             ],
             mist_color_params: [
-                profile.mist_color_linear[0],
-                profile.mist_color_linear[1],
-                profile.mist_color_linear[2],
+                self.cur_mist_color.x,
+                self.cur_mist_color.y,
+                self.cur_mist_color.z,
                 if has_undiscovered { 1.0 } else { 0.0 },
             ],
             map_inv_size: [1.0 / map_w, 1.0 / map_h, map_w, map_h],

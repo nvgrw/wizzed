@@ -5,7 +5,7 @@
 //! cutout & translucent billboards, raised 3D beams, and additive volumetric glow halos).
 
 use crate::atlas::SpriteId;
-use crate::lighting::{fow_visible, torch_flicker, wizard_magic_glow};
+use crate::lighting::{biome_at_pos, fow_visible, torch_flicker, wizard_magic_glow};
 use crate::mesh::WATER_Y;
 use crate::particles::{ParticleShape, ParticleSystem};
 use crate::pipelines::{
@@ -298,17 +298,18 @@ impl FrameLists {
             }
         }
 
-        // 1b. Sculpted 3D Outdoor Scenery (trees, oasis palms, ice spires & standing stones strictly in FoW-visible areas!)
-        if snap.map.biome.is_outdoor() {
+        // 1b. Sculpted 3D Outdoor Scenery (trees, oasis palms, ice spires & standing stones strictly in outdoor FoW-visible rooms!)
+        if snap.map.biome.is_outdoor() || snap.map.rooms.iter().any(|r| r.biome.is_outdoor()) {
             self.emit_outdoor_scenery(snap, fow_mask, focus_xz, t);
         }
 
-        // 2. 3D Props & interactive relics/altars (belt-and-suspenders FoW gate)
+        // 2. 3D Props & interactive relics/altars (belt-and-suspenders FoW gate, themed per room biome!)
         for prop in &snap.props {
             if !fow_visible(fow_mask, map_w_u16, map_h_u16, prop.x.floor() as i32, prop.y.floor() as i32) {
                 continue;
             }
-            self.push_prop_3d(prop, snap.map.biome, focus_xz, t);
+            let prop_biome = biome_at_pos(snap, prop.x, prop.y);
+            self.push_prop_3d(prop, prop_biome, focus_xz, t);
         }
 
         // 3. True 3D Wizards + All 5 3D Hats + Articulated Boots/Staff + Self-Frozen 3D Ice Cubes
@@ -1043,7 +1044,6 @@ impl FrameLists {
         let min_ty = ((focus_xz.y - cull_r).floor() as i32).max(0);
         let max_ty = ((focus_xz.y + cull_r).ceil() as i32).min(map_h - 1);
         let seed = snap.map.biome_seed;
-        let biome = snap.map.biome;
 
         for ty in min_ty..=max_ty {
             for tx in min_tx..=max_tx {
@@ -1052,6 +1052,12 @@ impl FrameLists {
                 }
                 // Strictly gated on per-tile Fog-of-War mask so zero scenery leaks from undiscovered rooms!
                 if !fow_visible(fow_mask, map_w_u16, map_h_u16, tx, ty) {
+                    continue;
+                }
+                let fx = tx as f32 + 0.5;
+                let fz = ty as f32 + 0.5;
+                let biome = biome_at_pos(snap, fx, fz);
+                if !biome.is_outdoor() {
                     continue;
                 }
                 if is_door_or_open(tile_at(tx - 1, ty))
@@ -1078,8 +1084,6 @@ impl FrameLists {
                     ^ (seed as i32).wrapping_mul(1_274_126_177)) as u32)
                     .wrapping_mul(2_246_822_519);
                 let bucket = (h >> 16) % 19;
-                let fx = tx as f32 + 0.5;
-                let fz = ty as f32 + 0.5;
                 let yaw = ((h & 0xFF) as f32 / 255.0) * std::f32::consts::TAU;
 
                 if bucket < 7 {

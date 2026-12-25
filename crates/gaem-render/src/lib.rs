@@ -30,7 +30,7 @@ pub use targets::{compute_hdr_size, compute_virtual_size};
 
 use atlas::ATLAS_SIZE;
 use camera::CameraState;
-use gaem_proto::{BiomeKind, PlayerId, WorldSnapshot};
+use gaem_proto::{PlayerId, WorldSnapshot};
 use glam::Mat4;
 use lighting::{build_fow_mask, fow_discovery_signature, LightingState};
 use mesh::{chunk_visible_in_bounds, CpuMesh, DungeonChunk, WorldVertex};
@@ -99,10 +99,10 @@ pub struct Renderer {
     fow_animating: bool,
     fow_wave_origin: glam::Vec2,
     fow_wave_elapsed: f32,
-    fow_floor_key: (u16, u16, BiomeKind, u32),
+    fow_floor_key: (u16, u16, u32),
     cached_fow_sig: (u16, u16, u32, u64),
 
-    // Cached 16×16-chunked static 3D dungeon mesh (rebuilt ONLY on `tiles_rev` / biome change!)
+    // Cached 16×16-chunked static 3D dungeon mesh (rebuilt ONLY on `tiles_rev`, new room biome discovery, or floor change!)
     dungeon_cpu: CpuMesh,
     dungeon_chunks: Vec<DungeonChunk>,
     dungeon_vb: DynamicBuffer<WorldVertex>,
@@ -111,7 +111,7 @@ pub struct Renderer {
     cached_tiles_rev: u32,
     cached_map_w: u16,
     cached_map_h: u16,
-    cached_biome: BiomeKind,
+    cached_rooms_biome_sig: u64,
     cached_biome_seed: u32,
 
     // Pre-built procedural 3D prop & character meshes
@@ -605,7 +605,7 @@ impl Renderer {
             fow_animating: false,
             fow_wave_origin: glam::Vec2::ZERO,
             fow_wave_elapsed: 0.0,
-            fow_floor_key: (0, 0, BiomeKind::HighlandRuins, u32::MAX),
+            fow_floor_key: (0, 0, u32::MAX),
             cached_fow_sig: (0, 0, u32::MAX, u64::MAX),
             dungeon_cpu: CpuMesh::with_capacity(4096, 6144),
             dungeon_chunks: Vec::with_capacity(64),
@@ -615,7 +615,7 @@ impl Renderer {
             cached_tiles_rev: u32::MAX,
             cached_map_w: 0,
             cached_map_h: 0,
-            cached_biome: BiomeKind::HighlandRuins,
+            cached_rooms_biome_sig: u64::MAX,
             cached_biome_seed: u32::MAX,
             mesh_boulder,
             mesh_cask,
@@ -1227,12 +1227,29 @@ impl Renderer {
     }
 
     /// Rebuild static 16×16-chunked 3D dungeon GPU mesh AND cached 2D XZ wall occluders ONLY when
-    /// `snap.map.tiles_rev`, map dimensions, `biome`, or `biome_seed` change.
+    /// `snap.map.tiles_rev`, map dimensions, discovered room biome layout, or `biome_seed` change.
+    /// Walking back and forth between already-discovered biome rooms never triggers a mesh rebuild!
     fn ensure_dungeon_cached(&mut self, snap: &WorldSnapshot) {
+        let mut rooms_biome_sig: u64 = 0xcbf2_9ce4_8422_2325;
+        if snap.map.rooms.is_empty() {
+            rooms_biome_sig ^= snap.map.biome.index() as u64;
+            rooms_biome_sig = rooms_biome_sig.wrapping_mul(0x0000_0100_0000_01b3);
+        } else {
+            for r in &snap.map.rooms {
+                let pack = ((r.id as u64) << 56)
+                    | ((r.biome.index() as u64) << 48)
+                    | ((r.x as u64) << 36)
+                    | ((r.y as u64) << 24)
+                    | ((r.w as u64) << 12)
+                    | (r.h as u64);
+                rooms_biome_sig ^= pack;
+                rooms_biome_sig = rooms_biome_sig.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
         if self.cached_tiles_rev == snap.map.tiles_rev
             && self.cached_map_w == snap.map.width
             && self.cached_map_h == snap.map.height
-            && self.cached_biome == snap.map.biome
+            && self.cached_rooms_biome_sig == rooms_biome_sig
             && self.cached_biome_seed == snap.map.biome_seed
             && self.dungeon_index_count > 0
         {
@@ -1241,7 +1258,7 @@ impl Renderer {
         self.cached_tiles_rev = snap.map.tiles_rev;
         self.cached_map_w = snap.map.width;
         self.cached_map_h = snap.map.height;
-        self.cached_biome = snap.map.biome;
+        self.cached_rooms_biome_sig = rooms_biome_sig;
         self.cached_biome_seed = snap.map.biome_seed;
 
         mesh::build_dungeon_chunks(snap, &mut self.dungeon_cpu, &mut self.dungeon_chunks);
@@ -1257,19 +1274,14 @@ impl Renderer {
 
     /// Smoothly animate & upload the per-tile `R8Unorm` Fog-of-War discovery mask.
     /// - Floor/Hub switches snap immediately so new floors start cleanly shrouded.
-    /// - Discovering a new room on the same floor triggers a rolling radial wispy wavefront from
-    ///   `focus_xz` (~0.85s dissolve), stopping all GPU uploads once converged!
+    /// - Discovering a new room (even with a different biome!) on the same floor triggers a rolling
+    ///   radial wispy wavefront from `focus_xz` (~0.85s dissolve), stopping GPU uploads once converged!
     fn ensure_fow_cached(&mut self, snap: &WorldSnapshot, focus_xz: glam::Vec2, dt: f32) {
         let sig = fow_discovery_signature(snap);
         let w = (snap.map.width as u32).max(1);
         let h = (snap.map.height as u32).max(1);
         let total = (w * h) as usize;
-        let floor_key = (
-            snap.map.width,
-            snap.map.height,
-            snap.map.biome,
-            snap.map.biome_seed,
-        );
+        let floor_key = (snap.map.width, snap.map.height, snap.map.biome_seed);
         let floor_changed = self.fow_floor_key != floor_key || self.fow_display.len() != total;
         let mut needs_upload = false;
 
@@ -1876,6 +1888,7 @@ mod tests {
                 rooms: vec![RoomInfo {
                     id: 0,
                     kind: RoomKind::Hub,
+                    biome: BiomeKind::HighlandRuins,
                     x: 1,
                     y: 1,
                     w: 8,
@@ -1913,6 +1926,7 @@ mod tests {
             RoomInfo {
                 id: 0,
                 kind: RoomKind::Hub,
+                biome: BiomeKind::HighlandRuins,
                 x: 2,
                 y: 2,
                 w: 12,
@@ -1924,6 +1938,7 @@ mod tests {
             RoomInfo {
                 id: 1,
                 kind: RoomKind::Combat,
+                biome: BiomeKind::AutumnSanctuary,
                 x: 18,
                 y: 2,
                 w: 12,
@@ -1935,6 +1950,7 @@ mod tests {
             RoomInfo {
                 id: 2,
                 kind: RoomKind::SecretRoom,
+                biome: BiomeKind::MidnightCrypt,
                 x: 64,
                 y: 48,
                 w: 12,
@@ -1946,6 +1962,7 @@ mod tests {
             RoomInfo {
                 id: 3,
                 kind: RoomKind::BossSanctum,
+                biome: BiomeKind::ObsidianCitadel,
                 x: 64,
                 y: 2,
                 w: 12,
@@ -2023,6 +2040,7 @@ mod tests {
                 rooms: vec![RoomInfo {
                     id: 0,
                     kind: RoomKind::Hub,
+                    biome: BiomeKind::HighlandRuins,
                     x: 1,
                     y: 1,
                     w: 10,
@@ -2280,6 +2298,7 @@ mod tests {
                 rooms: vec![RoomInfo {
                     id: 0,
                     kind: RoomKind::Hub,
+                    biome: BiomeKind::HighlandRuins,
                     x: 1,
                     y: 1,
                     w: 10,
@@ -2435,6 +2454,7 @@ mod tests {
                 rooms: vec![RoomInfo {
                     id: 0,
                     kind: RoomKind::Hub,
+                    biome,
                     x: 1,
                     y: 1,
                     w: 10,
@@ -2505,6 +2525,7 @@ mod tests {
             RoomInfo {
                 id: 0,
                 kind: RoomKind::Hub,
+                biome: BiomeKind::AutumnSanctuary,
                 x: 2,
                 y: 2,
                 w: 18,
@@ -2516,6 +2537,7 @@ mod tests {
             RoomInfo {
                 id: 1,
                 kind: RoomKind::Combat,
+                biome: BiomeKind::AutumnSanctuary,
                 x: 26,
                 y: 2,
                 w: 18,
@@ -2652,6 +2674,7 @@ mod tests {
                     RoomInfo {
                         id: 0,
                         kind: RoomKind::Hub,
+                        biome: BiomeKind::DesertOasis,
                         x: 2,
                         y: 2,
                         w: 10,
@@ -2663,6 +2686,7 @@ mod tests {
                     RoomInfo {
                         id: 1,
                         kind: RoomKind::Combat,
+                        biome: BiomeKind::DesertOasis,
                         x: 16,
                         y: 2,
                         w: 10,
@@ -2775,6 +2799,9 @@ mod tests {
 
         // Switch biome to FrostTundra -> emits sculpted 3D IceSpires!
         snap.map.biome = BiomeKind::FrostTundra;
+        for r in &mut snap.map.rooms {
+            r.biome = BiomeKind::FrostTundra;
+        }
         fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
         assert!(!fl.char_insts[CharModel::IceSpire as usize].is_empty());
 
@@ -2807,6 +2834,9 @@ mod tests {
             (BiomeKind::ObsidianCitadel, 0, 0, 1),
         ] {
             snap.map.biome = biome;
+            for r in &mut snap.map.rooms {
+                r.biome = biome;
+            }
             fl.build_scene_3d(&snap, &particles, &fow, cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
             assert_eq!(
                 fl.char_insts[CharModel::Campfire as usize].len(),
@@ -2824,5 +2854,177 @@ mod tests {
                 "Brazier count mismatch for {biome:?}"
             );
         }
+    }
+
+    #[test]
+    fn per_room_biomes_render_distinct_scenery_wall_heights_and_smooth_crossfade() {
+        // Two discovered rooms on the SAME floor: Room 0 = DesertOasis (outdoor, low walls + palms),
+        // Room 1 = MidnightCrypt (indoor, tall walls + iron braziers, zero trees).
+        let w = 32usize;
+        let h = 16usize;
+        let mut tiles = vec![TileKind::Wall; w * h];
+        for y in 2..12 {
+            for x in 2..12 {
+                tiles[y * w + x] = TileKind::Floor;
+            }
+            for x in 18..28 {
+                tiles[y * w + x] = TileKind::Floor;
+            }
+        }
+        let mut snap = WorldSnapshot {
+            tick: 1,
+            time: 1.0,
+            friendly_fire: true,
+            phase: GamePhase::ActiveRun {
+                floor: 1,
+                seed: 101,
+                elapsed_secs: 2.0,
+                rooms_cleared: 0,
+                total_combat_rooms: 1,
+            },
+            map: TileMapSnapshot {
+                width: w as u16,
+                height: h as u16,
+                tiles_rev: 1,
+                tiles,
+                overlays: vec![TileOverlayKind::None; w * h],
+                rooms: vec![
+                    RoomInfo {
+                        id: 0,
+                        kind: RoomKind::Hub,
+                        biome: BiomeKind::DesertOasis,
+                        x: 2,
+                        y: 2,
+                        w: 10,
+                        h: 10,
+                        discovered: true,
+                        cleared: true,
+                        label: "Dune Gate".into(),
+                    },
+                    RoomInfo {
+                        id: 1,
+                        kind: RoomKind::Combat,
+                        biome: BiomeKind::MidnightCrypt,
+                        x: 18,
+                        y: 2,
+                        w: 10,
+                        h: 10,
+                        discovered: true,
+                        cleared: false,
+                        label: "Crypt Hall".into(),
+                    },
+                ],
+                active_room_id: 0,
+                biome: BiomeKind::DesertOasis,
+                biome_seed: 101,
+            },
+            players: vec![],
+            enemies: vec![],
+            props: vec![
+                PropSnapshot {
+                    id: 10,
+                    kind: PropKind::Torch,
+                    x: 6.0,
+                    y: 6.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.35,
+                    hp: 100.0,
+                    max_hp: 100.0,
+                    heat: 1.0,
+                    charge: 0.0,
+                    angle: 0.0,
+                    active: true,
+                    owner: None,
+                    relic_kind: None,
+                },
+                PropSnapshot {
+                    id: 11,
+                    kind: PropKind::Torch,
+                    x: 22.0,
+                    y: 6.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.35,
+                    hp: 100.0,
+                    max_hp: 100.0,
+                    heat: 1.0,
+                    charge: 0.0,
+                    angle: 0.0,
+                    active: true,
+                    owner: None,
+                    relic_kind: None,
+                },
+            ],
+            projectiles: vec![],
+            beams: vec![],
+            singularities: vec![],
+            spawn_telegraphs: vec![],
+            floating_texts: vec![],
+            events: vec![],
+            summon_progress: 0.0,
+            players_on_summon: 0,
+            hitstop_secs: 0.0,
+            shake_intensity: 0.0,
+        };
+
+        // 1. Static chunk mesh produces BOTH low outdoor walls (<1.0) in Room 0 AND tall crypt walls (>1.5) in Room 1!
+        let mut cpu_mesh = CpuMesh::new();
+        let mut chunks = Vec::new();
+        mesh::build_dungeon_chunks(&snap, &mut cpu_mesh, &mut chunks);
+        models::assert_mesh_valid("multi_biome_floor", &cpu_mesh);
+        let max_y_left = cpu_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.pos[0] < 13.0)
+            .map(|v| v.pos[1])
+            .fold(0.0_f32, f32::max);
+        let max_y_right = cpu_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.pos[0] > 17.0)
+            .map(|v| v.pos[1])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_y_left < 1.0 && max_y_right > 1.5,
+            "expected outdoor Desert wall (<1.0) vs indoor Crypt wall (>1.5), got {max_y_left} vs {max_y_right}"
+        );
+
+        // 2. Outdoor palms appear ONLY around Room 0 (x < 15), NEVER around indoor Crypt Room 1!
+        let mut fl = FrameLists::new();
+        let particles = ParticleSystem::new();
+        let mut camera = CameraState::new();
+        let focus = Vec2::new(15.0, 7.0);
+        let cam = camera.update_3d(&snap, None, &particles, 1.0, 0.016, 16.0 / 9.0, 640.0, 360.0);
+        fl.build_scene_3d(&snap, &particles, &[], cam.cam_pos, cam.cam_fwd, focus, 1.0, 0.016);
+        assert!(!fl.char_insts[CharModel::DesertPalm as usize].is_empty());
+        assert!(fl
+            .char_insts[CharModel::DesertPalm as usize]
+            .iter()
+            .all(|p| p.pos_scale[0] < 15.5));
+
+        // 3. Smooth atmospheric lighting cross-fade when crossing from DesertOasis (Room 0) to MidnightCrypt (Room 1)
+        let mut lighting = crate::lighting::LightingState::new();
+        let (u_desert, _) = lighting.build_scene_uniforms(
+            &snap, &[], cam.cam_pos, cam.cam_fwd, focus, cam.snapped_main_vp, cam.snapped_refl_vp,
+            0.0, 1.0, 1.0, 1.0, 0.016,
+        );
+        assert!(u_desert.sun_dir_strength[3] > 0.7);
+        assert!((u_desert.sun_color_mist[3] - 1.0).abs() < 1e-4);
+
+        // Step into Room 1 (MidnightCrypt): after 1 frame, lighting blends partway instead of snapping!
+        snap.map.active_room_id = 1;
+        snap.map.biome = BiomeKind::MidnightCrypt;
+        let (u_mid, _) = lighting.build_scene_uniforms(
+            &snap, &[], cam.cam_pos, cam.cam_fwd, focus, cam.snapped_main_vp, cam.snapped_refl_vp,
+            0.0, 1.0, 1.0, 1.1, 0.1,
+        );
+        assert!(
+            u_mid.sun_dir_strength[3] < u_desert.sun_dir_strength[3]
+                && u_mid.sun_dir_strength[3] > 0.25,
+            "expected smooth cross-fade on sun strength, got {}",
+            u_mid.sun_dir_strength[3]
+        );
+        assert!(u_mid.sun_color_mist[3] < 0.9 && u_mid.sun_color_mist[3] > 0.1);
     }
 }

@@ -776,8 +776,11 @@ impl GaemWebClient {
                     })
                     .unwrap_or(false));
 
-        // 1c. Biome & procedural composer seed -> kind 4: [4, biome_id, biome_seed, 0, 0]
-        let biome_id: u8 = snap.map.biome.index();
+        // 1c. Active-room biome & procedural composer seed -> kind 4: [4, biome_id, biome_seed, 0, 0]
+        let active_biome = active_room
+            .map(|r| r.biome)
+            .unwrap_or(snap.map.biome);
+        let biome_id: u8 = active_biome.index();
         if self.last_biome_cmd != Some((biome_id, snap.map.biome_seed)) {
             self.last_biome_cmd = Some((biome_id, snap.map.biome_seed));
             self.pending_audio_cmds.extend_from_slice(&[
@@ -1036,7 +1039,7 @@ impl GaemWebClient {
         }
 
         // 4. Dirty-check HUD state so unchanged 20Hz ticks return "" (zero JSON/DOM churn)
-        let biome_name = snap.map.biome.display_name();
+        let biome_name = active_biome.display_name();
         let room_label = match active_room.map(|r| r.label.as_str()) {
             Some(label) if !label.is_empty() && !label.contains(biome_name) => {
                 format!("{label} • {biome_name}")
@@ -1103,7 +1106,7 @@ impl GaemWebClient {
                     seed: *seed,
                 },
             },
-            biome: snap.map.biome,
+            biome: active_biome,
             room_label: room_label.clone(),
             summon_pct: (snap.summon_progress.clamp(0.0, 1.0) * 100.0).round() as u8,
             players_on_summon: snap.players_on_summon,
