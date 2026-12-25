@@ -66,25 +66,25 @@ fn biome_mesh_palette(biome: BiomeKind, biome_seed: u32) -> BiomeMeshPalette {
     let jitter = ((((biome_seed.wrapping_mul(2654435761)) >> 16) & 0xFF) as f32 / 255.0 - 0.5) * 0.08;
     match biome {
         BiomeKind::HighlandRuins => BiomeMeshPalette {
-            // Lush moonlit mossy flagstones + emerald grass edges + low weathered mossy parapets
-            floor_tint: [0.68 + jitter * 0.4, 0.94, 0.80 - jitter * 0.3],
-            floor_edge_tint: [0.46 + jitter * 0.3, 0.88, 0.58],
-            wall_tint: [0.76, 0.94, 0.84],
-            water_bed: [0.22, 0.58, 0.78],
-            curb_tint: [0.78, 0.94, 0.84],
-            perimeter_wall_h: 0.76,
-            interior_wall_h: 1.28,
+            // Bright sunlit highland meadow grass + weathered mossy limestone flagstones
+            floor_tint: [0.68 + jitter * 0.4, 1.24, 0.72 - jitter * 0.3],
+            floor_edge_tint: [0.46 + jitter * 0.3, 1.28, 0.52],
+            wall_tint: [0.76, 1.18, 0.76],
+            water_bed: [0.22, 0.66, 0.88],
+            curb_tint: [0.84, 1.12, 0.86],
+            perimeter_wall_h: 0.64,
+            interior_wall_h: 0.78,
             outdoor: true,
         },
         BiomeKind::AutumnSanctuary => BiomeMeshPalette {
-            // Warm sunlit golden-ochre sandstone courtyards + terracotta autumn foliage borders
-            floor_tint: [1.12 + jitter * 0.4, 0.94, 0.72],
-            floor_edge_tint: [1.14, 0.68 + jitter * 0.5, 0.42],
-            wall_tint: [1.10, 0.88, 0.66],
-            water_bed: [0.28, 0.66, 0.72],
-            curb_tint: [1.10, 0.90, 0.70],
-            perimeter_wall_h: 0.78,
-            interior_wall_h: 1.32,
+            // Bright sunlit golden-ochre sandstone terraces + warm amber foliage borders
+            floor_tint: [1.28 + jitter * 0.4, 1.06, 0.74],
+            floor_edge_tint: [1.30, 0.78 + jitter * 0.5, 0.44],
+            wall_tint: [1.22, 0.96, 0.68],
+            water_bed: [0.28, 0.74, 0.80],
+            curb_tint: [1.20, 0.98, 0.72],
+            perimeter_wall_h: 0.66,
+            interior_wall_h: 0.80,
             outdoor: true,
         },
         BiomeKind::MidnightCrypt => BiomeMeshPalette {
@@ -401,17 +401,10 @@ pub fn build_dungeon_chunks(
         if !pal.outdoor {
             return pal.interior_wall_h;
         }
-        // In outdoor biomes, perimeter walls bordering Void become low mossy/sandstone ruined parapets!
-        let touches_void = tile_at(tx - 1, ty) == TileKind::Void
-            || tile_at(tx + 1, ty) == TileKind::Void
-            || tile_at(tx, ty - 1) == TileKind::Void
-            || tile_at(tx, ty + 1) == TileKind::Void;
-        if touches_void {
-            let h_var = (((tx.wrapping_mul(37) ^ ty.wrapping_mul(73)) as u32) & 3) as f32 * 0.04;
-            pal.perimeter_wall_h + h_var
-        } else {
-            pal.interior_wall_h
-        }
+        // In outdoor biomes, ALL natural stone walls are low mossy/grassy ruined embankments
+        // so the sunlit open-air world & 3D forest canopy remain completely visible!
+        let h_var = (((tx.wrapping_mul(37) ^ ty.wrapping_mul(73)) as u32) & 3) as f32 * 0.04;
+        pal.perimeter_wall_h + h_var
     };
 
     let room_for = |tx: i32, ty: i32| -> Option<&gaem_proto::RoomInfo> {
@@ -910,11 +903,19 @@ pub fn build_dungeon_chunks(
                                 }
                             } else {
                                 let hval = ((tx.wrapping_mul(73) ^ ty.wrapping_mul(137)) & 7) as u32;
-                                let sp = match hval {
-                                    0 => SpriteId::Floor1,
-                                    1 => SpriteId::Floor2,
-                                    2 if pal.outdoor => SpriteId::FloorMoss,
-                                    _ => SpriteId::Floor0,
+                                let sp = if pal.outdoor {
+                                    match hval {
+                                        0 | 1 | 2 | 3 => SpriteId::FloorMoss,
+                                        4 => SpriteId::Floor1,
+                                        5 => SpriteId::Floor2,
+                                        _ => SpriteId::Floor0,
+                                    }
+                                } else {
+                                    match hval {
+                                        0 => SpriteId::Floor1,
+                                        1 => SpriteId::Floor2,
+                                        _ => SpriteId::Floor0,
+                                    }
                                 };
                                 (sp, 0.0)
                             }

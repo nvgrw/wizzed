@@ -3011,14 +3011,15 @@ mod tests {
             }
         }
         assert_eq!(seen_all.len(), 4, "All 4 biomes must appear across runs");
-        assert!(
-            seen_f1.len() >= 3,
-            "Floor 1 must be non-deterministic across seeds (saw {:?})",
+        assert_eq!(
+            seen_f1.len(),
+            2,
+            "Floor 1 must procedurally mix both outdoor biomes across seeds (saw {:?})",
             seen_f1
         );
-        assert!(
-            f1_outdoor >= 48,
-            "Floor 1 must be ~75% outdoor-biased (got {}/80 outdoor)",
+        assert_eq!(
+            f1_outdoor, 80,
+            "Floor 1 must always start outdoors (got {}/80 outdoor)",
             f1_outdoor
         );
     }

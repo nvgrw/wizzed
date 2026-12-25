@@ -934,20 +934,24 @@ function bindTouchControls() {
   const MAX_R = 44;
 
   moveZone.addEventListener("pointerdown", (e) => {
-    if (touchMoveId !== null || isAnyModalOpen()) return;
+    if (isAnyModalOpen()) return;
     unlockAudio();
     lastInputMode = "touch";
     e.preventDefault();
+    // Always allow a fresh left-thumb touch to reclaim control if an earlier iOS pointer was swallowed
     try {
       moveZone.setPointerCapture(e.pointerId);
     } catch {}
     touchMoveId = e.pointerId;
     touchMoveOrigin = { x: e.clientX, y: e.clientY };
+    touchMoveScreen.x = 0;
+    touchMoveScreen.y = 0;
     const rect = moveZone.getBoundingClientRect();
     stickBase.style.left = `${e.clientX - rect.left}px`;
     stickBase.style.top = `${e.clientY - rect.top}px`;
     stickBase.classList.remove("hidden");
     stickKnob.style.transform = "translate(0px, 0px)";
+    syncLocalMotion();
   });
 
   moveZone.addEventListener("pointermove", (e) => {
@@ -981,6 +985,30 @@ function bindTouchControls() {
   moveZone.addEventListener("pointerup", endMove);
   moveZone.addEventListener("pointercancel", endMove);
   moveZone.addEventListener("lostpointercapture", endMove);
+
+  // Window-level & zero-finger safety nets so iOS edge/Dynamic-Island gestures can NEVER lock a stick!
+  window.addEventListener("pointerup", endMove);
+  window.addEventListener("pointercancel", endMove);
+  window.addEventListener("blur", resetAllTouchSticks);
+  window.addEventListener("pagehide", resetAllTouchSticks);
+  document.addEventListener(
+    "touchend",
+    (e) => {
+      if (e.touches && e.touches.length === 0 && (touchMoveId !== null || castStickId !== null)) {
+        resetAllTouchSticks();
+      }
+    },
+    { passive: true },
+  );
+  document.addEventListener(
+    "touchcancel",
+    (e) => {
+      if (!e.touches || e.touches.length === 0) {
+        resetAllTouchSticks();
+      }
+    },
+    { passive: true },
+  );
 
   // Curved arc 4 element buttons (immediate ordered push!)
   document.querySelectorAll(".touch-el").forEach((btn) => {
@@ -1154,6 +1182,8 @@ function bindTouchControls() {
   castStick.addEventListener("pointerup", finishCastUp);
   castStick.addEventListener("pointercancel", abortCast);
   castStick.addEventListener("lostpointercapture", abortCast);
+  window.addEventListener("pointerup", finishCastUp);
+  window.addEventListener("pointercancel", abortCast);
 }
 
 function buildHubUI() {

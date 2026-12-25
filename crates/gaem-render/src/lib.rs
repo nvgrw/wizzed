@@ -520,6 +520,7 @@ impl Renderer {
             CharMeshBatch::new(&device, "gaem-char-outdoor-tree", &models::build_outdoor_tree_mesh(), 64),
             CharMeshBatch::new(&device, "gaem-char-stone-lantern", &models::build_stone_lantern_mesh(), 48),
             CharMeshBatch::new(&device, "gaem-char-standing-stone", &models::build_standing_stone_mesh(), 32),
+            CharMeshBatch::new(&device, "gaem-char-cursed-altar", &models::build_cursed_altar_mesh(), 8),
         ];
 
         let dungeon_vb = DynamicBuffer::new(
@@ -1712,6 +1713,7 @@ mod tests {
             ("outdoor_tree", models::build_outdoor_tree_mesh()),
             ("stone_lantern", models::build_stone_lantern_mesh()),
             ("standing_stone", models::build_standing_stone_mesh()),
+            ("cursed_altar", models::build_cursed_altar_mesh()),
         ];
         for (name, m) in char_meshes {
             models::assert_mesh_valid(name, &m);

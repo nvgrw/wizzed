@@ -43,38 +43,40 @@ pub fn biome_visual_profile(biome: BiomeKind, biome_seed: u32) -> BiomeVisualPro
 
     match biome {
         BiomeKind::HighlandRuins => {
-            let dir = Vec3::new(-0.42 + warm * 0.6, 0.78, 0.46 + cool * 0.5).normalize();
-            let sun_srgb = clamp_rgb(0.66 + warm * 0.5, 0.85 + cool * 0.4, 1.0);
-            let mist_srgb = clamp_rgb(0.060 + warm * 0.08, 0.125 + cool * 0.08, 0.195);
+            // Crisp sunlit emerald highland meadow & limestone ruins under open daylight sky
+            let dir = Vec3::new(-0.42 + warm * 0.6, 0.80, 0.44 + cool * 0.5).normalize();
+            let sun_srgb = clamp_rgb(0.92 + warm * 0.4, 0.98 + cool * 0.2, 0.94);
+            let mist_srgb = clamp_rgb(0.22 + warm * 0.08, 0.40 + cool * 0.08, 0.54);
             BiomeVisualProfile {
                 sun_dir: dir.to_array(),
-                sun_strength: 0.76,
+                sun_strength: 1.24,
                 sun_color_linear: srgb_to_linear_rgb(sun_srgb),
                 mist_color_linear: srgb_to_linear_rgb(mist_srgb),
                 ambient_base_srgb: Vec3::new(
-                    (0.20 + warm * 0.4).clamp(0.10, 0.45),
-                    (0.31 + cool * 0.4).clamp(0.16, 0.48),
-                    0.38,
+                    (0.38 + warm * 0.4).clamp(0.24, 0.56),
+                    (0.52 + cool * 0.4).clamp(0.34, 0.64),
+                    0.46,
                 ),
-                ambient_blend: 0.68,
+                ambient_blend: 0.78,
                 is_outdoor: true,
             }
         }
         BiomeKind::AutumnSanctuary => {
-            let dir = Vec3::new(0.54 + warm * 0.5, 0.68, 0.49 - cool * 0.4).normalize();
-            let sun_srgb = clamp_rgb(1.0, 0.80 + warm * 0.6, 0.50 + cool * 0.5);
-            let mist_srgb = clamp_rgb(0.215 + warm * 0.10, 0.118 + cool * 0.06, 0.095);
+            // Warm golden-hour sunlit autumn glade & sandstone terraces
+            let dir = Vec3::new(0.54 + warm * 0.5, 0.70, 0.48 - cool * 0.4).normalize();
+            let sun_srgb = clamp_rgb(1.0, 0.86 + warm * 0.4, 0.56 + cool * 0.4);
+            let mist_srgb = clamp_rgb(0.42 + warm * 0.10, 0.25 + cool * 0.06, 0.19);
             BiomeVisualProfile {
                 sun_dir: dir.to_array(),
-                sun_strength: 0.92,
+                sun_strength: 1.32,
                 sun_color_linear: srgb_to_linear_rgb(sun_srgb),
                 mist_color_linear: srgb_to_linear_rgb(mist_srgb),
                 ambient_base_srgb: Vec3::new(
-                    (0.35 + warm * 0.4).clamp(0.20, 0.50),
-                    (0.25 + cool * 0.3).clamp(0.15, 0.42),
-                    0.22,
+                    (0.54 + warm * 0.4).clamp(0.36, 0.68),
+                    (0.42 + cool * 0.3).clamp(0.28, 0.58),
+                    0.30,
                 ),
-                ambient_blend: 0.72,
+                ambient_blend: 0.80,
                 is_outdoor: true,
             }
         }
@@ -541,8 +543,19 @@ impl LightingState {
                 PropKind::StoneBoulder
                 | PropKind::OilCask
                 | PropKind::BonePile
-                | PropKind::IceWall
-                | PropKind::CursedAltarProp => {}
+                | PropKind::IceWall => {}
+                PropKind::CursedAltarProp => {
+                    push_light(
+                        prop.x,
+                        1.15,
+                        prop.y,
+                        4.8,
+                        1.55 + 0.22 * (t * 4.5 + prop.id as f32).sin(),
+                        [1.0, 0.24, 0.36],
+                        false,
+                        4.0,
+                    );
+                }
             }
         }
 

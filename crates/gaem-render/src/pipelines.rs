@@ -243,9 +243,10 @@ pub enum CharModel {
     OutdoorTree = 20,
     StoneLantern = 21,
     StandingStone = 22,
+    CursedAltar = 23,
 }
 
-pub const CHAR_MODEL_COUNT: usize = 23;
+pub const CHAR_MODEL_COUNT: usize = 24;
 
 pub struct CharMeshBatch {
     pub mesh: GpuMesh,

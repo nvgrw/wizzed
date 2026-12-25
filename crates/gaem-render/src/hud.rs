@@ -372,6 +372,27 @@ pub fn build_hud_overlay(
         }
     }
 
+    // 3b. Diegetic world prompts above nearby interactive Relic Altars & Relic Pickups
+    if let Some(lp) = local_player_id.and_then(|pid| snap.players.iter().find(|p| p.id == pid && p.alive)) {
+        for prop in &snap.props {
+            let dist_sq = (prop.x - lp.x).powi(2) + (prop.y - lp.y).powi(2);
+            if dist_sq > 3.4 * 3.4 {
+                continue;
+            }
+            let (label, col) = match prop.kind {
+                PropKind::CursedAltarProp => ("USE ALTAR: -20HP +RELIC", [1.0, 0.44, 0.54, 0.98]),
+                PropKind::RelicPickup => ("USE: TAKE RELIC", [1.0, 0.88, 0.36, 0.98]),
+                _ => continue,
+            };
+            if let Some((hx, hy)) =
+                camera.project_world_to_hud(Vec3::new(prop.x, 1.72, prop.y), virt_w, virt_h)
+            {
+                let bob = (t * 4.0).sin() * 1.0;
+                push_pixel_text_centered(out, label, hx.round(), (hy - 4.0 + bob).round(), 0.72, col);
+            }
+        }
+    }
+
     // 4. Top-right Binding-of-Isaac Fog-of-War Corner Minimap
     push_corner_minimap(out, snap, safe_insets, swap_w, swap_h, virt_w, virt_h, t);
 }

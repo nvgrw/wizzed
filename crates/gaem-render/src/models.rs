@@ -1398,6 +1398,47 @@ pub fn build_standing_stone_mesh() -> CpuMesh {
     m
 }
 
+/// Sculpted low-poly 3D Cursed Relic Altar (`CharModel::CursedAltar`):
+/// stepped gothic obsidian-stone shrine pedestal with gilded rim, 4 upward cradle prongs,
+/// and a floating faceted blood-ruby relic crystal (`Y = 0.0..1.48`, outward-CCW).
+pub fn build_cursed_altar_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    let stone_lo = [0.22, 0.19, 0.28, 0.0];
+    let stone_hi = [0.46, 0.42, 0.56, 0.0];
+    let gold_lo = [0.76, 0.58, 0.20, -0.55];
+    let gold_hi = [1.0, 0.84, 0.36, -0.75];
+    let ruby_lo = [0.85, 0.10, 0.24, 0.65];
+    let ruby_hi = [1.0, 0.36, 0.48, 0.96];
+
+    // Stepped octagonal shrine plinth (`Y = 0.0..0.72`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 0.16, 0.52, 0.52, 0.44, 0.44, 8, stone_lo, stone_hi, true, true, 0.0);
+    push_frustum(&mut m, 0.0, 0.0, 0.16, 0.62, 0.34, 0.34, 0.28, 0.28, 8, stone_lo, stone_hi, false, true, 0.0);
+    push_frustum(&mut m, 0.0, 0.0, 0.62, 0.76, 0.38, 0.38, 0.42, 0.42, 8, gold_lo, gold_hi, true, true, 0.0);
+
+    // 4 curved gothic bronze cradle prongs gripping the hovering crystal
+    for i in 0..4 {
+        let ang = (i as f32) * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
+        let cx = ang.cos();
+        let cz = ang.sin();
+        push_limb(
+            &mut m,
+            Vec3::new(cx * 0.28, 0.74, cz * 0.28),
+            Vec3::new(cx * 0.22, 1.06, cz * 0.22),
+            0.045,
+            0.024,
+            5,
+            gold_lo,
+            gold_hi,
+            false,
+        );
+    }
+
+    // Floating faceted blood-ruby relic crystal (`Y = 0.88..1.48`)
+    push_frustum(&mut m, 0.0, 0.0, 0.88, 1.18, 0.02, 0.02, 0.17, 0.17, 6, ruby_lo, ruby_hi, false, false, 0.0);
+    push_frustum(&mut m, 0.0, 0.0, 1.18, 1.48, 0.17, 0.17, 0.02, 0.02, 6, ruby_hi, ruby_hi, false, false, 0.0);
+    m
+}
+
 /// Validate that a `CpuMesh` is non-empty, triangle-aligned, has valid index bounds,
 /// unit-length normals, and outward CCW winding (`CullMode::Back`-safe!).
 #[cfg(test)]

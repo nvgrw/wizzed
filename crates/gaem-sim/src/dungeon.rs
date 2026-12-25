@@ -406,21 +406,16 @@ impl Cardinal {
     }
 }
 
-/// Picks a run-shuffled biome rotation biased ~75% toward outdoor biomes on Floor 1
-/// and rotating all 4 biomes without back-to-back repeats across consecutive floors.
+/// Picks a run-shuffled biome rotation where Floor 1 is always a fresh outdoor biome
+/// (`HighlandRuins` or `AutumnSanctuary`, non-deterministic per seed) and Floors 2–4 rotate
+/// cleanly across the remaining biomes without back-to-back repeats.
 pub fn pick_biome_for_floor(seed: u64, floor: u8) -> BiomeKind {
     // Derive run-stable shuffle order from `seed` alone so floor 1..4 rotate cleanly without repeats!
     let mut run_rng = ChaCha8Rng::seed_from_u64(seed ^ 0xB10E_CAFE_1234_5678);
-    let first = if run_rng.gen_range(0u32..4) < 3 {
-        if run_rng.gen_bool(0.5) {
-            BiomeKind::HighlandRuins
-        } else {
-            BiomeKind::AutumnSanctuary
-        }
-    } else if run_rng.gen_bool(0.5) {
-        BiomeKind::MidnightCrypt
+    let first = if run_rng.gen_bool(0.5) {
+        BiomeKind::HighlandRuins
     } else {
-        BiomeKind::ObsidianCitadel
+        BiomeKind::AutumnSanctuary
     };
 
     let all = [

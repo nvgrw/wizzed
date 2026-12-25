@@ -54,7 +54,7 @@ impl Default for FrameLists {
 impl FrameLists {
     pub fn new() -> Self {
         let char_caps: [usize; CHAR_MODEL_COUNT] = [
-            8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96, 24, 16, 64, 48, 32,
+            8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96, 24, 16, 64, 48, 32, 8,
         ];
         let char_insts = std::array::from_fn(|i| Vec::with_capacity(char_caps[i]));
         Self {
@@ -1009,16 +1009,33 @@ impl FrameLists {
         let is_door_or_open = |k: TileKind| -> bool {
             matches!(k, TileKind::DoorOpen | TileKind::PortcullisOpen | TileKind::PortcullisClosed)
         };
-        let in_discovered_perimeter = |tx: i32, ty: i32| -> bool {
+        let is_open_ground = |k: TileKind| -> bool {
+            !matches!(
+                k,
+                TileKind::Wall | TileKind::CrackedWall | TileKind::PortcullisClosed | TileKind::Void
+            )
+        };
+        let in_discovered_forest_rim = |tx: i32, ty: i32| -> bool {
             if snap.map.rooms.is_empty() {
                 return true;
             }
-            snap.map.rooms.iter().any(|r| {
-                r.discovered
+            // Never place trees inside or touching an undiscovered room!
+            let touches_undiscovered = snap.map.rooms.iter().any(|r| {
+                !r.discovered
                     && tx >= r.x as i32 - 1
                     && tx <= (r.x + r.w) as i32
                     && ty >= r.y as i32 - 1
                     && ty <= (r.y + r.h) as i32
+            });
+            if touches_undiscovered {
+                return false;
+            }
+            snap.map.rooms.iter().any(|r| {
+                r.discovered
+                    && tx >= r.x as i32 - 3
+                    && tx <= (r.x + r.w) as i32 + 2
+                    && ty >= r.y as i32 - 3
+                    && ty <= (r.y + r.h) as i32 + 2
             })
         };
 
@@ -1035,14 +1052,10 @@ impl FrameLists {
                 if tile_at(tx, ty) != TileKind::Wall {
                     continue;
                 }
-                // Only place scenery on void-bordering outer perimeter walls (never interior walls or doorways)
-                let void_n = tile_at(tx, ty - 1) == TileKind::Void;
-                let void_s = tile_at(tx, ty + 1) == TileKind::Void;
-                let void_w = tile_at(tx - 1, ty) == TileKind::Void;
-                let void_e = tile_at(tx + 1, ty) == TileKind::Void;
-                if !(void_n || void_s || void_w || void_e) {
+                if !in_discovered_forest_rim(tx, ty) {
                     continue;
                 }
+                // Skip doorway/archway neighbors and isolated interior cover pillars
                 if is_door_or_open(tile_at(tx - 1, ty))
                     || is_door_or_open(tile_at(tx + 1, ty))
                     || is_door_or_open(tile_at(tx, ty - 1))
@@ -1050,11 +1063,17 @@ impl FrameLists {
                 {
                     continue;
                 }
-                if !in_discovered_perimeter(tx, ty) {
+                let open_n = is_open_ground(tile_at(tx, ty - 1));
+                let open_s = is_open_ground(tile_at(tx, ty + 1));
+                let open_w = is_open_ground(tile_at(tx - 1, ty));
+                let open_e = is_open_ground(tile_at(tx + 1, ty));
+                let open_count = (open_n as u8) + (open_s as u8) + (open_w as u8) + (open_e as u8);
+                if open_count >= 3 {
+                    // Isolated interior pillar/baffle: keep clean for combat sightlines
                     continue;
                 }
-                // Avoid south front walls blocking camera view of the courtyard floor
-                if void_s && !void_n && !void_w && !void_e && tile_at(tx, ty - 1) == TileKind::Floor {
+                // Avoid placing tall trees directly on the south foreground lip blocking the floor
+                if open_n && !open_s && !open_w && !open_e {
                     continue;
                 }
 
@@ -1062,16 +1081,16 @@ impl FrameLists {
                     ^ ty.wrapping_mul(668_265_263)
                     ^ (seed as i32).wrapping_mul(1_274_126_177)) as u32)
                     .wrapping_mul(2_246_822_519);
-                let bucket = (h >> 16) % 23;
+                let bucket = (h >> 16) % 19;
                 let fx = tx as f32 + 0.5;
                 let fz = ty as f32 + 0.5;
                 let yaw = ((h & 0xFF) as f32 / 255.0) * std::f32::consts::TAU;
 
-                if bucket < 5 {
-                    // Sculpted 3D Outdoor Tree perched right behind/on the mossy ruined parapet!
-                    let ox = if void_w { -0.22 } else if void_e { 0.22 } else { 0.0 };
-                    let oz = if void_n { -0.22 } else if void_s { 0.22 } else { 0.0 };
-                    let s = 0.88 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.42;
+                if bucket < 7 {
+                    // Sculpted 3D Outdoor Tree framing every outdoor clearing & forest trail!
+                    let ox = if open_e { -0.14 } else if open_w { 0.14 } else { 0.0 };
+                    let oz = if open_s { -0.14 } else { 0.0 };
+                    let s = 0.92 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.45;
                     let sway = (t * 1.45 + fx * 0.7 + fz * 0.5).sin() * 0.028;
                     let tint = if is_autumn {
                         match (h >> 24) % 3 {
@@ -1081,27 +1100,27 @@ impl FrameLists {
                         }
                     } else {
                         match (h >> 24) % 3 {
-                            0 => [0.34, 0.84, 0.58, 1.0], // moonlit highland emerald pine
-                            1 => [0.28, 0.74, 0.66, 1.0], // cool spruce-teal evergreen
-                            _ => [0.44, 0.88, 0.54, 1.0], // mossy cedar green
+                            0 => [0.34, 0.88, 0.44, 1.0], // sunlit highland emerald pine
+                            1 => [0.24, 0.78, 0.48, 1.0], // rich forest spruce
+                            _ => [0.46, 0.92, 0.42, 1.0], // bright meadow cedar
                         }
                     };
                     self.char_insts[CharModel::OutdoorTree as usize].push(PropInstance {
-                        pos_scale: [fx + ox, 0.36, fz + oz, s],
+                        pos_scale: [fx + ox, 0.42, fz + oz, s],
                         rot_emissive: [sway, yaw, sway * 0.6, 0.0],
                         tint,
-                        scale_xyz: [1.0, 1.05, 1.0, 0.0],
+                        scale_xyz: [1.0, 1.08, 1.0, 0.0],
                     });
-                } else if bucket == 11 {
-                    // Weathered ancient Standing Stone monolith accent on perimeter parapet
-                    let s = 0.82 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.30;
+                } else if bucket == 11 && open_count > 0 {
+                    // Weathered ancient Standing Stone monolith accent along clearing rim
+                    let s = 0.84 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.30;
                     let tint = if is_autumn {
                         [1.06, 0.88, 0.68, 1.0]
                     } else {
-                        [0.78, 0.94, 0.88, 1.0]
+                        [0.82, 0.96, 0.88, 1.0]
                     };
                     self.char_insts[CharModel::StandingStone as usize].push(PropInstance {
-                        pos_scale: [fx, 0.55, fz, s],
+                        pos_scale: [fx, 0.48, fz, s],
                         rot_emissive: [0.0, yaw, 0.0, 0.0],
                         tint,
                         scale_xyz: [1.0, 1.0, 1.0, 0.0],
@@ -1534,18 +1553,31 @@ impl FrameLists {
                 ));
             }
             PropKind::CursedAltarProp => {
-                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.96, 0.80, 0.80));
-                self.bb_cutout.push(make_upright(
+                // Sculpted 3D Relic Altar pedestal with hovering blood-ruby crystal (replaces old 2D sprite!)
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 1.15, 0.96, 0.82));
+                let pulse = 0.78 + 0.22 * (t * 4.2 + prop.id as f32).sin();
+                self.char_insts[CharModel::CursedAltar as usize].push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [0.0, t * 0.45 + prop.id as f32, 0.0, 0.12 * pulse],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                });
+                self.glow_insts.push(make_glow_halo(
                     prop.x,
-                    0.0,
+                    1.18,
                     prop.y,
-                    1.12,
-                    1.12,
-                    SpriteId::PropCursedAltar,
-                    [1.0; 4],
-                    false,
-                    false,
-                    0.25,
+                    1.85,
+                    [1.0, 0.24, 0.38, 0.52 * pulse],
+                    0.82,
+                    0.50,
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    prop.x,
+                    0.04,
+                    prop.y,
+                    2.1,
+                    [0.95, 0.16, 0.32, 0.34 * pulse],
+                    0.70,
                 ));
             }
         }
