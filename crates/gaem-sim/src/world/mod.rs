@@ -111,6 +111,8 @@ struct Player {
     channel_timer: f32,
     channel_just_started: bool,
     speed_boost_timer: f32,
+    heal_cd: f32,
+    invuln_timer: f32,
     anim_time: f32,
     facing_left: bool,
     hit_flash: f32,
@@ -160,6 +162,8 @@ struct Enemy {
     raise_timer: f32,
     raise_cd: f32,
     attack_cd: f32,
+    melee_windup: f32,
+    armor_broken_timer: f32,
     hit_flash: f32,
     hit_sfx_cd: f32,
     anim_time: f32,
@@ -187,6 +191,7 @@ struct Prop {
     relic_kind: Option<RelicKind>,
     pedestal_tile: Option<(u16, u16)>,
     ttl: Option<f32>,
+    fuse_timer: Option<f32>,
     pulse_timer: f32,
     stuck_timer: f32,
     last_shover: Option<PlayerId>,
@@ -205,6 +210,7 @@ struct Projectile {
     power: u8,
     owner: Option<PlayerId>,
     from_enemy: bool,
+    brazier_boosted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +390,7 @@ impl World {
         // 7. Refresh dual multi-source BFS flow-fields & step enemy tactical AI + separation
         self.update_flow_fields(dt);
         self.step_enemies(dt);
+        self.resolve_player_enemy_separation();
 
         // 8. Clean up dead enemies & check room clears, boss victory, hub summon circle, game over
         self.cleanup_dead_enemies();

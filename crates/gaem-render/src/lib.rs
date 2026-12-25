@@ -1768,6 +1768,10 @@ mod tests {
                 max_hp: 100.0,
                 alive: true,
                 second_wind_ready: true,
+                heal_cd: 0.0,
+                heal_max_cd: 4.5,
+                speed_boost: false,
+                invuln_timer: 0.0,
                 robe: RobeColor::Cobalt,
                 hat: WizardHat::PointedHood,
                 queue: vec![Element::Fire, Element::Shock],
@@ -1804,6 +1808,7 @@ mod tests {
                 hit_flash: 0.0,
                 anim_frame: 0,
                 channeling_raise: None,
+                melee_windup: 0.0,
             }],
             props: vec![
                 PropSnapshot {
@@ -1973,5 +1978,145 @@ mod tests {
         );
         assert!(!hud_out.is_empty());
         assert_ne!(cam.focus_xz, Vec2::ZERO);
+    }
+
+    #[test]
+    fn v3_walk_vs_aim_legs_windup_invuln_and_heal_vfx() {
+        let mut snap = WorldSnapshot {
+            tick: 1,
+            time: 1.0,
+            friendly_fire: true,
+            phase: GamePhase::Hub,
+            map: TileMapSnapshot {
+                width: 12,
+                height: 12,
+                tiles_rev: 1,
+                tiles: vec![TileKind::Floor; 12 * 12],
+                overlays: vec![TileOverlayKind::None; 12 * 12],
+                rooms: vec![RoomInfo {
+                    id: 0,
+                    kind: RoomKind::Hub,
+                    x: 1,
+                    y: 1,
+                    w: 10,
+                    h: 10,
+                    discovered: true,
+                    cleared: true,
+                    label: "Hub".into(),
+                }],
+                active_room_id: 0,
+            },
+            players: vec![PlayerSnapshot {
+                id: 1,
+                public_id: "p1".into(),
+                name: "Merlin".into(),
+                last_acked_seq: 0,
+                x: 6.0,
+                y: 6.0,
+                vx: 4.5, // walking +X (east, yaw = +pi/2)
+                vy: 0.0,
+                aim_x: 0.0, // aiming +Z (south, yaw = 0) -> 90° strafe!
+                aim_y: 1.0,
+                hp: 60.0,
+                max_hp: 100.0,
+                alive: true,
+                second_wind_ready: true,
+                heal_cd: 0.0,
+                heal_max_cd: 4.5,
+                speed_boost: false,
+                invuln_timer: 0.35,
+                robe: RobeColor::Cobalt,
+                hat: WizardHat::PointedHood,
+                queue: vec![],
+                channeling: None,
+                ward_element: None,
+                ward_hp: 0.0,
+                self_frozen: 0.0,
+                status_wet: 0.0,
+                status_burn: 0.0,
+                status_frozen: 0.0,
+                hit_flash: 0.0,
+                anim_frame: 0,
+                facing_left: false,
+                relics: vec![],
+            }],
+            enemies: vec![EnemySnapshot {
+                id: 10,
+                kind: EnemyKind::Skeleton,
+                x: 7.5,
+                y: 6.0,
+                vx: 0.0,
+                vy: 0.0,
+                facing_x: -1.0,
+                facing_y: 0.0,
+                hp: 40.0,
+                max_hp: 40.0,
+                radius: 0.45,
+                ward_active: false,
+                ward_hp: 0.0,
+                boss_phase: 0,
+                status_wet: 0.0,
+                status_burn: 0.0,
+                status_frozen: 0.0,
+                hit_flash: 0.0,
+                anim_frame: 0,
+                channeling_raise: None,
+                melee_windup: 0.85,
+            }],
+            props: vec![],
+            projectiles: vec![],
+            beams: vec![],
+            singularities: vec![],
+            floating_texts: vec![],
+            events: vec![],
+            summon_progress: 0.0,
+            players_on_summon: 0,
+            hitstop_secs: 0.0,
+            shake_intensity: 0.0,
+        };
+
+        let mut camera = CameraState::new();
+        let mut particles = ParticleSystem::new();
+        let mut fl = FrameLists::new();
+
+        // Tick 1: 90° strafe + enemy windup + player invuln
+        let cam = camera.update_3d(&snap, Some(1), &particles, 1.0, 0.016, 16.0 / 9.0, 640.0, 360.0);
+        particles.update(&snap, cam.focus_xz, 0.016);
+        fl.build_scene_3d(&snap, &particles, cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.0, 0.016);
+
+        let robe = fl.char_insts[CharModel::WizardRobe as usize][0];
+        let boot = fl.char_insts[CharModel::WizardBoot as usize][0];
+        // Upper robe aims south (~0.0), boots orient east (~+pi/2) along walk direction!
+        assert!(robe.rot_emissive[1].abs() < 0.05);
+        assert!((boot.rot_emissive[1] - std::f32::consts::FRAC_PI_2).abs() < 0.05);
+        // Invuln flicker emits elevated flash or protective shimmer
+        assert!(robe.scale_xyz[3] > 0.0 || robe.rot_emissive[3] > 0.0);
+
+        // Enemy melee windup swells scale & boosts amber-crimson emissive
+        let skel = fl.char_insts[CharModel::Skeleton as usize][0];
+        assert!(skel.scale_xyz[0] > 1.05);
+        assert!(skel.rot_emissive[3] > 0.25);
+
+        // Tick 2: Backpedal (walking -Z while aiming +Z) -> legs clamp within ±100° of upper torso (zero owl-neck!)
+        // AND CastHeal (`heal_cd` jumps 0.0 -> 4.5) triggers emerald sparkles + shockwave + glow!
+        snap.tick = 2;
+        snap.players[0].vx = 0.0;
+        snap.players[0].vy = -4.5;
+        snap.players[0].heal_cd = 4.5;
+        let prev_parts = particles.particles.len();
+        particles.update(&snap, cam.focus_xz, 0.016);
+        assert!(particles.particles.len() > prev_parts + 10);
+        assert!(!particles.shockwaves.is_empty());
+
+        fl.build_scene_3d(&snap, &particles, cam.cam_pos, cam.cam_fwd, cam.focus_xz, 1.05, 0.016);
+        let robe2 = fl.char_insts[CharModel::WizardRobe as usize][0];
+        let boot2 = fl.char_insts[CharModel::WizardBoot as usize][0];
+        let mut twist = (boot2.rot_emissive[1] - robe2.rot_emissive[1]).rem_euclid(std::f32::consts::TAU);
+        if twist > std::f32::consts::PI {
+            twist -= std::f32::consts::TAU;
+        }
+        assert!(twist.abs() <= 100.5_f32.to_radians(), "owl-neck twist exceeded ±100°: {twist}");
+        // Emerald heal glow emitted
+        assert!(fl.glow_insts.iter().any(|g| g.color_alpha[1] > 0.9 && g.color_alpha[0] < 0.35));
     }
 }

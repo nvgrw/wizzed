@@ -7,8 +7,8 @@ use glam::Vec2;
 use crate::dungeon::PuzzleTriggerKind;
 
 use super::combat::{AoeBurstSpec, DamageSpec};
-use super::physics::segment_intersection;
-use super::tables::SINGULARITY_IMPLOSION_DAMAGE;
+use super::physics::{dist_sq_point_to_segment, rotate_vec2, segment_intersection};
+use super::tables::{BRAZIER_BOOST_RANGE, SINGULARITY_IMPLOSION_DAMAGE};
 use super::{ActiveBeam, DamageKind, Singularity, World, PLAYER_RADIUS};
 
 impl World {
@@ -176,50 +176,84 @@ impl World {
             }
         }
 
-        // Affect props: superheat ShieldDomes -> MoltenBell, heat GlassPrisms, cremate BonePiles,
-        // ignite OilCasks, detonate Magma Landmines!
+        // Check if Flamethrower passes within 1.2 tiles of a lit Brazier/Torch -> +50% BLAZE BOOST!
+        let mut brazier_boost = false;
+        let mut boost_text_pos: Option<Vec2> = None;
+        for prop in &mut self.props {
+            if prop.active && prop.kind == PropKind::Torch {
+                prop.pulse_timer = (prop.pulse_timer - dt).max(0.0);
+                if dist_sq_point_to_segment(prop.pos, origin, end)
+                    <= BRAZIER_BOOST_RANGE * BRAZIER_BOOST_RANGE
+                {
+                    brazier_boost = true;
+                    if prop.pulse_timer <= 0.0 {
+                        prop.pulse_timer = 1.2;
+                        boost_text_pos = Some(prop.pos);
+                    }
+                }
+            }
+        }
+        if let Some(bpos) = boost_text_pos {
+            self.spawn_floating_text(bpos, "BLAZE BOOST!", [255, 175, 60], 1.05);
+        }
+
+        // Affect props (respecting wall LOS): superheat ShieldDomes -> MoltenBell, heat + refract GlassPrisms,
+        // cremate BonePiles, ignite OilCasks, detonate Magma Landmines!
         let mut domes_to_convert = Vec::new();
         let mut bones_to_cremate = Vec::new();
         let mut casks_to_explode = Vec::new();
         let mut mines_to_detonate = Vec::new();
-        for (i, prop) in self.props.iter_mut().enumerate() {
-            if !prop.active {
-                continue;
-            }
-            let diff = prop.pos - origin;
-            let dist = diff.length();
-            if dist <= range + prop.radius && dist > 0.01 && (diff / dist).dot(dir) >= cos_half - 0.10 {
-                match prop.kind {
-                    PropKind::ShieldDome => {
-                        prop.heat += 1.65 * dt;
-                        if prop.heat >= 1.0 {
-                            domes_to_convert.push(i);
-                        }
-                    }
-                    PropKind::MagmaMine => {
-                        mines_to_detonate.push(i);
-                    }
-                    PropKind::GlassPrism => {
-                        prop.heat = (prop.heat + 1.5 * dt).min(2.0);
-                    }
-                    PropKind::BonePile => {
-                        bones_to_cremate.push(i);
-                    }
-                    PropKind::OilCask => {
-                        prop.heat += 2.4 * dt;
-                        if prop.heat >= 0.45 {
-                            casks_to_explode.push(i);
-                        }
-                    }
-                    PropKind::StoneBoulder
-                    | PropKind::ShieldMonolith
-                    | PropKind::TeslaTurret
-                    | PropKind::MoltenBell
-                    | PropKind::IceWall
-                    | PropKind::Torch
-                    | PropKind::RelicPickup
-                    | PropKind::CursedAltarProp => {}
+        let mut refracted_prisms: Vec<Vec2> = Vec::new();
+        let cone_props: Vec<usize> = self
+            .props
+            .iter()
+            .enumerate()
+            .filter(|(_, prop)| {
+                if !prop.active {
+                    return false;
                 }
+                let diff = prop.pos - origin;
+                let dist = diff.length();
+                dist <= range + prop.radius
+                    && dist > 0.01
+                    && (diff / dist).dot(dir) >= cos_half - 0.10
+                    && self.aoe_reaches(origin, prop.pos)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for i in cone_props {
+            let prop = &mut self.props[i];
+            match prop.kind {
+                PropKind::ShieldDome => {
+                    prop.heat += 1.65 * dt;
+                    if prop.heat >= 1.0 {
+                        domes_to_convert.push(i);
+                    }
+                }
+                PropKind::MagmaMine => {
+                    mines_to_detonate.push(i);
+                }
+                PropKind::GlassPrism => {
+                    prop.heat = (prop.heat + 1.5 * dt).min(2.0);
+                    refracted_prisms.push(prop.pos);
+                }
+                PropKind::BonePile => {
+                    bones_to_cremate.push(i);
+                }
+                PropKind::OilCask => {
+                    prop.heat += 2.4 * dt;
+                    if prop.heat >= 0.45 {
+                        casks_to_explode.push(i);
+                    }
+                }
+                PropKind::StoneBoulder
+                | PropKind::ShieldMonolith
+                | PropKind::TeslaTurret
+                | PropKind::MoltenBell
+                | PropKind::IceWall
+                | PropKind::Torch
+                | PropKind::RelicPickup
+                | PropKind::CursedAltarProp => {}
             }
         }
         for idx in domes_to_convert {
@@ -229,14 +263,14 @@ impl World {
             self.cremate_bone_pile(idx, Some(pid));
         }
         for idx in casks_to_explode {
-            self.detonate_oil_cask(idx, Some(pid));
+            self.ignite_oil_cask(idx, Some(pid), true);
         }
         for idx in mines_to_detonate {
             self.detonate_magma_mine(idx, Some(pid));
         }
 
-        // Damage enemies in cone
-        let dps = 38.0 + power as f32 * 10.0;
+        // Damage enemies in cone (respecting wall LOS + Brazier Blaze Boost!)
+        let dps = (38.0 + power as f32 * 10.0) * if brazier_boost { 1.5 } else { 1.0 };
         let mut hits = Vec::new();
         for (eidx, e) in self.enemies.iter().enumerate() {
             if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
@@ -244,7 +278,11 @@ impl World {
             }
             let diff = e.pos - origin;
             let dist = diff.length();
-            if dist <= range + e.radius && dist > 0.01 && (diff / dist).dot(dir) >= cos_half {
+            if dist <= range + e.radius
+                && dist > 0.01
+                && (diff / dist).dot(dir) >= cos_half
+                && self.aoe_reaches(origin, e.pos)
+            {
                 hits.push(eidx);
             }
         }
@@ -265,17 +303,78 @@ impl World {
             );
         }
 
-        // Friendly fire on players in cone
+        // Refract Flamethrower through GlassPrisms into forked ±22° +50% DPS flame jets!
+        for p_pos in refracted_prisms {
+            let fork_range = 5.5_f32;
+            let fork_dps = dps * 1.5;
+            for deg in [-22.0_f32, 22.0] {
+                let fdir = rotate_vec2(dir, deg.to_radians());
+                let mut fend = p_pos + fdir * fork_range;
+                for step in 1..=16 {
+                    let pt = p_pos + fdir * (step as f32 / 16.0 * fork_range);
+                    if self.map.tile(pt.x.floor() as i32, pt.y.floor() as i32).is_solid() {
+                        fend = pt;
+                        break;
+                    }
+                }
+                self.active_beams.push(ActiveBeam {
+                    segment: BeamSegment {
+                        x1: p_pos.x,
+                        y1: p_pos.y,
+                        x2: fend.x,
+                        y2: fend.y,
+                        kind: ChannelKind::Flamethrower,
+                        width: 0.72,
+                        owner: Some(pid),
+                    },
+                    is_refracted: true,
+                    source_prism_id: None,
+                });
+                let fork_hits: Vec<usize> = self
+                    .enemies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.hp > 0.0
+                            && e.kind != EnemyKind::FriendlySkull
+                            && dist_sq_point_to_segment(e.pos, p_pos, fend)
+                                <= (e.radius + 0.45).powi(2)
+                    })
+                    .map(|(eidx, _)| eidx)
+                    .collect();
+                for eidx in fork_hits {
+                    self.enemies[eidx].status_burn = 3.0;
+                    self.damage_enemy(
+                        eidx,
+                        DamageSpec {
+                            amount: fork_dps * dt,
+                            kind: DamageKind::Fire,
+                            source_pos: p_pos,
+                            attacker: Some(pid),
+                            ignores_armor: false,
+                            breaks_boss_ward: false,
+                            heavy: false,
+                            is_dot: true,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Friendly fire on players in cone (wall-LOS gated)
         if self.friendly_fire {
             let ff_targets: Vec<PlayerId> = self
                 .players
                 .iter()
                 .filter(|p| {
-                    p.alive && p.id != pid && {
-                        let diff = p.pos - origin;
-                        let dist = diff.length();
-                        dist <= range && dist > 0.01 && (diff / dist).dot(dir) >= cos_half
-                    }
+                    p.alive
+                        && p.id != pid
+                        && self.aoe_reaches(origin, p.pos)
+                        && {
+                            let diff = p.pos - origin;
+                            let dist = diff.length();
+                            dist <= range && dist > 0.01 && (diff / dist).dot(dir) >= cos_half
+                        }
                 })
                 .map(|p| p.id)
                 .collect();
@@ -449,8 +548,8 @@ impl World {
             }
         }
 
-        // Apply damage to enemies along beam
-        let refracted_mult = if is_refracted { 1.35 } else { 1.0 };
+        // Apply damage to enemies along beam (Glass Prism refraction boosts DPS +50%!)
+        let refracted_mult = if is_refracted { 1.50 } else { 1.0 };
         let dps = (34.0 + power as f32 * 9.0) * refracted_mult;
         let dkind = match kind {
             ChannelKind::ShockBeam => DamageKind::Shock,
@@ -565,6 +664,24 @@ impl World {
                         dt,
                     );
                 }
+                // Secondary ±22° combat fork from primary prism hits (+50% DPS without disturbing puzzle reflections!)
+                if depth == 0 {
+                    for deg in [-22.0_f32, 22.0] {
+                        let fork_dir = rotate_vec2(dir, deg.to_radians());
+                        self.trace_beam(
+                            p_pos,
+                            fork_dir,
+                            kind,
+                            power,
+                            owner,
+                            false,
+                            true,
+                            Some(p_id),
+                            2,
+                            dt,
+                        );
+                    }
+                }
             }
         }
     }
@@ -633,21 +750,30 @@ impl World {
             let rad = self.singularities[i].radius;
             let owner = self.singularities[i].owner;
 
-            // Pull enemies inward & deal arcane DoT
-            let mut damaged = Vec::new();
-            for (eidx, e) in self.enemies.iter_mut().enumerate() {
-                if e.hp <= 0.0 {
-                    continue;
-                }
+            // Pull enemies inward & deal arcane DoT (wall-LOS gated!)
+            let damaged: Vec<usize> = self
+                .enemies
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    if e.hp <= 0.0 {
+                        return false;
+                    }
+                    let dist = (spos - e.pos).length();
+                    dist <= rad && dist > 0.15 && self.aoe_reaches(spos, e.pos)
+                })
+                .map(|(eidx, _)| eidx)
+                .collect();
+            for &eidx in &damaged {
+                let e = &mut self.enemies[eidx];
                 let diff = spos - e.pos;
                 let dist = diff.length();
-                if dist <= rad && dist > 0.15 {
+                if dist > 0.15 {
                     e.vel += (diff / dist) * 14.0 * dt;
                     e.knockback_timer = e.knockback_timer.max(0.5);
                     if owner.is_some() {
                         e.last_attacker = owner;
                     }
-                    damaged.push(eidx);
                 }
             }
             for eidx in damaged {
@@ -666,34 +792,56 @@ impl World {
                 );
             }
 
-            // Pull movable props inward
-            for prop in &mut self.props {
-                if !prop.active {
-                    continue;
-                }
-                if matches!(
-                    prop.kind,
-                    PropKind::StoneBoulder
-                        | PropKind::OilCask
-                        | PropKind::GlassPrism
-                        | PropKind::BonePile
-                ) {
-                    let diff = spos - prop.pos;
-                    let dist = diff.length();
-                    if dist <= rad && dist > 0.2 {
-                        prop.vel += (diff / dist) * 12.0 * dt;
+            // Pull movable props inward (wall-LOS gated!)
+            let pulled_props: Vec<usize> = self
+                .props
+                .iter()
+                .enumerate()
+                .filter(|(_, prop)| {
+                    if !prop.active {
+                        return false;
                     }
+                    matches!(
+                        prop.kind,
+                        PropKind::StoneBoulder
+                            | PropKind::OilCask
+                            | PropKind::GlassPrism
+                            | PropKind::BonePile
+                    ) && {
+                        let dist = (spos - prop.pos).length();
+                        dist <= rad && dist > 0.2 && self.aoe_reaches(spos, prop.pos)
+                    }
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            for idx in pulled_props {
+                let prop = &mut self.props[idx];
+                let diff = spos - prop.pos;
+                let dist = diff.length();
+                if dist > 0.2 {
+                    prop.vel += (diff / dist) * 12.0 * dt;
                 }
             }
 
-            // Pull players gently inward
-            for p in &mut self.players {
-                if !p.alive {
-                    continue;
-                }
+            // Pull players gently inward (wall-LOS gated!)
+            let pulled_players: Vec<usize> = self
+                .players
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    if !p.alive {
+                        return false;
+                    }
+                    let dist = (spos - p.pos).length();
+                    dist <= rad && dist > 0.2 && self.aoe_reaches(spos, p.pos)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            for idx in pulled_players {
+                let p = &mut self.players[idx];
                 let diff = spos - p.pos;
                 let dist = diff.length();
-                if dist <= rad && dist > 0.2 {
+                if dist > 0.2 {
                     p.vel += (diff / dist) * 7.5 * dt;
                 }
             }

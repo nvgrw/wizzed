@@ -10,7 +10,10 @@ use crate::spells::{
 
 use super::combat::{AoeBurstSpec, DamageSpec};
 use super::physics::{dist_sq_point_to_segment, rotate_vec2};
-use super::tables::FIREBALL_TIERS;
+use super::tables::{
+    BRAZIER_WARMTH_RANGE, FIREBALL_TIERS, PLAYER_HEAL_ALLY_HP, PLAYER_HEAL_ALLY_RADIUS,
+    PLAYER_HEAL_COOLDOWN, PLAYER_HEAL_SELF_HP,
+};
 use super::{DamageKind, Projectile, World, CHANNEL_MAX_SECS, PLAYER_RADIUS};
 
 impl World {
@@ -40,16 +43,26 @@ impl World {
             }
 
             {
+                let p_pos_warm = self.players[pidx].pos;
+                let near_brazier = self.props.iter().any(|pr| {
+                    pr.active
+                        && pr.kind == PropKind::Torch
+                        && pr.pos.distance(p_pos_warm) <= BRAZIER_WARMTH_RANGE
+                });
+                let dry_mult = if near_brazier { 3.0 } else { 1.0 };
+
                 let p = &mut self.players[pidx];
                 p.hit_flash = (p.hit_flash - dt * 4.0).max(0.0);
                 p.hit_sfx_cd = (p.hit_sfx_cd - dt).max(0.0);
                 p.steam_detonator_cd = (p.steam_detonator_cd - dt).max(0.0);
                 p.flame_grace_timer = (p.flame_grace_timer - dt).max(0.0);
-                p.status_wet = (p.status_wet - dt).max(0.0);
+                p.status_wet = (p.status_wet - dt * dry_mult).max(0.0);
                 p.status_burn = (p.status_burn - dt).max(0.0);
-                p.status_frozen = (p.status_frozen - dt).max(0.0);
+                p.status_frozen = (p.status_frozen - dt * dry_mult).max(0.0);
                 p.self_frozen = (p.self_frozen - dt).max(0.0);
                 p.speed_boost_timer = (p.speed_boost_timer - dt).max(0.0);
+                p.heal_cd = (p.heal_cd - dt).max(0.0);
+                p.invuln_timer = (p.invuln_timer - dt).max(0.0);
                 p.did_interact_this_tick = false;
                 for (_, cd) in &mut p.bowl_hit_cds {
                     *cd -= dt;
@@ -91,8 +104,13 @@ impl World {
                         self.players[pidx].did_interact_this_tick = true;
                         self.handle_player_interact_action(pidx);
                     }
+                    InputAction::CastHeal => {
+                        self.cast_player_heal(pid);
+                    }
                     InputAction::Cast(mode) => {
-                        if self.players[pidx].self_frozen <= 0.0
+                        if mode == CastMode::SelfCast && self.players[pidx].queue.is_empty() {
+                            self.cast_player_heal(pid);
+                        } else if self.players[pidx].self_frozen <= 0.0
                             && !self.players[pidx].queue.is_empty()
                         {
                             self.cast_player_spell(pid, mode);
@@ -324,6 +342,9 @@ impl World {
         };
         let elem_count = elements.len() as u8;
         let dmg_mult = self.players[pidx].damage_mult(elem_count);
+        if dmg_mult > 1.01 {
+            self.spawn_floating_text(p_pos + Vec2::new(0.0, -1.2), "OVERCHARGE!", [255, 130, 96], 0.95);
+        }
         let chant_color = elements.first().copied().unwrap_or(Element::Fire).rgb();
 
         self.pending_events.push(SimEvent::SpellCast {
@@ -415,6 +436,7 @@ impl World {
                     power: 3,
                     owner: Some(pid),
                     from_enemy: false,
+                    brazier_boosted: false,
                 });
             }
 
@@ -447,6 +469,7 @@ impl World {
                     power,
                     owner: Some(pid),
                     from_enemy: false,
+                    brazier_boosted: false,
                 });
             }
 
@@ -464,6 +487,7 @@ impl World {
                         power: 1,
                         owner: Some(pid),
                         from_enemy: false,
+                        brazier_boosted: false,
                     });
                 } else if power == 2 {
                     // II = 3-Way Ice Shotgun Fan (-18 deg, 0 deg, +18 deg) painting a wide curling Ice runway!
@@ -481,6 +505,7 @@ impl World {
                             power: 2,
                             owner: Some(pid),
                             from_enemy: false,
+                            brazier_boosted: false,
                         });
                     }
                 } else {
@@ -520,6 +545,7 @@ impl World {
                         power: 3,
                         owner: Some(pid),
                         from_enemy: false,
+                        brazier_boosted: false,
                     });
                     self.shake_intensity = self.shake_intensity.max(0.45);
                 }
@@ -541,6 +567,7 @@ impl World {
                         power,
                         owner: Some(pid),
                         from_enemy: false,
+                        brazier_boosted: false,
                     });
                 }
             }
@@ -565,8 +592,22 @@ impl World {
                 };
 
                 let mut pushed_movable_prop = false;
-                for prop in &mut self.props {
-                    if !prop.active {
+                let mut pushed_braziers: Vec<Vec2> = Vec::new();
+                let reached_props: Vec<usize> = self
+                    .props
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, prop)| {
+                        prop.active
+                            && in_push_cone(prop.pos, prop.radius)
+                            && self.aoe_reaches(p_pos, prop.pos)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in reached_props {
+                    let prop = &mut self.props[i];
+                    if prop.kind == PropKind::Torch {
+                        pushed_braziers.push(prop.pos);
                         continue;
                     }
                     if matches!(
@@ -575,8 +616,7 @@ impl World {
                             | PropKind::OilCask
                             | PropKind::GlassPrism
                             | PropKind::BonePile
-                    ) && in_push_cone(prop.pos, prop.radius)
-                    {
+                    ) {
                         prop.vel += aim * shove_speed;
                         prop.last_shover = Some(pid);
                         if matches!(
@@ -587,34 +627,51 @@ impl World {
                         }
                     }
                 }
-
-                // Launch Self-Frozen teammates (1.35x!) or push allies straight along `aim`
-                for p in &mut self.players {
-                    if !p.alive || p.id == pid {
-                        continue;
-                    }
-                    if in_push_cone(p.pos, PLAYER_RADIUS) {
-                        let boost = if p.self_frozen > 0.0 {
-                            shove_speed * 1.35
-                        } else {
-                            shove_speed * 0.65
-                        };
-                        p.vel += aim * boost;
-                    }
+                for bpos in pushed_braziers {
+                    self.spray_brazier_embers(bpos, aim, pid, dmg_mult);
                 }
 
-                // Shove & chip-damage enemies along `aim`
-                let mut push_hits = Vec::new();
-                for (eidx, e) in self.enemies.iter_mut().enumerate() {
-                    if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
-                        continue;
-                    }
-                    if in_push_cone(e.pos, e.radius) {
-                        e.vel += aim * (shove_speed * 0.85);
-                        e.knockback_timer = e.knockback_timer.max(0.75);
-                        e.last_attacker = Some(pid);
-                        push_hits.push(eidx);
-                    }
+                // Launch Self-Frozen teammates (1.35x!) or push allies straight along `aim` (wall-LOS gated!)
+                let reached_players: Vec<usize> = self
+                    .players
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.alive
+                            && p.id != pid
+                            && in_push_cone(p.pos, PLAYER_RADIUS)
+                            && self.aoe_reaches(p_pos, p.pos)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in reached_players {
+                    let p = &mut self.players[i];
+                    let boost = if p.self_frozen > 0.0 {
+                        shove_speed * 1.35
+                    } else {
+                        shove_speed * 0.65
+                    };
+                    p.vel += aim * boost;
+                }
+
+                // Shove & chip-damage enemies along `aim` (wall-LOS gated!)
+                let push_hits: Vec<usize> = self
+                    .enemies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.hp > 0.0
+                            && e.kind != EnemyKind::FriendlySkull
+                            && in_push_cone(e.pos, e.radius)
+                            && self.aoe_reaches(p_pos, e.pos)
+                    })
+                    .map(|(eidx, _)| eidx)
+                    .collect();
+                for &eidx in &push_hits {
+                    let e = &mut self.enemies[eidx];
+                    e.vel += aim * (shove_speed * 0.85);
+                    e.knockback_timer = e.knockback_timer.max(0.75);
+                    e.last_attacker = Some(pid);
                 }
                 for eidx in push_hits {
                     self.damage_enemy(
@@ -748,12 +805,13 @@ impl World {
                 self.paint_overlay_circle(p_pos, 1.1, TileOverlayKind::Ice, 12.0, Some(pid));
             }
 
-            SpellAction::WarmCleanse { power } => {
+            SpellAction::WarmCleanse { power: _ } => {
+                // Cleanse-only (wet/frozen/burn/self-freeze + thaw Ice) so MEND (CastHeal) is the unmistakable heal spell!
                 let p = &mut self.players[pidx];
                 p.status_frozen = 0.0;
                 p.status_wet = 0.0;
+                p.status_burn = 0.0;
                 p.self_frozen = 0.0;
-                p.hp = (p.hp + 8.0 * power as f32).min(p.max_hp);
                 // Harmless cleansing warmth pulse: thaw surrounding Ice tiles dry without
                 // painting burning Fire (which would ignite the caster) or re-wetting Steam.
                 let radius = 1.4_f32;
@@ -818,79 +876,106 @@ impl World {
                 let radius = 3.2 + power as f32 * 0.45;
                 let shove_speed = (10.5 + power as f32 * 2.2) * mult;
 
-                // Shove movable props (StoneBoulder, OilCask, GlassPrism, BonePile)
+                // Shove movable props (wall-LOS gated) + spray embers from Braziers!
                 let mut prism_thermal = Vec::new();
-                for (i, prop) in self.props.iter_mut().enumerate() {
-                    if !prop.active {
-                        continue;
-                    }
+                let mut shoved_braziers: Vec<(Vec2, Vec2)> = Vec::new();
+                let reached_props: Vec<usize> = self
+                    .props
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, prop)| {
+                        prop.active
+                            && prop.pos.distance(p_pos) <= radius
+                            && self.aoe_reaches(p_pos, prop.pos)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in reached_props {
+                    let prop = &mut self.props[i];
                     let diff = prop.pos - p_pos;
                     let dist = diff.length();
-                    if dist <= radius {
-                        let dir = if dist > 0.05 { diff / dist } else { aim };
-                        match prop.kind {
-                            PropKind::StoneBoulder
-                            | PropKind::OilCask
-                            | PropKind::GlassPrism
-                            | PropKind::BonePile => {
-                                prop.vel += dir * shove_speed;
-                                prop.last_shover = Some(pid);
-                                if prop.kind == PropKind::GlassPrism && bonus == Some(Element::Ice) && prop.heat >= 0.45 {
-                                    prism_thermal.push(i);
-                                }
-                                if prop.kind == PropKind::GlassPrism && bonus == Some(Element::Fire) {
-                                    prop.heat = (prop.heat + 0.8).min(2.0);
-                                }
+                    let dir = if dist > 0.05 { diff / dist } else { aim };
+                    match prop.kind {
+                        PropKind::StoneBoulder
+                        | PropKind::OilCask
+                        | PropKind::GlassPrism
+                        | PropKind::BonePile => {
+                            prop.vel += dir * shove_speed;
+                            prop.last_shover = Some(pid);
+                            if prop.kind == PropKind::GlassPrism && bonus == Some(Element::Ice) && prop.heat >= 0.45 {
+                                prism_thermal.push(i);
                             }
-                            PropKind::ShieldMonolith
-                            | PropKind::MagmaMine
-                            | PropKind::TeslaTurret
-                            | PropKind::ShieldDome
-                            | PropKind::MoltenBell
-                            | PropKind::IceWall
-                            | PropKind::Torch
-                            | PropKind::RelicPickup
-                            | PropKind::CursedAltarProp => {}
+                            if prop.kind == PropKind::GlassPrism && bonus == Some(Element::Fire) {
+                                prop.heat = (prop.heat + 0.8).min(2.0);
+                            }
                         }
+                        PropKind::Torch => {
+                            shoved_braziers.push((prop.pos, dir));
+                        }
+                        PropKind::ShieldMonolith
+                        | PropKind::MagmaMine
+                        | PropKind::TeslaTurret
+                        | PropKind::ShieldDome
+                        | PropKind::MoltenBell
+                        | PropKind::IceWall
+                        | PropKind::RelicPickup
+                        | PropKind::CursedAltarProp => {}
                     }
+                }
+                for (bpos, bdir) in shoved_braziers {
+                    self.spray_brazier_embers(bpos, bdir, pid, dmg_mult);
                 }
                 for idx in prism_thermal {
                     self.shatter_prism(idx, true, Some(pid));
                 }
 
-                // Shove Self-Frozen teammates (and push enemies)
-                for p in &mut self.players {
-                    if !p.alive || p.id == pid {
-                        continue;
-                    }
+                // Shove Self-Frozen teammates (wall-LOS gated)
+                let reached_allies: Vec<usize> = self
+                    .players
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.alive
+                            && p.id != pid
+                            && p.pos.distance(p_pos) <= radius
+                            && self.aoe_reaches(p_pos, p.pos)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in reached_allies {
+                    let p = &mut self.players[i];
                     let diff = p.pos - p_pos;
                     let dist = diff.length();
-                    if dist <= radius {
-                        let dir = if dist > 0.05 { diff / dist } else { aim };
-                        let boost = if p.self_frozen > 0.0 {
-                            shove_speed * 1.35
-                        } else {
-                            shove_speed * 0.65
-                        };
-                        p.vel += dir * boost;
-                    }
+                    let dir = if dist > 0.05 { diff / dist } else { aim };
+                    let boost = if p.self_frozen > 0.0 {
+                        shove_speed * 1.35
+                    } else {
+                        shove_speed * 0.65
+                    };
+                    p.vel += dir * boost;
                 }
 
-                // Shove & chip-damage enemies
-                let mut shove_hits = Vec::new();
-                for (eidx, e) in self.enemies.iter_mut().enumerate() {
-                    if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
-                        continue;
-                    }
+                // Shove & chip-damage enemies (wall-LOS gated)
+                let shove_hits: Vec<usize> = self
+                    .enemies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.hp > 0.0
+                            && e.kind != EnemyKind::FriendlySkull
+                            && e.pos.distance(p_pos) <= radius
+                            && self.aoe_reaches(p_pos, e.pos)
+                    })
+                    .map(|(eidx, _)| eidx)
+                    .collect();
+                for &eidx in &shove_hits {
+                    let e = &mut self.enemies[eidx];
                     let diff = e.pos - p_pos;
                     let dist = diff.length();
-                    if dist <= radius {
-                        let dir = if dist > 0.05 { diff / dist } else { aim };
-                        e.vel += dir * (shove_speed * 0.85);
-                        e.knockback_timer = e.knockback_timer.max(0.75);
-                        e.last_attacker = Some(pid);
-                        shove_hits.push(eidx);
-                    }
+                    let dir = if dist > 0.05 { diff / dist } else { aim };
+                    e.vel += dir * (shove_speed * 0.85);
+                    e.knockback_timer = e.knockback_timer.max(0.75);
+                    e.last_attacker = Some(pid);
                 }
                 let kind = match bonus {
                     Some(Element::Fire) => DamageKind::Fire,
@@ -964,6 +1049,23 @@ impl World {
                         breaks_boss_ward: false,
                     });
                 }
+                if matches!(element, NovaElement::Shock) || secondary_shock {
+                    let braziers: Vec<(Vec2, Vec2)> = self
+                        .props
+                        .iter()
+                        .filter(|pr| {
+                            pr.active
+                                && pr.kind == PropKind::Torch
+                                && pr.pos.distance(p_pos) <= radius
+                                && self.aoe_reaches(p_pos, pr.pos)
+                        })
+                        .map(|pr| (pr.pos, (pr.pos - p_pos).normalize_or_zero()))
+                        .collect();
+                    for (bpos, bdir) in braziers {
+                        let d = if bdir.length_squared() > 0.01 { bdir } else { aim };
+                        self.spray_brazier_embers(bpos, d, pid, dmg_mult);
+                    }
+                }
                 self.paint_overlay_circle(p_pos, radius * 0.85, ov, ttl, Some(pid));
                 self.pending_events.push(SimEvent::Explosion {
                     x: p_pos.x,
@@ -976,4 +1078,94 @@ impl World {
         }
     }
 
+    /// 1-tap Magicka Mend spell (`InputAction::CastHeal` or empty-queue `SelfCast`):
+    /// restores +38 HP, cleanses burn, heals nearby allies (+25 HP within 2.6t), 4.5s CD.
+    pub(super) fn cast_player_heal(&mut self, pid: PlayerId) {
+        let Some(pidx) = self.players.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        if !self.players[pidx].alive
+            || self.players[pidx].self_frozen > 0.0
+            || self.players[pidx].heal_cd > 0.0
+        {
+            return;
+        }
+        let p_pos = self.players[pidx].pos;
+        let max_hp = self.players[pidx].max_hp;
+        self.players[pidx].hp = (self.players[pidx].hp + PLAYER_HEAL_SELF_HP).min(max_hp);
+        self.players[pidx].status_burn = 0.0;
+        self.players[pidx].heal_cd = PLAYER_HEAL_COOLDOWN;
+
+        self.spawn_floating_text(
+            p_pos + Vec2::new(0.0, -0.6),
+            format!("+{} HP!", PLAYER_HEAL_SELF_HP as u32),
+            [80, 255, 145],
+            1.2,
+        );
+        self.pending_events.push(SimEvent::SpellCast {
+            x: p_pos.x,
+            y: p_pos.y,
+            elements: vec![Element::Shield],
+            mode: CastMode::SelfCast,
+            chant: "MEND!".to_string(),
+            player_id: pid,
+        });
+
+        let ally_ids: Vec<(PlayerId, Vec2)> = self
+            .players
+            .iter()
+            .filter(|p| {
+                p.alive
+                    && p.id != pid
+                    && p.pos.distance(p_pos) <= PLAYER_HEAL_ALLY_RADIUS
+                    && self.aoe_reaches(p_pos, p.pos)
+            })
+            .map(|p| (p.id, p.pos))
+            .collect();
+        for (aid, apos) in ally_ids {
+            if let Some(a) = self.players.iter_mut().find(|p| p.id == aid) {
+                a.hp = (a.hp + PLAYER_HEAL_ALLY_HP).min(a.max_hp);
+                a.status_burn = 0.0;
+            }
+            self.spawn_floating_text(
+                apos + Vec2::new(0.0, -0.5),
+                format!("+{} HP!", PLAYER_HEAL_ALLY_HP as u32),
+                [80, 255, 145],
+                1.05,
+            );
+        }
+    }
+
+    /// Sprays burning embers forward when a Brazier/Torch is hit by Shield push or Shock!
+    pub(super) fn spray_brazier_embers(
+        &mut self,
+        brazier_pos: Vec2,
+        dir: Vec2,
+        owner: PlayerId,
+        dmg_mult: f32,
+    ) {
+        let base_dir = if dir.length_squared() > 1e-4 {
+            dir.normalize()
+        } else {
+            Vec2::X
+        };
+        for deg in [-22.0_f32, 0.0, 22.0] {
+            let d = rotate_vec2(base_dir, deg.to_radians());
+            let id = self.alloc_entity_id();
+            self.projectiles.push(Projectile {
+                id,
+                kind: ProjectileKind::Fireball,
+                pos: brazier_pos + d * 0.45,
+                vel: d * 9.5,
+                radius: 0.24,
+                ttl: 0.45,
+                damage: 20.0 * dmg_mult,
+                power: 1,
+                owner: Some(owner),
+                from_enemy: false,
+                brazier_boosted: true,
+            });
+        }
+        self.spawn_floating_text(brazier_pos, "EMBER SPRAY!", [255, 165, 56], 1.0);
+    }
 }

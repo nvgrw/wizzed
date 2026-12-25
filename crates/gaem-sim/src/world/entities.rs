@@ -225,6 +225,8 @@ impl World {
             raise_timer: 0.0,
             raise_cd: if kind == EnemyKind::ReliquaryLich { 3.0 } else { 0.0 },
             attack_cd: 0.6,
+            melee_windup: 0.0,
+            armor_broken_timer: 0.0,
             hit_flash: 0.0,
             hit_sfx_cd: 0.0,
             anim_time: 0.0,
@@ -262,6 +264,7 @@ impl World {
             relic_kind,
             pedestal_tile,
             ttl,
+            fuse_timer: None,
             pulse_timer: 0.4,
             stuck_timer: 0.0,
             last_shover: owner,
@@ -396,6 +399,8 @@ impl World {
             channel_timer: 0.0,
             channel_just_started: false,
             speed_boost_timer: 0.0,
+            heal_cd: 0.0,
+            invuln_timer: 0.0,
             anim_time: 0.0,
             facing_left: false,
             hit_flash: 0.0,
@@ -503,6 +508,7 @@ impl World {
     pub fn pick_relic(&mut self, id: PlayerId, relic: RelicKind) {
         let mut finish_draft = false;
         let mut picked_pos: Option<Vec2> = None;
+        let mut granted_relic = relic;
         if let GamePhase::RelicDraft {
             choices,
             picked_by,
@@ -513,7 +519,13 @@ impl World {
                 return;
             }
             if let Some(p) = self.players.iter_mut().find(|p| p.id == id) {
-                if !p.relics.contains(&relic) {
+                // Never waste a player's pick on a relic they already own if an unowned choice exists!
+                if p.relics.contains(&relic) {
+                    if let Some(&alt) = choices.iter().find(|r| !p.relics.contains(r)) {
+                        granted_relic = alt;
+                        p.relics.push(alt);
+                    }
+                } else {
                     p.relics.push(relic);
                 }
                 picked_by.push(id);
@@ -526,9 +538,9 @@ impl World {
         if let Some(pos) = picked_pos {
             self.pending_events.push(SimEvent::RelicPicked {
                 player_id: id,
-                relic,
+                relic: granted_relic,
             });
-            self.spawn_floating_text(pos, format!("+{}", relic.name()), [255, 224, 96], 1.2);
+            self.spawn_floating_text(pos, format!("+{}", granted_relic.name()), [255, 224, 96], 1.2);
         }
         if finish_draft {
             self.resume_active_run();
@@ -582,6 +594,8 @@ impl World {
             p.ward_element = None;
             p.ward_hp = 0.0;
             p.channeling = None;
+            p.heal_cd = 0.0;
+            p.invuln_timer = 0.0;
             p.queue.clear();
             if !keep_relics {
                 p.relics.clear();

@@ -9,6 +9,7 @@ use gaem_proto::{
     WorldSnapshot,
 };
 use glam::{Vec2, Vec3};
+use std::collections::HashMap;
 
 const MAX_PARTICLES: usize = 900;
 const MAX_SHOCKWAVES: usize = 24;
@@ -94,6 +95,7 @@ pub struct ParticleSystem {
     pub shockwaves: Vec<ShockwaveRing>,
     pub pillars: Vec<LightPillar>,
     last_tick: u64,
+    prev_heal_cd: HashMap<u32, f32>,
     rng: FastRng,
     ambient_accum: f32,
     pub shake_trauma: f32,
@@ -114,6 +116,7 @@ impl ParticleSystem {
             shockwaves: Vec::with_capacity(MAX_SHOCKWAVES),
             pillars: Vec::with_capacity(MAX_PILLARS),
             last_tick: u64::MAX,
+            prev_heal_cd: HashMap::with_capacity(8),
             rng: FastRng(0x5EED_CAFE),
             ambient_accum: 0.0,
             shake_trauma: 0.0,
@@ -205,6 +208,22 @@ impl ParticleSystem {
             for ev in &snap.events {
                 self.handle_event(ev, snap, focus_xz);
             }
+            // Detect CastHeal / Mend activation (`heal_cd` jump) -> rising emerald sparkles & pulse ring!
+            for p in &snap.players {
+                let prev = self.prev_heal_cd.insert(p.id, p.heal_cd).unwrap_or(p.heal_cd);
+                if p.heal_cd > prev + 0.5 && Self::in_range(p.x, p.y, focus_xz, 18.0) {
+                    self.spawn_heal_burst(p.x, p.y, true);
+                    for ally in &snap.players {
+                        if ally.id != p.id && ally.alive {
+                            let dx = ally.x - p.x;
+                            let dy = ally.y - p.y;
+                            if dx * dx + dy * dy <= 2.65 * 2.65 {
+                                self.spawn_heal_burst(ally.x, ally.y, false);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         self.shake_trauma = (self.shake_trauma - clamped_dt * 2.4).max(0.0);
@@ -270,6 +289,52 @@ impl ParticleSystem {
             } else {
                 p_idx += 1;
             }
+        }
+    }
+
+    /// Spawn rising emerald Mend / Heal sparkles and (for the caster) a soft emerald aura pulse!
+    pub fn spawn_heal_burst(&mut self, x: f32, z: f32, is_caster: bool) {
+        let count = if is_caster { 22 } else { 12 };
+        for i in 0..count {
+            let is_spark = i % 3 != 0;
+            self.spawn_with(|rng| {
+                let angle = rng.range(0.0, std::f32::consts::TAU);
+                let rad = rng.range(0.15, if is_caster { 0.85 } else { 0.55 });
+                Particle {
+                    pos: Vec3::new(
+                        x + angle.cos() * rad,
+                        rng.range(0.10, 0.85),
+                        z + angle.sin() * rad,
+                    ),
+                    vel: Vec3::new(
+                        angle.cos() * rng.range(0.25, 0.95),
+                        rng.range(1.4, 2.9),
+                        angle.sin() * rng.range(0.25, 0.95),
+                    ),
+                    drag: 1.8,
+                    gravity_y: 1.1,
+                    size: if is_spark {
+                        rng.range(0.11, 0.18)
+                    } else {
+                        rng.range(0.08, 0.14)
+                    },
+                    color: [0.22, 1.0, 0.56],
+                    end_color: [0.84, 1.0, 0.92],
+                    age: 0.0,
+                    lifetime: rng.range(0.36, 0.72),
+                    shape: if is_spark {
+                        ParticleShape::Spark
+                    } else {
+                        ParticleShape::Circle
+                    },
+                    emissive: true,
+                    bounce: false,
+                }
+            });
+        }
+        if is_caster {
+            self.spawn_shockwave(x, z, 2.75, [0.24, 1.0, 0.56], 0.46);
+            self.spawn_pillar(x, z, 0.85, 4.2, [0.24, 1.0, 0.58], 0.40);
         }
     }
 

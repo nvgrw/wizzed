@@ -46,6 +46,15 @@
       </div>
       <div id="party-list" class="party-list"></div>
       <div id="status-chips" class="status-chips"></div>
+      <div id="relic-badges" class="relic-badges hidden"></div>
+    </div>
+
+    <div id="relic-popover" class="relic-popover hidden" role="dialog" aria-label="Active Relics">
+      <div class="relic-popover-head">
+        <span>ACTIVE RELICS</span>
+        <button id="btn-close-relics" class="relic-pop-close" type="button">✕</button>
+      </div>
+      <div id="relic-popover-list" class="relic-popover-list"></div>
     </div>
 
     <div id="hud-toolbar" class="hud-toolbar">
@@ -106,6 +115,11 @@
     <div class="cast-hint"><kbd>LMB</kbd> Cast</div>
     <div class="cast-hint"><kbd>SHIFT</kbd> Self</div>
     <div class="cast-hint"><kbd>RMB/SPC</kbd> Area</div>
+    <button id="btn-heal-desk" class="heal-desk-btn" type="button" title="Mend / Heal (+38 HP + cleanse burn + heal allies)">
+      <span class="heal-plus">✚</span>
+      <span id="heal-desk-lbl">HEAL</span>
+      <kbd id="key-heal">H</kbd>
+    </button>
     <div class="cast-hint"><kbd id="key-interact">G</kbd> Use</div>
     <div class="cast-hint"><kbd id="key-clear">C</kbd> Clr</div>
     <button id="btn-keymap" class="keymap-btn" title="Toggle displayed keycap legend (physical scan codes always work)">QWERTY</button>
@@ -147,6 +161,10 @@
 
       <button class="touch-aux" id="t-self">SELF</button>
       <button class="touch-aux" id="t-nova">AREA</button>
+      <button class="touch-aux touch-heal" id="btn-heal" aria-label="Heal">
+        <span class="heal-plus">✚</span>
+        <span id="btn-heal-lbl">HEAL</span>
+      </button>
       <button class="touch-aux touch-use" id="t-use">USE</button>
       <button class="touch-aux touch-clear" id="t-clear">CLR</button>
 
@@ -166,8 +184,11 @@
       </div>
       <div class="guide-grid">
         <div class="guide-sec">
-          <h3>2-STEP CASTING</h3>
+          <h3>2-STEP CASTING &amp; MEND</h3>
           <p>Queue 1–3 elements (overhead pips), then release via <b>Forward (Cast)</b> (drag/hold for beams &amp; flamethrower; drag back to center on mobile to cancel), <b>Self</b>, or <b>Area</b>. Keyboard uses physical scan codes (Colemak/QWERTY-safe).</p>
+          <ul>
+            <li><b>MEND (<kbd>H</kbd> / HEAL, or SELF with empty queue)</b>: <b>+38 HP</b>, cleanses <b>Burn</b>, and heals nearby allies (4.5s CD)!</li>
+          </ul>
           <h3>KEY COMBOS</h3>
           <ul>
             <li><b>Shield (Cast)</b>: <b>Directional Force-Push</b> (launch boulders, casks, prisms &amp; foes where you aim!) / Wall on open floor</li>
@@ -185,9 +206,15 @@
           </ul>
         </div>
         <div class="guide-sec">
+          <h3>PHYSICS PROP COMBOS</h3>
+          <ul>
+            <li><b>Boulder Crush</b>: Freeze the floor + <b>Shield (Cast)</b> to launch Stone Boulders through packs, onto Pressure Plates, or into the Lich Ward</li>
+            <li><b>Barrel Blast</b>: Shove <b>Oil Casks</b> into enemies &amp; ignite with <b>Fire</b> for massive chain explosions</li>
+            <li><b>Brazier Blaze Boost</b>: Cast <b>Fire</b> across lit Torch Braziers &amp; oil puddles to ignite blazing AoE firestorms</li>
+            <li><b>Prism Beam Fork</b>: Channel <b>Zap</b> or <b>Cryo</b> beams into <b>Glass Prisms</b> to split &amp; sweep multi-angle beams</li>
+          </ul>
           <h3>EMERGENT ALCHEMY</h3>
           <ul>
-            <li><b>Ice Floor + Boulder</b>: Slide heavy boulders onto pressure plates or enemies</li>
             <li><b>Fire into Shield Dome</b>: Cooks into exploding <b>Molten Bell</b></li>
             <li><b>Shock into Ice Wall</b>: Shatters into homing <b>Storm Shards</b></li>
             <li><b>Cross 2 Beams</b>: Spawns gravity <b>Rift Singularity</b></li>

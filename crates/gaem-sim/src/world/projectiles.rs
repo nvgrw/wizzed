@@ -5,7 +5,7 @@ use glam::Vec2;
 
 use super::combat::{AoeBurstSpec, DamageSpec};
 use super::physics::{exp_lerp_factor, projectile_damage_kind, segment_circle_hit_t};
-use super::tables::METEOR_BLAST_RADIUS;
+use super::tables::{BRAZIER_BOOST_RANGE, METEOR_BLAST_RADIUS};
 use super::{DamageKind, Projectile, World, PLAYER_RADIUS};
 
 impl World {
@@ -112,6 +112,25 @@ impl World {
 
             let sweep_end = tile_hit.map(|(_, p)| p).unwrap_or(step_pos);
             let rad = self.projectiles[i].radius;
+
+            // Brazier Blaze Boost: Fireball passing within 1.2 tiles of a lit Brazier/Torch gains +50% damage!
+            if kind == ProjectileKind::Fireball && !self.projectiles[i].brazier_boosted {
+                let boosted_pos = self.props.iter().find_map(|pr| {
+                    if pr.active
+                        && pr.kind == PropKind::Torch
+                        && segment_circle_hit_t(prev_pos, sweep_end, pr.pos, BRAZIER_BOOST_RANGE).is_some()
+                    {
+                        Some(pr.pos)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bpos) = boosted_pos {
+                    self.projectiles[i].brazier_boosted = true;
+                    self.projectiles[i].damage *= 1.5;
+                    self.spawn_floating_text(bpos, "BLAZE BOOST!", [255, 175, 60], 1.05);
+                }
+            }
 
             // Find earliest swept entity collision along (prev_pos .. sweep_end)
             #[derive(Clone, Copy)]
@@ -261,6 +280,7 @@ impl World {
                                 power: 1,
                                 owner: proj.owner,
                                 from_enemy: false,
+                                brazier_boosted: true,
                             });
                         }
                     }

@@ -4,6 +4,7 @@ use rand::Rng;
 
 use crate::dungeon::PuzzleTriggerKind;
 
+use super::tables::PLAYER_INVULN_SECS;
 use super::{
     DamageKind, World, DOT_HIT_SFX_COOLDOWN, ENEMY_EPITAPHS, FF_EPITAPHS, LICH_VULNERABLE_SECS,
 };
@@ -94,8 +95,12 @@ impl World {
             amount *= if ekind == EnemyKind::DreadKnight { 2.5 } else { 2.2 };
         }
 
-        // DreadKnight frontal 120° armor (blocks 80% unless bypassed!)
-        if ekind == EnemyKind::DreadKnight && !ignores_armor && !wet_shock {
+        // DreadKnight frontal 120° armor (blocks 80% unless bypassed or shattered by Boulder Crush!)
+        if ekind == EnemyKind::DreadKnight
+            && !ignores_armor
+            && !wet_shock
+            && self.enemies[eidx].armor_broken_timer <= 0.0
+        {
             let to_src = (source_pos - epos).normalize_or_zero();
             let facing = self.enemies[eidx].facing.normalize_or_zero();
             if to_src.dot(facing) > 0.5 {
@@ -174,6 +179,10 @@ impl World {
         if attacker.is_some() && !self.friendly_fire {
             return;
         }
+        // Post-hit invulnerability frames protect against multi-mob melee/contact shred!
+        if !is_dot && attacker.is_none() && self.players[pidx].invuln_timer > 0.0 {
+            return;
+        }
         if self.players[pidx].has_relic(RelicKind::CursedOvercharge) {
             amount *= 1.2;
         }
@@ -199,6 +208,9 @@ impl World {
 
         self.players[pidx].hp -= amount;
         self.players[pidx].hit_flash = 1.0;
+        if !is_dot && attacker.is_none() && self.players[pidx].hp > 0.0 {
+            self.players[pidx].invuln_timer = self.players[pidx].invuln_timer.max(PLAYER_INVULN_SECS);
+        }
         let pos = self.players[pidx].pos;
         let emit_hit = if is_dot {
             if self.players[pidx].hit_sfx_cd <= 0.0 {
@@ -235,6 +247,39 @@ impl World {
             };
             self.handle_player_down(target_id, killer_name, attacker, is_ff);
         }
+    }
+
+    /// Applies a telegraphed enemy melee hit with i-frame gating AND crisp radial knockback separation!
+    pub(super) fn damage_player_melee(
+        &mut self,
+        target_id: PlayerId,
+        amount: f32,
+        kind: DamageKind,
+        attacker_pos: Vec2,
+    ) -> bool {
+        let Some(pidx) = self.players.iter().position(|p| p.id == target_id) else {
+            return false;
+        };
+        if !self.players[pidx].alive
+            || self.players[pidx].self_frozen > 0.0
+            || self.players[pidx].invuln_timer > 0.0
+        {
+            return false;
+        }
+        let p_pos = self.players[pidx].pos;
+        let hp_before = self.players[pidx].hp;
+        let ward_before = self.players[pidx].ward_hp;
+        self.damage_player(target_id, amount, kind, None, false);
+        if let Some(pidx2) = self.players.iter().position(|p| p.id == target_id) {
+            if self.players[pidx2].alive {
+                let away = (p_pos - attacker_pos).normalize_or_zero();
+                let kb_dir = if away.length_squared() > 1e-4 { away } else { Vec2::X };
+                self.players[pidx2].vel += kb_dir * 7.2;
+                self.players[pidx2].invuln_timer = self.players[pidx2].invuln_timer.max(PLAYER_INVULN_SECS);
+            }
+            return self.players[pidx2].hp < hp_before || self.players[pidx2].ward_hp < ward_before;
+        }
+        true
     }
 
     pub(super) fn handle_player_down(
@@ -319,34 +364,40 @@ impl World {
             ignores_armor,
             breaks_boss_ward,
         } = spec;
-        let mut hits = Vec::new();
-        for (eidx, e) in self.enemies.iter_mut().enumerate() {
-            if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
-                continue;
-            }
+        let reached_enemies: Vec<usize> = self
+            .enemies
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.hp > 0.0
+                    && e.kind != EnemyKind::FriendlySkull
+                    && e.pos.distance(center) <= radius + e.radius
+                    && self.aoe_reaches(center, e.pos)
+            })
+            .map(|(eidx, _)| eidx)
+            .collect();
+        for &eidx in &reached_enemies {
+            let e = &mut self.enemies[eidx];
             let diff = e.pos - center;
             let dist = diff.length();
-            if dist <= radius + e.radius {
-                let dir = if dist > 0.05 { diff / dist } else { Vec2::new(1.0, 0.0) };
-                e.vel += dir * knockback;
-                if knockback > 0.5 {
-                    e.knockback_timer = e.knockback_timer.max(0.65);
-                    if owner.is_some() {
-                        e.last_attacker = owner;
-                    }
+            let dir = if dist > 0.05 { diff / dist } else { Vec2::new(1.0, 0.0) };
+            e.vel += dir * knockback;
+            if knockback > 0.5 {
+                e.knockback_timer = e.knockback_timer.max(0.65);
+                if owner.is_some() {
+                    e.last_attacker = owner;
                 }
-                match kind {
-                    DamageKind::Fire => e.status_burn = e.status_burn.max(3.0),
-                    DamageKind::Ice if e.kind != EnemyKind::FrostWraith => {
-                        e.status_frozen = e.status_frozen.max(2.0)
-                    }
-                    DamageKind::Steam => e.status_wet = e.status_wet.max(6.0),
-                    _ => {}
+            }
+            match kind {
+                DamageKind::Fire => e.status_burn = e.status_burn.max(3.0),
+                DamageKind::Ice if e.kind != EnemyKind::FrostWraith => {
+                    e.status_frozen = e.status_frozen.max(2.0)
                 }
-                hits.push(eidx);
+                DamageKind::Steam => e.status_wet = e.status_wet.max(6.0),
+                _ => {}
             }
         }
-        for eidx in hits {
+        for eidx in reached_enemies {
             self.damage_enemy(
                 eidx,
                 DamageSpec {
@@ -371,62 +422,68 @@ impl World {
         let mut ice_walls = Vec::new();
         let mut domes = Vec::new();
 
-        for (i, prop) in self.props.iter_mut().enumerate() {
+        let mut props_in_range: Vec<usize> = Vec::new();
+        for (i, prop) in self.props.iter().enumerate() {
             if !prop.active {
                 continue;
             }
             let dist = prop.pos.distance(center);
-            if dist <= radius + prop.radius {
-                match prop.kind {
-                    PropKind::OilCask => {
-                        if kind == DamageKind::Fire {
-                            casks.push(i);
-                        }
+            if dist <= radius + prop.radius && self.aoe_reaches(center, prop.pos) {
+                props_in_range.push(i);
+            }
+        }
+        for i in props_in_range {
+            let prop = &mut self.props[i];
+            match prop.kind {
+                PropKind::OilCask => {
+                    if kind == DamageKind::Fire {
+                        casks.push(i);
                     }
-                    PropKind::BonePile => {
-                        if kind == DamageKind::Fire {
-                            bones.push(i);
-                        }
-                    }
-                    PropKind::MagmaMine => {
-                        if matches!(kind, DamageKind::Fire | DamageKind::Shock) {
-                            mines.push(i);
-                        }
-                    }
-                    PropKind::ShieldDome => {
-                        if kind == DamageKind::Fire {
-                            prop.heat += 0.65;
-                            if prop.heat >= 1.0 {
-                                domes.push(i);
-                            }
-                        }
-                    }
-                    PropKind::GlassPrism => {
-                        if kind == DamageKind::Fire {
-                            prop.heat = (prop.heat + 0.9).min(2.0);
-                        } else if kind == DamageKind::Ice && prop.heat >= 0.45 {
-                            prisms_thermal.push(i);
-                        } else if damage >= 50.0 {
-                            prisms_kinetic.push(i);
-                        }
-                    }
-                    PropKind::IceWall => {
-                        if kind == DamageKind::Shock {
-                            ice_walls.push(i);
-                        }
-                    }
-                    PropKind::StoneBoulder
-                    | PropKind::ShieldMonolith
-                    | PropKind::TeslaTurret
-                    | PropKind::MoltenBell
-                    | PropKind::Torch
-                    | PropKind::RelicPickup
-                    | PropKind::CursedAltarProp => {}
                 }
+                PropKind::BonePile => {
+                    if kind == DamageKind::Fire {
+                        bones.push(i);
+                    }
+                }
+                PropKind::MagmaMine => {
+                    if matches!(kind, DamageKind::Fire | DamageKind::Shock) {
+                        mines.push(i);
+                    }
+                }
+                PropKind::ShieldDome => {
+                    if kind == DamageKind::Fire {
+                        prop.heat += 0.65;
+                        if prop.heat >= 1.0 {
+                            domes.push(i);
+                        }
+                    }
+                }
+                PropKind::GlassPrism => {
+                    if kind == DamageKind::Fire {
+                        prop.heat = (prop.heat + 0.9).min(2.0);
+                    } else if kind == DamageKind::Ice && prop.heat >= 0.45 {
+                        prisms_thermal.push(i);
+                    } else if damage >= 50.0 {
+                        prisms_kinetic.push(i);
+                    }
+                }
+                PropKind::IceWall => {
+                    if kind == DamageKind::Shock {
+                        ice_walls.push(i);
+                    }
+                }
+                PropKind::StoneBoulder
+                | PropKind::ShieldMonolith
+                | PropKind::TeslaTurret
+                | PropKind::MoltenBell
+                | PropKind::Torch
+                | PropKind::RelicPickup
+                | PropKind::CursedAltarProp => {}
             }
         }
         for idx in casks {
-            self.detonate_oil_cask(idx, owner);
+            // Staggered 0.12s chain-detonation fuse when caught in an explosion/fire AoE!
+            self.ignite_oil_cask(idx, owner, true);
         }
         for idx in bones {
             self.cremate_bone_pile(idx, owner);
@@ -447,7 +504,7 @@ impl World {
             self.shatter_ice_wall(idx, owner);
         }
 
-        // Friendly fire on players
+        // Friendly fire on players (respects wall LOS!)
         if self.friendly_fire {
             let targets: Vec<PlayerId> = self
                 .players
@@ -456,6 +513,7 @@ impl World {
                     p.alive
                         && p.pos.distance(center) <= radius
                         && (Some(p.id) != owner || damage >= 50.0)
+                        && self.aoe_reaches(center, p.pos)
                 })
                 .map(|p| p.id)
                 .collect();

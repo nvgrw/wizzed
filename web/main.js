@@ -29,15 +29,75 @@ let HATS = [
 let ELEMENTS = ["Fire", "Ice", "Shock", "Shield"];
 
 let RELIC_INFO = {
-  SteamDetonator: ["Boilburst Core", "Melting Ice with Fire triggers a Steam blast."],
-  BoneSpark: ["Ashskull Charm", "Cremating bones summons a friendly flaming skull."],
-  PrismSplit: ["Tri-Lens Shard", "Glass Prisms split beams into 3-way fans."],
-  FrostSkates: ["Glaze Greaves", "Faster Ice sliding & +50% Self-Freeze Bowling impact."],
-  MoltenResonance: ["Bellringer Wax", "Molten Bells pull foes in and blast wider."],
-  StaticChain: ["Copper Braid", "Shock arcs jump +2 extra Wet targets."],
-  HeavyShove: ["Ram's Knuckle", "Shield AoE shoves boulders & foes 60% harder."],
-  CursedOvercharge: ["Cracked Halo", "3-element spells +45% dmg; you take +20% dmg."],
+  SteamDetonator: {
+    icon: "💨",
+    name: "Boilburst Core",
+    short: "Steam Blast",
+    desc: "Melting Ice with Fire triggers a violent Steam explosion.",
+  },
+  BoneSpark: {
+    icon: "💀",
+    name: "Ashskull Charm",
+    short: "Skull Minion",
+    desc: "Cremating Bone-Piles summons a friendly flaming skull.",
+  },
+  PrismSplit: {
+    icon: "💎",
+    name: "Tri-Lens Shard",
+    short: "3-Way Prism",
+    desc: "Glass Prisms split beams into 3-way fans instead of 2.",
+  },
+  FrostSkates: {
+    icon: "⛸️",
+    name: "Glaze Greaves",
+    short: "Ice +50%",
+    desc: "Faster Ice sliding & +50% Self-Freeze Bowling impact.",
+  },
+  MoltenResonance: {
+    icon: "🔔",
+    name: "Bellringer Wax",
+    short: "Bell Pull",
+    desc: "Molten Bells pull foes inward and explode wider.",
+  },
+  StaticChain: {
+    icon: "⚡",
+    name: "Copper Braid",
+    short: "+2 Zap Arc",
+    desc: "Shock arcs jump +2 extra Wet/Steam targets.",
+  },
+  HeavyShove: {
+    icon: "🥊",
+    name: "Ram's Knuckle",
+    short: "+60% Shove",
+    desc: "Shield shove blasts boulders, casks & foes 60% harder.",
+  },
+  CursedOvercharge: {
+    icon: "👑",
+    name: "Cracked Halo",
+    short: "+45% 3-Elem",
+    desc: "3-element spells deal +45% dmg; you take +20% dmg.",
+  },
 };
+
+function getRelicInfo(entry) {
+  if (entry && typeof entry === "object") {
+    const id = entry.id || entry.kind || "";
+    const base = RELIC_INFO[id] || {};
+    return {
+      id,
+      icon: entry.icon || base.icon || "✦",
+      name: entry.name || base.name || id || "Relic",
+      short: entry.short || base.short || entry.name || base.name || id,
+      desc: entry.desc || entry.description || base.desc || "",
+    };
+  }
+  const id = String(entry || "");
+  const base = RELIC_INFO[id];
+  if (base) {
+    return { id, ...base };
+  }
+  return { id, icon: "✦", name: id, short: id, desc: "" };
+}
 
 const KEYMAP_PRESETS = {
   QWERTY: { fire: "1/Q", ice: "2/E", shock: "3/R", shield: "4/F", clear: "C", interact: "G" },
@@ -76,6 +136,13 @@ let muted = false;
 let bgmEnabled = true;
 let lastBgmCmd = null;
 let reloadTriggered = false;
+let manualRefreshPending = false;
+let localHealCd = 0;
+let localHealMaxCd = 4.5;
+let localHp = 100;
+let localAlive = true;
+let ownedRelicIds = new Set();
+let hasSeenInitialRelics = false;
 
 let myProfile = { display_name: "Wizard", robe: "Crimson", hat: "PointedHood" };
 let myPlayerId = null;
@@ -95,6 +162,10 @@ const hudCache = {
   hpTier: null,
   hpWardWidth: null,
   hpText: null,
+  healText: null,
+  healOnCd: null,
+  healLowPulse: null,
+  relicsKey: "",
   chipsHtml: "",
   partyHtml: "",
   bossVisible: null,
@@ -129,6 +200,7 @@ let castStickDragged = false;
 let castStickCanceled = false;
 let castStickDown = false;
 let castStickAimWorld = { x: 1.0, y: 0.0 };
+let lastTouchAimMs = 0;
 
 // Ordered discrete actions queue (preserves rapid multi-taps & push/clear/cast ordering)
 const pendingActions = [];
@@ -158,19 +230,22 @@ function hideBootLoader() {
   }
 }
 
-function showToast(msg, autoHideMs = 0) {
+function showToast(msg, autoHideMs = 0, extraClass = "") {
   if (toastHideTimer !== null) {
     clearTimeout(toastHideTimer);
     toastHideTimer = null;
   }
+  connToast.classList.remove("relic-toast");
   if (!msg) {
     connToast.classList.add("hidden");
   } else {
     connToast.textContent = msg;
+    if (extraClass) connToast.classList.add(extraClass);
     connToast.classList.remove("hidden");
     if (autoHideMs > 0) {
       toastHideTimer = setTimeout(() => {
         toastHideTimer = null;
+        connToast.classList.remove("relic-toast");
         connToast.classList.add("hidden");
       }, autoHideMs);
     }
@@ -205,11 +280,15 @@ function loadMetadataFromWasm() {
       ELEMENTS = meta.elements.map((e) => e.id);
     }
     if (Array.isArray(meta.relics) && meta.relics.length) {
-      const map = {};
       for (const r of meta.relics) {
-        map[r.id] = [r.name, r.description];
+        const existing = RELIC_INFO[r.id] || {};
+        RELIC_INFO[r.id] = {
+          icon: existing.icon || "✦",
+          name: r.name || existing.name || r.id,
+          short: existing.short || r.name || r.id,
+          desc: r.description || existing.desc || "",
+        };
       }
-      RELIC_INFO = map;
     }
   } catch (err) {
     console.warn("Metadata load fallback:", err);
@@ -466,6 +545,44 @@ function pushAction(action) {
   flushInput(true);
 }
 
+function triggerHeal() {
+  unlockAudio();
+  if (client && typeof client.cast_heal === "function") {
+    try {
+      client.cast_heal();
+    } catch {}
+  }
+  pushAction("CastHeal");
+}
+
+function updateHealButtonUi() {
+  const onCd = localHealCd > 0.05;
+  const label = onCd ? `${localHealCd.toFixed(1)}s` : "HEAL";
+  const lowPulse = !onCd && localAlive && localHp > 0 && localHp < 45;
+
+  if (hudCache.healText !== label) {
+    hudCache.healText = label;
+    const mobLbl = document.getElementById("btn-heal-lbl");
+    if (mobLbl) mobLbl.textContent = label;
+    const deskLbl = document.getElementById("heal-desk-lbl");
+    if (deskLbl) deskLbl.textContent = label;
+  }
+  if (hudCache.healOnCd !== onCd) {
+    hudCache.healOnCd = onCd;
+    const mobBtn = document.getElementById("btn-heal");
+    if (mobBtn) mobBtn.classList.toggle("on-cd", onCd);
+    const deskBtn = document.getElementById("btn-heal-desk");
+    if (deskBtn) deskBtn.classList.toggle("on-cd", onCd);
+  }
+  if (hudCache.healLowPulse !== lowPulse) {
+    hudCache.healLowPulse = lowPulse;
+    const mobBtn = document.getElementById("btn-heal");
+    if (mobBtn) mobBtn.classList.toggle("low-hp-pulse", lowPulse);
+    const deskBtn = document.getElementById("btn-heal-desk");
+    if (deskBtn) deskBtn.classList.toggle("low-hp-pulse", lowPulse);
+  }
+}
+
 function computeCurrentInput() {
   // 1. Movement (orthogonal 3/4 top-down 1:1 world space)
   let mx = 0;
@@ -593,10 +710,12 @@ function bindDesktopControls() {
   window.addEventListener("keydown", (e) => {
     unlockAudio();
 
-    // Always allow Escape to close modals, even while focused inside a text input
+    // Always allow Escape to close modals & relic popover, even while focused inside a text input
     if (e.code === "Escape") {
       if (isTypingInInput()) document.activeElement.blur();
       document.querySelectorAll(".modal").forEach((m) => m.classList.add("hidden"));
+      const pop = document.getElementById("relic-popover");
+      if (pop) pop.classList.add("hidden");
       return;
     }
 
@@ -635,6 +754,8 @@ function bindDesktopControls() {
     else if (e.code === "Space") {
       e.preventDefault();
       pushAction({ Cast: "AoE" });
+    } else if (e.code === "KeyH") {
+      triggerHeal();
     } else if (e.code === "KeyG") pushAction("Interact");
   });
 
@@ -707,7 +828,7 @@ function bindDesktopControls() {
 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  // Clickable desktop element bar slots
+  // Clickable desktop element bar slots & desktop Heal button
   document.querySelectorAll(".elem-slot").forEach((slot) => {
     slot.addEventListener("pointerdown", (e) => {
       e.preventDefault();
@@ -716,6 +837,15 @@ function bindDesktopControls() {
       if (el) pushAction({ Push: el });
     });
   });
+
+  const deskHealBtn = document.getElementById("btn-heal-desk");
+  if (deskHealBtn) {
+    deskHealBtn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      e.currentTarget.blur();
+      triggerHeal();
+    });
+  }
 }
 
 function bindTouchControls() {
@@ -790,6 +920,10 @@ function bindTouchControls() {
     const ny = dist > 4 ? dy / dist : 0;
     touchMoveScreen.x = nx * (clamped / MAX_R);
     touchMoveScreen.y = ny * (clamped / MAX_R);
+    // Naturally face walk direction on touch when not actively aiming or within 650ms of cast aim
+    if (castStickId === null && dist > 8 && performance.now() - lastTouchAimMs > 650) {
+      castStickAimWorld = { x: nx, y: ny };
+    }
     stickKnob.style.transform = `translate(${nx * clamped}px, ${ny * clamped}px)`;
     syncLocalMotion();
     flushInput(false);
@@ -844,6 +978,20 @@ function bindTouchControls() {
   bindAuxBtn("t-nova", { Cast: "AoE" });
   bindAuxBtn("t-use", "Interact");
   bindAuxBtn("t-clear", "Clear");
+
+  const mobHealBtn = document.getElementById("btn-heal");
+  if (mobHealBtn) {
+    mobHealBtn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      lastInputMode = "touch";
+      mobHealBtn.classList.add("pressed");
+      triggerHeal();
+    });
+    const clearHealPress = () => mobHealBtn.classList.remove("pressed");
+    mobHealBtn.addEventListener("pointerup", clearHealPress);
+    mobHealBtn.addEventListener("pointercancel", clearHealPress);
+    mobHealBtn.addEventListener("pointerleave", clearHealPress);
+  }
 
   // Right-bottom Brawl-Stars CAST aim-stick:
   // - Quick tap (< deadzone): auto-aims along movement vector & fires instant spell
@@ -902,7 +1050,10 @@ function bindTouchControls() {
       aimLine.classList.remove("hidden");
 
       const w = screenToWorldDir(sx, sy);
-      if (w) castStickAimWorld = w;
+      if (w) {
+        castStickAimWorld = w;
+        lastTouchAimMs = performance.now();
+      }
 
       const wasDown = castStickDown;
       castStickDown = true;
@@ -1185,6 +1336,33 @@ function buildHubUI() {
       document.getElementById(btn.dataset.close).classList.add("hidden");
     };
   });
+
+  // Active Relics inspector popover toggle & outside-tap auto-dismiss
+  const relicBadgesEl = document.getElementById("relic-badges");
+  const relicPopEl = document.getElementById("relic-popover");
+  const closeRelicPopBtn = document.getElementById("btn-close-relics");
+  if (relicBadgesEl && relicPopEl) {
+    relicBadgesEl.addEventListener("click", (e) => {
+      const pill = e.target && e.target.closest ? e.target.closest(".relic-pill") : null;
+      if (!pill) return;
+      e.stopPropagation();
+      pill.blur();
+      relicPopEl.classList.toggle("hidden");
+    });
+    if (closeRelicPopBtn) {
+      closeRelicPopBtn.onclick = (e) => {
+        e.stopPropagation();
+        e.currentTarget.blur();
+        relicPopEl.classList.add("hidden");
+      };
+    }
+    document.addEventListener("pointerdown", (e) => {
+      if (relicPopEl.classList.contains("hidden")) return;
+      const t = e.target;
+      if (relicPopEl.contains(t) || relicBadgesEl.contains(t)) return;
+      relicPopEl.classList.add("hidden");
+    });
+  }
 }
 
 function syncHubSelections() {
@@ -1301,13 +1479,83 @@ function updateHud(data) {
     if (data.local.status_wet > 0) chips.push("WET");
     if (data.local.status_burn > 0) chips.push("BURNING");
     if (data.local.second_wind_ready && data.player_count === 1) chips.push("PHOENIX READY");
-    if (data.local.relics && data.local.relics.length) {
-      chips.push(`RELICS: ${data.local.relics.length}`);
-    }
     const chipsHtml = chips.map((c) => `<span class="chip">${c}</span>`).join("");
     if (chipsHtml !== hudCache.chipsHtml) {
       hudCache.chipsHtml = chipsHtml;
       document.getElementById("status-chips").innerHTML = chipsHtml;
+    }
+
+    // Sync 1-tap HEAL cooldown & low-HP pulse state
+    localHp = Number(data.local.hp) || 0;
+    localAlive = !!data.local.alive;
+    const rawHealCd =
+      data.local.heal_cd !== undefined
+        ? data.local.heal_cd
+        : data.heal_cd !== undefined
+          ? data.heal_cd
+          : 0;
+    const rawHealMaxCd =
+      data.local.heal_max_cd !== undefined
+        ? data.local.heal_max_cd
+        : data.heal_max_cd !== undefined
+          ? data.heal_max_cd
+          : 4.5;
+    localHealCd = Math.max(0, Number(rawHealCd) || 0);
+    localHealMaxCd = Math.max(0.5, Number(rawHealMaxCd) || 4.5);
+    updateHealButtonUi();
+
+    // Active Relic pills + inspector popover + new relic toast
+    const rawRelics = Array.isArray(data.local.relics)
+      ? data.local.relics
+      : Array.isArray(data.relics)
+        ? data.relics
+        : [];
+    const relicsList = rawRelics.map(getRelicInfo);
+    const relicsKey = relicsList.map((r) => r.id).join(",");
+
+    if (relicsList.length === 0) {
+      ownedRelicIds.clear();
+      hasSeenInitialRelics = true;
+    } else {
+      if (hasSeenInitialRelics) {
+        for (const r of relicsList) {
+          if (!ownedRelicIds.has(r.id)) {
+            showToast(`✨ RELIC: ${r.name} — ${r.desc}`, 3200, "relic-toast");
+          }
+        }
+      }
+      ownedRelicIds = new Set(relicsList.map((r) => r.id));
+      hasSeenInitialRelics = true;
+    }
+
+    if (relicsKey !== hudCache.relicsKey) {
+      hudCache.relicsKey = relicsKey;
+      const badgesEl = document.getElementById("relic-badges");
+      const popEl = document.getElementById("relic-popover");
+      const popListEl = document.getElementById("relic-popover-list");
+      if (badgesEl) {
+        if (relicsList.length === 0) {
+          badgesEl.innerHTML = "";
+          badgesEl.classList.add("hidden");
+          if (popEl) popEl.classList.add("hidden");
+        } else {
+          badgesEl.classList.remove("hidden");
+          badgesEl.innerHTML = relicsList
+            .map(
+              (r) =>
+                `<button type="button" class="relic-pill" data-relic="${escapeHtml(r.id)}" title="${escapeHtml(r.name)}: ${escapeHtml(r.desc)}"><span class="relic-ico">${r.icon}</span><span>${escapeHtml(r.short)}</span></button>`,
+            )
+            .join("");
+          if (popListEl) {
+            popListEl.innerHTML = relicsList
+              .map(
+                (r) =>
+                  `<div class="relic-pop-row"><span class="relic-pop-ico">${r.icon}</span><div class="relic-pop-body"><div class="relic-pop-name">${escapeHtml(r.name)}</div><div class="relic-pop-desc">${escapeHtml(r.desc)}</div></div></div>`,
+              )
+              .join("");
+          }
+        }
+      }
     }
   }
 
@@ -1392,12 +1640,12 @@ function updateHud(data) {
         const wrap = document.getElementById("relic-choices");
         wrap.innerHTML = "";
         rd.choices.forEach((rk) => {
-          const [title, desc] = RELIC_INFO[rk] || [rk, ""];
+          const info = getRelicInfo(rk);
           const card = document.createElement("button");
           card.className = "relic-card";
-          card.innerHTML = `<h4>${escapeHtml(title)}</h4><p>${escapeHtml(desc)}</p>`;
+          card.innerHTML = `<h4><span class="relic-draft-ico">${info.icon}</span><span>${escapeHtml(info.name)}</span></h4><div class="relic-draft-tag">${escapeHtml(info.short)}</div><p>${escapeHtml(info.desc)}</p>`;
           card.onclick = () => {
-            sendMsg({ PickRelic: rk });
+            sendMsg({ PickRelic: info.id });
             hudCache.relicVisible = false;
             relicModal.classList.add("hidden");
           };
@@ -1498,14 +1746,34 @@ function connectWebSocket() {
           clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
-        showToast("New version deployed — reloading…");
-        if (!firstSnapshotReceived && bootLoader) {
-          setBootProgress(100, "New version deployed — reloading…");
-        }
+        let allowAutoReload = true;
+        try {
+          const prev = Number(sessionStorage.getItem("gaem_last_reload_ts") || "0");
+          if (prev > 0 && Date.now() - prev <= 20000) {
+            allowAutoReload = false;
+          } else {
+            sessionStorage.setItem("gaem_last_reload_ts", String(Date.now()));
+          }
+        } catch {}
+
         try {
           if (ws) ws.close(1000, "client_reload");
         } catch {}
-        setTimeout(() => location.reload(), 600);
+
+        if (allowAutoReload) {
+          showToast("New version deployed — reloading…");
+          if (!firstSnapshotReceived && bootLoader) {
+            setBootProgress(100, "New version deployed — reloading…");
+          }
+          setTimeout(() => location.reload(), 600);
+        } else {
+          manualRefreshPending = true;
+          connToast.classList.add("clickable");
+          showToast("Update ready — please refresh");
+          if (!firstSnapshotReceived && bootLoader) {
+            setBootProgress(100, "Update ready — please refresh");
+          }
+        }
         return;
       }
       pumpAudioCommands();
@@ -1545,6 +1813,13 @@ function connectWebSocket() {
 }
 
 connToast.addEventListener("click", () => {
+  if (manualRefreshPending) {
+    try {
+      sessionStorage.setItem("gaem_last_reload_ts", String(Date.now()));
+    } catch {}
+    location.reload();
+    return;
+  }
   if (!sessionReplaced) return;
   sessionReplaced = false;
   reconnectAttempt = 0;
@@ -1787,6 +2062,10 @@ async function main() {
     flushInput(false);
     if (client) client.frame(dt);
     pumpAudioCommands();
+    if (localHealCd > 0) {
+      localHealCd = Math.max(0, localHealCd - dt);
+      updateHealButtonUi();
+    }
 
     fpsFrames += 1;
     if (now - fpsStart >= 1000) {

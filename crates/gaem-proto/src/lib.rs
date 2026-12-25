@@ -4,7 +4,7 @@ pub mod movement;
 
 /// Wire protocol version checked during WebSocket `Welcome` handshake so stale
 /// browser tabs detect breaking protocol deployments and cleanly auto-reload.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub type PlayerId = u32;
 pub type EntityId = u32;
@@ -621,6 +621,18 @@ pub struct PlayerSnapshot {
     pub anim_frame: u8,
     pub facing_left: bool,
     pub hit_flash: f32,
+    /// Remaining Mend/Heal cooldown in seconds (`0.0` when ready).
+    #[serde(default)]
+    pub heal_cd: f32,
+    /// Maximum Mend/Heal cooldown duration in seconds (`4.5`).
+    #[serde(default)]
+    pub heal_max_cd: f32,
+    /// Active Haste / Blink speed boost flag mirrored to client prediction.
+    #[serde(default)]
+    pub speed_boost: bool,
+    /// Remaining post-hit invulnerability window in seconds.
+    #[serde(default)]
+    pub invuln_timer: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -658,6 +670,9 @@ pub struct EnemySnapshot {
     pub channeling_raise: Option<EntityId>,
     pub hit_flash: f32,
     pub anim_frame: u8,
+    /// Telegraphed melee wind-up progress in `0.0..=1.0` prior to an enemy strike.
+    #[serde(default)]
+    pub melee_windup: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -864,6 +879,7 @@ pub enum InputAction {
     Clear,
     Cast(CastMode),
     Interact,
+    CastHeal,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1076,7 +1092,7 @@ mod tests {
 
     #[test]
     fn input_action_and_legacy_player_input_serde() {
-        let json = r#"{"seq":7,"move_x":1.0,"move_y":0.0,"actions":[{"Push":"Fire"},{"Push":"Ice"},{"Cast":"Forward"},"Clear","Interact"]}"#;
+        let json = r#"{"seq":7,"move_x":1.0,"move_y":0.0,"actions":[{"Push":"Fire"},{"Push":"Ice"},{"Cast":"Forward"},"Clear","Interact","CastHeal"]}"#;
         let inp: PlayerInput = serde_json::from_str(json).unwrap();
         assert_eq!(inp.seq, 7);
         assert_eq!(
@@ -1087,6 +1103,7 @@ mod tests {
                 InputAction::Cast(CastMode::Forward),
                 InputAction::Clear,
                 InputAction::Interact,
+                InputAction::CastHeal,
             ]
         );
         assert!(inp.queue_push.is_none());

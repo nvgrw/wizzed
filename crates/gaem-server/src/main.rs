@@ -339,6 +339,10 @@ fn spawn_world_actor(
                             recent_events: Arc::new(event_ring.iter().cloned().collect()),
                         });
                         let _ = tx_watch.send(Some(frame));
+                    } else {
+                        // Nobody is watching; drain queued sim events so they never accumulate
+                        // for the next player who connects.
+                        world.discard_pending_events();
                     }
                 }
             }

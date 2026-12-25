@@ -1,7 +1,7 @@
 use gaem_proto::movement::{
     self, PlayerMotionParams, PlayerMotionState,
 };
-use gaem_proto::{PlayerId, ProjectileKind, PropKind, RelicKind, TileOverlayKind};
+use gaem_proto::{EnemyKind, PlayerId, ProjectileKind, PropKind, RelicKind, TileOverlayKind};
 use glam::Vec2;
 
 use super::{DamageKind, World, PLAYER_RADIUS};
@@ -101,6 +101,104 @@ impl World {
         }
 
         (new_pos, new_vel)
+    }
+
+    /// Unified wall-LOS check for radial AoE blasts, knockbacks, singularities, and tile overlays.
+    /// Returns `false` if any solid wall tile lies strictly between `center` and `target`.
+    pub(super) fn aoe_reaches(&self, center: Vec2, target: Vec2) -> bool {
+        self.has_line_of_sight(center, target)
+    }
+
+    /// Mass-weighted server-side player↔enemy circle separation so mobs can NEVER sit inside
+    /// a player's hitbox (heavier enemies like DreadKnight / ReliquaryLich resist push more).
+    pub(super) fn resolve_player_enemy_separation(&mut self) {
+        let p_count = self.players.len();
+        let e_count = self.enemies.len();
+        if p_count == 0 || e_count == 0 {
+            return;
+        }
+        let player_mass = 1.0_f32;
+        for pidx in 0..p_count {
+            if !self.players[pidx].alive || self.players[pidx].self_frozen > 0.0 {
+                continue;
+            }
+            for eidx in 0..e_count {
+                let ekind = self.enemies[eidx].kind;
+                if self.enemies[eidx].hp <= 0.0 || ekind == EnemyKind::FriendlySkull {
+                    continue;
+                }
+                let p_pos = self.players[pidx].pos;
+                let e_pos = self.enemies[eidx].pos;
+                let e_rad = self.enemies[eidx].radius;
+                let min_d = PLAYER_RADIUS + e_rad;
+                let diff = p_pos - e_pos;
+                let dist_sq = diff.length_squared();
+                if dist_sq >= min_d * min_d {
+                    continue;
+                }
+                let (n, dist) = if dist_sq > 1e-6 {
+                    let d = dist_sq.sqrt();
+                    (diff / d, d)
+                } else {
+                    let ang = ((self.players[pidx].id.wrapping_mul(41)
+                        ^ self.enemies[eidx].id.wrapping_mul(19))
+                        % 360) as f32
+                        * (std::f32::consts::TAU / 360.0);
+                    (Vec2::new(ang.cos(), ang.sin()), 0.0)
+                };
+                let overlap = (min_d - dist) + 1e-3;
+                let enemy_mass = match ekind {
+                    EnemyKind::Skeleton => 0.75,
+                    EnemyKind::OilGoblin => 0.70,
+                    EnemyKind::FrostWraith => 0.80,
+                    EnemyKind::Necromancer => 0.85,
+                    EnemyKind::DreadKnight => 2.60,
+                    EnemyKind::ReliquaryLich => 4.00,
+                    EnemyKind::TrainingDummy => 1000.0,
+                    EnemyKind::FriendlySkull => 0.50,
+                };
+                let total_m = player_mass + enemy_mass;
+                let w_p = enemy_mass / total_m;
+                let w_e = player_mass / total_m;
+
+                let p_cand = p_pos + n * (overlap * w_p);
+                let mut p_moved = false;
+                if !self.collides_solid_tile(p_cand, PLAYER_RADIUS, true)
+                    && !self.collides_solid_prop(p_cand, PLAYER_RADIUS)
+                {
+                    self.players[pidx].pos = p_cand;
+                    p_moved = true;
+                }
+
+                let avoid_pits = matches!(
+                    ekind,
+                    EnemyKind::Skeleton
+                        | EnemyKind::OilGoblin
+                        | EnemyKind::DreadKnight
+                        | EnemyKind::Necromancer
+                );
+                let e_share = if p_moved { w_e } else { 1.0 };
+                let e_cand = e_pos - n * (overlap * e_share);
+                let mut e_moved = false;
+                if ekind != EnemyKind::TrainingDummy
+                    && !self.collides_solid_tile(e_cand, e_rad, avoid_pits)
+                    && !self.collides_solid_prop(e_cand, e_rad)
+                {
+                    self.enemies[eidx].pos = e_cand;
+                    e_moved = true;
+                }
+
+                // If enemy is pinned against a wall, push the player by the remaining separation
+                if p_moved && !e_moved && ekind != EnemyKind::TrainingDummy {
+                    let p_full = p_pos + n * overlap;
+                    if !self.collides_solid_tile(p_full, PLAYER_RADIUS, true)
+                        && !self.collides_solid_prop(p_full, PLAYER_RADIUS)
+                    {
+                        self.players[pidx].pos = p_full;
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn is_prop_corner_wedged(&self, pos: Vec2, radius: f32) -> bool {

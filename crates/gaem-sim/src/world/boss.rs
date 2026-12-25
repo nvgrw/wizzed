@@ -110,6 +110,7 @@ impl World {
                     power: phase,
                     owner: None,
                     from_enemy: true,
+                    brazier_boosted: false,
                 });
             }
             let active_bones = self
@@ -384,24 +385,31 @@ impl World {
     }
 
     pub(super) fn roll_relic_choices(&mut self) -> [RelicKind; 3] {
-        // Prefer relics NOT already owned by all alive players; only fall back if all 8 are owned!
+        // Prefer relics NOT owned by ANY alive player; fall back to not-owned-by-all, then any relic!
         let alive_players: Vec<&Player> = self.players.iter().filter(|p| p.alive).collect();
-        let mut preferred = Vec::new();
+        let mut unowned_by_any = Vec::new();
+        let mut unowned_by_some = Vec::new();
         let mut fallback = Vec::new();
         for &r in &RelicKind::ALL {
-            let owned_by_all = !alive_players.is_empty()
+            let any_owns = alive_players.iter().any(|p| p.relics.contains(&r));
+            let all_own = !alive_players.is_empty()
                 && alive_players.iter().all(|p| p.relics.contains(&r));
-            if owned_by_all {
-                fallback.push(r);
+            if !any_owns {
+                unowned_by_any.push(r);
+            } else if !all_own {
+                unowned_by_some.push(r);
             } else {
-                preferred.push(r);
+                fallback.push(r);
             }
         }
         let mut out = Vec::with_capacity(3);
         while out.len() < 3 {
-            if !preferred.is_empty() {
-                let idx = self.rng.gen_range(0..preferred.len());
-                out.push(preferred.remove(idx));
+            if !unowned_by_any.is_empty() {
+                let idx = self.rng.gen_range(0..unowned_by_any.len());
+                out.push(unowned_by_any.remove(idx));
+            } else if !unowned_by_some.is_empty() {
+                let idx = self.rng.gen_range(0..unowned_by_some.len());
+                out.push(unowned_by_some.remove(idx));
             } else if !fallback.is_empty() {
                 let idx = self.rng.gen_range(0..fallback.len());
                 out.push(fallback.remove(idx));

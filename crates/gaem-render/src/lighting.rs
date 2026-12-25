@@ -161,6 +161,23 @@ impl LightingState {
                     ([0.96, 0.84, 0.66], 6.8, 1.10)
                 };
             push_light(p.x, 1.18, p.y, rad, inten, col, true, -20.0);
+            // Brief emerald restorative light burst when Mend / CastHeal fires
+            if p.heal_max_cd > 0.1 && p.heal_cd > 0.0 {
+                let since_heal = p.heal_max_cd - p.heal_cd;
+                if (0.0..0.65).contains(&since_heal) {
+                    let frac = 1.0 - (since_heal / 0.65);
+                    push_light(
+                        p.x,
+                        0.95,
+                        p.y,
+                        5.6,
+                        1.30 * frac,
+                        [0.24, 1.0, 0.58],
+                        false,
+                        -12.0,
+                    );
+                }
+            }
         }
 
         for prop in &snap.props {

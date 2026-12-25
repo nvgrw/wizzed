@@ -6,6 +6,12 @@
 use gaem_proto::{EnemyKind, PropKind};
 
 pub(super) const PLAYER_MAX_HP: f32 = 100.0;
+pub(super) const PLAYER_HEAL_COOLDOWN: f32 = 4.5;
+pub(super) const PLAYER_HEAL_SELF_HP: f32 = 38.0;
+pub(super) const PLAYER_HEAL_ALLY_HP: f32 = 25.0;
+pub(super) const PLAYER_HEAL_ALLY_RADIUS: f32 = 2.6;
+pub(super) const PLAYER_INVULN_SECS: f32 = 0.55;
+pub(super) const ENEMY_MELEE_WINDUP_SECS: f32 = 0.38;
 pub(super) const CHANNEL_MAX_SECS: f32 = 2.8;
 pub(super) const PRISM_RESPAWN_SECS: f32 = 2.5;
 pub(super) const LICH_VULNERABLE_SECS: f32 = 8.0;
@@ -46,7 +52,7 @@ pub(super) fn enemy_stats(kind: EnemyKind) -> EnemyBaseStats {
             radius: 0.42,
             ward_active: false,
             boss_phase: 0,
-            move_speed: 2.65,
+            move_speed: 3.10,
             melee_damage: 12.0,
             attack_cd: 1.05,
         },
@@ -58,7 +64,7 @@ pub(super) fn enemy_stats(kind: EnemyKind) -> EnemyBaseStats {
             radius: 0.45,
             ward_active: false,
             boss_phase: 0,
-            move_speed: 1.90,
+            move_speed: 2.10,
             melee_damage: 0.0,
             attack_cd: 2.0,
         },
@@ -70,7 +76,7 @@ pub(super) fn enemy_stats(kind: EnemyKind) -> EnemyBaseStats {
             radius: 0.40,
             ward_active: false,
             boss_phase: 0,
-            move_speed: 2.80,
+            move_speed: 3.20,
             melee_damage: 8.0,
             attack_cd: 2.6,
         },
@@ -82,7 +88,7 @@ pub(super) fn enemy_stats(kind: EnemyKind) -> EnemyBaseStats {
             radius: 0.58,
             ward_active: false,
             boss_phase: 0,
-            move_speed: 1.85,
+            move_speed: 2.20,
             melee_damage: 20.0,
             attack_cd: 1.45,
         },
@@ -94,7 +100,7 @@ pub(super) fn enemy_stats(kind: EnemyKind) -> EnemyBaseStats {
             radius: 0.44,
             ward_active: false,
             boss_phase: 0,
-            move_speed: 2.55,
+            move_speed: 3.00,
             melee_damage: 11.0,
             attack_cd: 1.15,
         },
@@ -106,7 +112,7 @@ pub(super) fn enemy_stats(kind: EnemyKind) -> EnemyBaseStats {
             radius: 0.82,
             ward_active: true,
             boss_phase: 1,
-            move_speed: 1.80,
+            move_speed: 2.00,
             melee_damage: 15.0,
             attack_cd: 2.2,
         },
@@ -173,7 +179,11 @@ pub(super) const FIREBALL_TIERS: [(f32, f32, f32); 3] = [
 pub(super) const MOLTEN_BELL_BLAST_DAMAGE: f32 = 78.0;
 pub(super) const MOLTEN_BELL_PULSE_DAMAGE: f32 = 12.0;
 pub(super) const OIL_CASK_BLAST_RADIUS: f32 = 3.5;
-pub(super) const OIL_CASK_BLAST_DAMAGE: f32 = 58.0;
+pub(super) const OIL_CASK_BLAST_DAMAGE: f32 = 72.0;
+pub(super) const OIL_CASK_FUSE_SECS: f32 = 0.12;
+pub(super) const OIL_CASK_OIL_ZONE_RADIUS: f32 = 2.6;
+pub(super) const BRAZIER_BOOST_RANGE: f32 = 1.2;
+pub(super) const BRAZIER_WARMTH_RANGE: f32 = 1.8;
 pub(super) const MAGMA_MINE_TRIGGER_RANGE: f32 = 1.2;
 pub(super) const MAGMA_MINE_BLAST_RADIUS: f32 = 2.8;
 pub(super) const MAGMA_MINE_BLAST_DAMAGE: f32 = 54.0;

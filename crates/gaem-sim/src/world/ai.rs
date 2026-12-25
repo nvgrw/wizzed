@@ -5,7 +5,7 @@ use glam::Vec2;
 
 use super::combat::DamageSpec;
 use super::physics::exp_lerp_factor;
-use super::tables::enemy_stats;
+use super::tables::{enemy_stats, ENEMY_MELEE_WINDUP_SECS};
 use super::{
     DamageKind, Projectile, World, DREAD_KNIGHT_TURN_RATE, FLOW_CARDINAL_COST, FLOW_DIAG_COST,
     FLOW_HAZARD_PENALTY, FLOW_RECOMPUTE_SECS, FLOW_UNREACHABLE, PLAYER_RADIUS,
@@ -255,6 +255,10 @@ impl World {
             self.enemies[i].attack_cd = (self.enemies[i].attack_cd - dt).max(0.0);
             self.enemies[i].raise_cd = (self.enemies[i].raise_cd - dt).max(0.0);
             self.enemies[i].knockback_timer = (self.enemies[i].knockback_timer - dt).max(0.0);
+            self.enemies[i].armor_broken_timer = (self.enemies[i].armor_broken_timer - dt).max(0.0);
+            if self.enemies[i].knockback_timer > 0.25 {
+                self.enemies[i].melee_windup = 0.0;
+            }
             self.enemies[i].anim_time = (self.enemies[i].anim_time + dt * 5.0).rem_euclid(4096.0);
 
             if self.enemies[i].status_burn > 0.0 {
@@ -392,40 +396,92 @@ impl World {
             match kind {
                 EnemyKind::Skeleton => {
                     let steer = self.sample_flow_dir(pos, target_pos, false);
-                    let desired = steer * (estats.move_speed * speed_mult);
+                    let reach = self.enemies[i].radius + PLAYER_RADIUS + 0.35;
+                    let windup_slow = if self.enemies[i].melee_windup > 0.0 { 0.35 } else { 1.0 };
+                    let desired = steer * (estats.move_speed * speed_mult * windup_slow);
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(6.0, dt));
-                    if dist <= self.enemies[i].radius + PLAYER_RADIUS + 0.35 && self.enemies[i].attack_cd <= 0.0 {
-                        self.enemies[i].attack_cd = estats.attack_cd;
-                        self.damage_player(target_pid, estats.melee_damage, DamageKind::Physical, None, false);
+                    if self.enemies[i].melee_windup > 0.0 {
+                        self.enemies[i].melee_windup =
+                            (self.enemies[i].melee_windup + dt / ENEMY_MELEE_WINDUP_SECS).min(1.0);
+                        if self.enemies[i].melee_windup >= 1.0 {
+                            self.enemies[i].melee_windup = 0.0;
+                            self.enemies[i].attack_cd = estats.attack_cd;
+                            let facing = self.enemies[i].facing.normalize_or_zero();
+                            if dist <= reach + 0.18 && dir.dot(facing) >= 0.2 {
+                                self.damage_player_melee(
+                                    target_pid,
+                                    estats.melee_damage,
+                                    DamageKind::Physical,
+                                    pos,
+                                );
+                            }
+                        }
+                    } else if dist <= reach && self.enemies[i].attack_cd <= 0.0 {
+                        self.enemies[i].melee_windup = (dt / ENEMY_MELEE_WINDUP_SECS).min(0.99);
                     }
                 }
 
                 EnemyKind::DreadKnight => {
                     let steer = self.sample_flow_dir(pos, target_pos, false);
-                    let desired = steer * (estats.move_speed * speed_mult);
+                    let reach = self.enemies[i].radius + PLAYER_RADIUS + 0.45;
+                    let windup_slow = if self.enemies[i].melee_windup > 0.0 { 0.30 } else { 1.0 };
+                    let desired = steer * (estats.move_speed * speed_mult * windup_slow);
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(4.5, dt));
-                    if dist <= self.enemies[i].radius + PLAYER_RADIUS + 0.45 && self.enemies[i].attack_cd <= 0.0 {
-                        self.enemies[i].attack_cd = estats.attack_cd;
-                        self.damage_player(target_pid, estats.melee_damage, DamageKind::Physical, None, false);
+                    if self.enemies[i].melee_windup > 0.0 {
+                        self.enemies[i].melee_windup =
+                            (self.enemies[i].melee_windup + dt / ENEMY_MELEE_WINDUP_SECS).min(1.0);
+                        if self.enemies[i].melee_windup >= 1.0 {
+                            self.enemies[i].melee_windup = 0.0;
+                            self.enemies[i].attack_cd = estats.attack_cd;
+                            let facing = self.enemies[i].facing.normalize_or_zero();
+                            if dist <= reach + 0.22 && dir.dot(facing) >= 0.2 {
+                                self.damage_player_melee(
+                                    target_pid,
+                                    estats.melee_damage,
+                                    DamageKind::Physical,
+                                    pos,
+                                );
+                            }
+                        }
+                    } else if dist <= reach && self.enemies[i].attack_cd <= 0.0 {
+                        self.enemies[i].melee_windup = (dt / ENEMY_MELEE_WINDUP_SECS).min(0.99);
                     }
                 }
 
                 EnemyKind::FrostWraith => {
                     let steer = self.sample_flow_dir(pos, target_pos, true);
-                    let desired = steer * estats.move_speed;
+                    let reach = self.enemies[i].radius + PLAYER_RADIUS + 0.35;
+                    let windup_slow = if self.enemies[i].melee_windup > 0.0 { 0.35 } else { 1.0 };
+                    let desired = steer * (estats.move_speed * windup_slow);
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(5.5, dt));
-                    if dist <= self.enemies[i].radius + PLAYER_RADIUS + 0.35 && self.enemies[i].attack_cd <= 0.0 {
-                        self.enemies[i].attack_cd = estats.attack_cd;
-                        self.damage_player(target_pid, estats.melee_damage, DamageKind::Ice, None, false);
-                        if let Some(p) = self.players.iter_mut().find(|p| p.id == target_pid) {
-                            p.status_frozen = p.status_frozen.max(1.8);
+                    if self.enemies[i].melee_windup > 0.0 {
+                        self.enemies[i].melee_windup =
+                            (self.enemies[i].melee_windup + dt / ENEMY_MELEE_WINDUP_SECS).min(1.0);
+                        if self.enemies[i].melee_windup >= 1.0 {
+                            self.enemies[i].melee_windup = 0.0;
+                            self.enemies[i].attack_cd = estats.attack_cd;
+                            let facing = self.enemies[i].facing.normalize_or_zero();
+                            if dist <= reach + 0.18 && dir.dot(facing) >= 0.2 {
+                                if self.damage_player_melee(
+                                    target_pid,
+                                    estats.melee_damage,
+                                    DamageKind::Ice,
+                                    pos,
+                                ) {
+                                    if let Some(p) = self.players.iter_mut().find(|p| p.id == target_pid) {
+                                        p.status_frozen = p.status_frozen.max(1.8);
+                                    }
+                                }
+                            }
                         }
+                    } else if dist <= reach && self.enemies[i].attack_cd <= 0.0 {
+                        self.enemies[i].melee_windup = (dt / ENEMY_MELEE_WINDUP_SECS).min(0.99);
                     }
                 }
 
@@ -466,6 +522,7 @@ impl World {
                             power: 1,
                             owner: None,
                             from_enemy: true,
+                            brazier_boosted: false,
                         });
                     }
                 }

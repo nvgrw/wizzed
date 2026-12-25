@@ -40,6 +40,8 @@ pub struct FrameLists {
     // Persistent 3D animation state keyed by entity ID
     pub boulder_rot: HashMap<u32, Vec3>,
     pub player_yaw: HashMap<u32, f32>,
+    pub player_leg_yaw: HashMap<u32, f32>,
+    pub player_heal_fx: HashMap<u32, (f32, f32)>,
     pub enemy_yaw: HashMap<u32, f32>,
 }
 
@@ -73,6 +75,8 @@ impl FrameLists {
             tethers: Vec::with_capacity(8),
             boulder_rot: HashMap::with_capacity(32),
             player_yaw: HashMap::with_capacity(8),
+            player_leg_yaw: HashMap::with_capacity(8),
+            player_heal_fx: HashMap::with_capacity(8),
             enemy_yaw: HashMap::with_capacity(64),
         }
     }
@@ -1318,7 +1322,8 @@ impl FrameLists {
 
         let aim_len_sq = p.aim_x * p.aim_x + p.aim_y * p.aim_y;
         let vel_len_sq = p.vx * p.vx + p.vy * p.vy;
-        let target_yaw = if aim_len_sq > 0.02 {
+        let speed = vel_len_sq.sqrt();
+        let target_upper_yaw = if aim_len_sq > 0.02 {
             p.aim_x.atan2(p.aim_y)
         } else if vel_len_sq > 0.04 {
             p.vx.atan2(p.vy)
@@ -1328,15 +1333,58 @@ impl FrameLists {
             std::f32::consts::FRAC_PI_2
         };
         let yaw_alpha = 1.0 - (-20.0 * dt).exp();
-        let yaw = match self.player_yaw.get_mut(&p.id) {
+        let upper_yaw = match self.player_yaw.get_mut(&p.id) {
             Some(cur) => {
-                *cur = lerp_angle(*cur, target_yaw, yaw_alpha);
+                *cur = lerp_angle(*cur, target_upper_yaw, yaw_alpha);
                 *cur
             }
             None => {
-                self.player_yaw.insert(p.id, target_yaw);
-                target_yaw
+                self.player_yaw.insert(p.id, target_upper_yaw);
+                target_upper_yaw
             }
+        };
+
+        // Decoupled lower-body stride orientation (clamped ±100° from upper torso; backpedals cleanly!)
+        const MAX_TORSO_TWIST: f32 = 100.0_f32 * (std::f32::consts::PI / 180.0);
+        let (target_leg_yaw, stride_dir) = if p.alive && p.self_frozen <= 0.05 && speed > 0.35 {
+            let walk_yaw = p.vx.atan2(p.vy);
+            let raw_delta = angle_diff(upper_yaw, walk_yaw);
+            if raw_delta.abs() > MAX_TORSO_TWIST {
+                // Walking nearly opposite aim: pivot legs into aim hemisphere & backpedal!
+                let flipped_delta = angle_diff(upper_yaw, walk_yaw + std::f32::consts::PI)
+                    .clamp(-MAX_TORSO_TWIST, MAX_TORSO_TWIST);
+                (upper_yaw + flipped_delta, -1.0_f32)
+            } else {
+                (walk_yaw, 1.0_f32)
+            }
+        } else {
+            (upper_yaw, 1.0_f32)
+        };
+        let leg_alpha = 1.0 - (-16.0 * dt).exp();
+        let leg_yaw = match self.player_leg_yaw.get_mut(&p.id) {
+            Some(cur) => {
+                let next = lerp_angle(*cur, target_leg_yaw, leg_alpha);
+                let clamped =
+                    upper_yaw + angle_diff(upper_yaw, next).clamp(-MAX_TORSO_TWIST, MAX_TORSO_TWIST);
+                *cur = clamped;
+                clamped
+            }
+            None => {
+                self.player_leg_yaw.insert(p.id, target_leg_yaw);
+                target_leg_yaw
+            }
+        };
+
+        // Detect CastHeal cooldown jump for soft emerald healing pulse ring + HDR glow
+        let heal_pulse_timer = {
+            let entry = self.player_heal_fx.entry(p.id).or_insert((p.heal_cd, 0.0));
+            if p.heal_cd > entry.0 + 0.5 {
+                entry.1 = 0.65;
+            } else {
+                entry.1 = (entry.1 - dt.max(0.0)).max(0.0);
+            }
+            entry.0 = p.heal_cd;
+            entry.1
         };
 
         let (pri_u8, _) = p.robe.palette();
@@ -1356,10 +1404,17 @@ impl FrameLists {
         ];
         let detail_tint = [status_mul[0], status_mul[1], status_mul[2], 1.0];
         let hit_flash = p.hit_flash.clamp(0.0, 1.0);
+        let invuln_blink = if p.alive && p.invuln_timer > 0.01 {
+            0.5 + 0.5 * (t * 34.0 + p.id as f32).sin()
+        } else {
+            0.0
+        };
+        let effective_flash = hit_flash.max(invuln_blink * 0.68);
+        let invuln_emissive = invuln_blink * 0.42;
 
         let moving = p.alive && p.self_frozen <= 0.05 && vel_len_sq > 0.06;
         let stride_phase = t * 11.0 + p.id as f32 * 1.7;
-        let stride_s = if moving { stride_phase.sin() } else { 0.0 };
+        let stride_s = if moving { stride_phase.sin() * stride_dir } else { 0.0 };
         let stride_bob = if moving {
             (2.0 * stride_phase).sin().abs() * 0.042
         } else {
@@ -1372,16 +1427,16 @@ impl FrameLists {
         } else if p.channeling.is_some() {
             0.08
         } else if moving {
-            0.10
+            0.10 * stride_dir
         } else {
             0.0
         };
         let base_y = if !p.alive { 0.16 } else { stride_bob };
 
-        let fwd_x = yaw.sin();
-        let fwd_z = yaw.cos();
-        let left_x = yaw.cos();
-        let left_z = -yaw.sin();
+        let leg_fwd_x = leg_yaw.sin();
+        let leg_fwd_z = leg_yaw.cos();
+        let leg_left_x = leg_yaw.cos();
+        let leg_left_z = -leg_yaw.sin();
 
         self.bb_blend.push(make_shadow(
             p.x,
@@ -1390,6 +1445,56 @@ impl FrameLists {
             if p.alive { 0.62 } else { 0.85 },
             0.88,
         ));
+
+        // Crisp post-hit invulnerability protective shimmer ring
+        if invuln_blink > 0.01 {
+            self.bb_blend.push(make_flat_xz(
+                p.x,
+                0.044,
+                p.y,
+                1.24 + 0.14 * invuln_blink,
+                1.24 + 0.14 * invuln_blink,
+                -t * 5.0,
+                SpriteId::RingCircle,
+                [0.86, 0.96, 1.0, 0.58 * invuln_blink],
+                true,
+            ));
+        }
+
+        // Brief soft emerald healing pulse ring + HDR glow around the wizard on Mend
+        if heal_pulse_timer > 0.001 {
+            let hfrac = (heal_pulse_timer / 0.65).clamp(0.0, 1.0);
+            let expand = 1.0 - hfrac;
+            let ring_d = 1.15 + expand * 2.35;
+            self.bb_blend.push(make_flat_xz(
+                p.x,
+                0.046,
+                p.y,
+                ring_d,
+                ring_d,
+                t * 2.6,
+                SpriteId::RingCircle,
+                [0.24, 1.0, 0.58, 0.88 * hfrac],
+                true,
+            ));
+            self.glow_insts.push(make_glow_halo(
+                p.x,
+                0.78 + expand * 0.35,
+                p.y,
+                2.15 + expand * 0.9,
+                [0.24, 1.0, 0.58, 0.60 * hfrac],
+                0.78,
+                0.42,
+            ));
+            self.glow_insts.push(make_glow_pool(
+                p.x,
+                0.042,
+                p.y,
+                2.8 + expand * 1.4,
+                [0.22, 1.0, 0.54, 0.36 * hfrac],
+                0.65,
+            ));
+        }
 
         if let Some(ward_el) = p.ward_element {
             let [wr, wg, wb] = ward_el.rgb();
@@ -1423,32 +1528,32 @@ impl FrameLists {
 
         self.char_insts[CharModel::WizardRobe as usize].push(PropInstance {
             pos_scale: [p.x, base_y, p.y, wiz_scale],
-            rot_emissive: [pitch_x, yaw, 0.0, 0.0],
+            rot_emissive: [pitch_x, upper_yaw, 0.0, invuln_emissive],
             tint: robe_tint,
-            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+            scale_xyz: [1.0, 1.0, 1.0, effective_flash],
         });
         self.char_insts[CharModel::WizardDetails as usize].push(PropInstance {
             pos_scale: [p.x, base_y, p.y, wiz_scale],
-            rot_emissive: [pitch_x, yaw, 0.0, 0.0],
+            rot_emissive: [pitch_x, upper_yaw, 0.0, invuln_emissive],
             tint: detail_tint,
-            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+            scale_xyz: [1.0, 1.0, 1.0, effective_flash],
         });
         self.char_insts[hat_model as usize].push(PropInstance {
             pos_scale: [p.x, base_y, p.y, wiz_scale],
-            rot_emissive: [pitch_x, yaw, 0.0, hat_emissive],
+            rot_emissive: [pitch_x, upper_yaw, 0.0, (hat_emissive + invuln_emissive).min(1.0)],
             tint: if hat_uses_robe { robe_tint } else { detail_tint },
-            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+            scale_xyz: [1.0, 1.0, 1.0, effective_flash],
         });
 
-        // Articulated Left & Right 3D Boots striding cleanly beneath the cloak!
+        // Articulated Left & Right 3D Boots striding along `leg_yaw` (decoupled from upper aim!)
         if p.alive {
             let side_off = 0.13 * wiz_scale;
             let stride_len = 0.19 * wiz_scale;
             let idle_fwd = 0.04 * wiz_scale;
             for &(side_sign, s_val) in &[(1.0_f32, stride_s), (-1.0_f32, -stride_s)] {
                 let fwd_disp = if moving { stride_len * s_val } else { idle_fwd };
-                let bx = p.x + left_x * (side_sign * side_off) + fwd_x * fwd_disp;
-                let bz = p.y + left_z * (side_sign * side_off) + fwd_z * fwd_disp;
+                let bx = p.x + leg_left_x * (side_sign * side_off) + leg_fwd_x * fwd_disp;
+                let bz = p.y + leg_left_z * (side_sign * side_off) + leg_fwd_z * fwd_disp;
                 let by = if moving {
                     0.095 * s_val.max(0.0) + 0.045 * (-s_val).max(0.0)
                 } else {
@@ -1457,14 +1562,14 @@ impl FrameLists {
                 let bpitch = if moving { -0.36 * s_val } else { 0.0 };
                 self.char_insts[CharModel::WizardBoot as usize].push(PropInstance {
                     pos_scale: [bx, by, bz, wiz_scale],
-                    rot_emissive: [bpitch, yaw, 0.0, 0.0],
+                    rot_emissive: [bpitch, leg_yaw, 0.0, invuln_emissive],
                     tint: detail_tint,
-                    scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+                    scale_xyz: [1.0, 1.0, 1.0, effective_flash],
                 });
             }
         }
 
-        // Articulated Counter-Swinging 3D Oak Staff pivoted at the wizard's right hand (`-0.31, 0.50, 0.22`)!
+        // Articulated Counter-Swinging 3D Oak Staff pivoted at the wizard's right hand (`-0.31, 0.50, 0.22`) along `upper_yaw`!
         let staff_pitch = if !p.alive {
             std::f32::consts::FRAC_PI_2
         } else if p.channeling.is_some() {
@@ -1474,7 +1579,7 @@ impl FrameLists {
         } else {
             0.08
         };
-        let (hx_off, hz_off) = rotate_xz_yaw(-0.31 * wiz_scale, 0.22 * wiz_scale, yaw);
+        let (hx_off, hz_off) = rotate_xz_yaw(-0.31 * wiz_scale, 0.22 * wiz_scale, upper_yaw);
         let hand_x = p.x + hx_off;
         let hand_y = if !p.alive {
             0.14
@@ -1484,15 +1589,15 @@ impl FrameLists {
         let hand_z = p.y + hz_off;
         self.char_insts[CharModel::WizardStaff as usize].push(PropInstance {
             pos_scale: [hand_x, hand_y, hand_z, wiz_scale],
-            rot_emissive: [staff_pitch, yaw, 0.0, 0.0],
+            rot_emissive: [staff_pitch, upper_yaw, 0.0, invuln_emissive],
             tint: detail_tint,
-            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+            scale_xyz: [1.0, 1.0, 1.0, effective_flash],
         });
 
         if p.self_frozen > 0.05 {
             self.ice_cube_insts.push(PropInstance {
                 pos_scale: [p.x, 0.0, p.y, 1.04],
-                rot_emissive: [0.0, yaw, 0.0, 0.45],
+                rot_emissive: [0.0, upper_yaw, 0.0, 0.45],
                 tint: [0.74, 0.96, 1.0, 0.56],
                 scale_xyz: [1.0, 1.15, 1.0, 0.0],
             });
@@ -1501,7 +1606,7 @@ impl FrameLists {
             let tip_lz = 0.12 * wiz_scale;
             let tip_y1 = tip_ly * staff_pitch.cos() - tip_lz * staff_pitch.sin();
             let tip_z1 = tip_ly * staff_pitch.sin() + tip_lz * staff_pitch.cos();
-            let (tx_off, tz_off) = rotate_xz_yaw(0.0, tip_z1, yaw);
+            let (tx_off, tz_off) = rotate_xz_yaw(0.0, tip_z1, upper_yaw);
             let staff_x = hand_x + tx_off;
             let staff_y = hand_y + tip_y1;
             let staff_z = hand_z + tz_off;
@@ -1787,18 +1892,63 @@ impl FrameLists {
             tint = [0.76, 0.88, 1.0, 1.0];
         }
 
-        let extra_emissive = match e.kind {
+        let mut extra_emissive = match e.kind {
             EnemyKind::FrostWraith => 0.16,
             EnemyKind::FriendlySkull => 0.22,
             EnemyKind::ReliquaryLich => 0.10,
             _ => 0.0,
         };
 
+        // Crisp unmistakable telegraphed melee windup (0.0 -> 1.0): anticipation rear-up, swell & pulsing amber-crimson glow!
+        let windup = e.melee_windup.clamp(0.0, 1.0);
+        let mut final_y_lift = y_lift;
+        let mut final_pitch = pitch_x;
+        let mut body_scale_xyz = [1.0_f32, 1.0, 1.0, hit_flash];
+        if windup > 0.01 {
+            let wpulse = 0.72 + 0.28 * (t * 28.0 + phase_seed).sin();
+            let blend = (windup * 0.78 * wpulse).clamp(0.0, 0.88);
+            tint[0] = tint[0] + (1.0 - tint[0]) * blend;
+            tint[1] = tint[1] + (0.28 - tint[1]) * blend;
+            tint[2] = tint[2] + (0.10 - tint[2]) * blend;
+            extra_emissive = (extra_emissive + 0.68 * windup * wpulse).min(0.98);
+            // Slight rear-back + height lift + scale swell peaking right before strike
+            final_y_lift += 0.09 * windup;
+            final_pitch += -0.26 * windup;
+            let swell = 1.0 + 0.14 * windup;
+            body_scale_xyz[0] = swell;
+            body_scale_xyz[1] = 1.0 + 0.12 * windup;
+            body_scale_xyz[2] = swell;
+
+            let strike_fx = e.x + yaw.sin() * (0.42 * scale);
+            let strike_fz = e.y + yaw.cos() * (0.42 * scale);
+            let tele_d = scale * (1.18 + 0.36 * windup);
+            self.bb_blend.push(make_flat_xz(
+                strike_fx,
+                0.044,
+                strike_fz,
+                tele_d,
+                tele_d,
+                t * 4.5,
+                SpriteId::RingCircle,
+                [1.0, 0.28, 0.12, (0.38 + 0.56 * windup) * wpulse],
+                true,
+            ));
+            self.glow_insts.push(make_glow_halo(
+                strike_fx,
+                final_y_lift + 0.85 * scale,
+                strike_fz,
+                1.45 * scale * (0.7 + 0.5 * windup),
+                [1.0, 0.34, 0.12, 0.54 * windup * wpulse],
+                0.82,
+                0.35,
+            ));
+        }
+
         self.char_insts[model as usize].push(PropInstance {
-            pos_scale: [e.x, y_lift, e.y, scale],
-            rot_emissive: [pitch_x, yaw, 0.0, extra_emissive],
+            pos_scale: [e.x, final_y_lift, e.y, scale],
+            rot_emissive: [final_pitch, yaw, 0.0, extra_emissive],
             tint,
-            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+            scale_xyz: body_scale_xyz,
         });
 
         // Articulated hip-pivoted 3D striding legs for walking mobs (Skeleton, OilGoblin, DreadKnight)!
@@ -1821,8 +1971,8 @@ impl FrameLists {
                 let lx = e.x + left_x * (side_sign * hip_sep * scale);
                 let lz = e.y + left_z * (side_sign * hip_sep * scale);
                 self.char_insts[CharModel::MobLeg as usize].push(PropInstance {
-                    pos_scale: [lx, y_lift + hip_y * scale, lz, scale],
-                    rot_emissive: [swing, yaw, 0.0, 0.0],
+                    pos_scale: [lx, final_y_lift + hip_y * scale, lz, scale],
+                    rot_emissive: [swing, yaw, 0.0, extra_emissive * 0.5],
                     tint: leg_tint,
                     scale_xyz: [leg_scale_xz, leg_scale_y, leg_scale_xz, hit_flash],
                 });
@@ -2157,14 +2307,20 @@ pub fn make_glow_torch(x: f32, y: f32, z: f32, size: f32, color_alpha: [f32; 4])
     }
 }
 
-/// Shortest-arc angular interpolation for silky 360-degree 3D character/mob turning.
+/// Shortest signed angular delta `(to - from)` in `(-PI, PI]`.
 #[inline]
-fn lerp_angle(cur: f32, target: f32, alpha: f32) -> f32 {
-    let mut diff = (target - cur).rem_euclid(std::f32::consts::TAU);
+fn angle_diff(from: f32, to: f32) -> f32 {
+    let mut diff = (to - from).rem_euclid(std::f32::consts::TAU);
     if diff > std::f32::consts::PI {
         diff -= std::f32::consts::TAU;
     }
-    cur + diff * alpha
+    diff
+}
+
+/// Shortest-arc angular interpolation for silky 360-degree 3D character/mob turning.
+#[inline]
+fn lerp_angle(cur: f32, target: f32, alpha: f32) -> f32 {
+    cur + angle_diff(cur, target) * alpha
 }
 
 /// Rotate local `(lx, lz)` around `+Y` by `yaw` matching `world.wgsl::rotate_euler_yxz`.

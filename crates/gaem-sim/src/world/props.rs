@@ -11,7 +11,8 @@ use super::physics::{dist_sq_point_to_segment, exp_lerp_factor};
 use super::tables::{
     MAGMA_MINE_BLAST_DAMAGE, MAGMA_MINE_BLAST_RADIUS, MAGMA_MINE_TRIGGER_RANGE,
     MOLTEN_BELL_BLAST_DAMAGE, MOLTEN_BELL_PULSE_DAMAGE, OIL_CASK_BLAST_DAMAGE,
-    OIL_CASK_BLAST_RADIUS, TESLA_TURRET_BASE_DAMAGE, TESLA_TURRET_PULSE_SECS, TESLA_TURRET_RANGE,
+    OIL_CASK_BLAST_RADIUS, OIL_CASK_FUSE_SECS, OIL_CASK_OIL_ZONE_RADIUS,
+    TESLA_TURRET_BASE_DAMAGE, TESLA_TURRET_PULSE_SECS, TESLA_TURRET_RANGE,
 };
 use super::{DamageKind, Projectile, World, PRISM_RESPAWN_SECS};
 
@@ -22,7 +23,7 @@ impl World {
     pub(super) fn step_props(&mut self, dt: f32) {
         let prop_count = self.props.len();
         let mut molten_detonations = Vec::new();
-        let mut cask_detonations = Vec::new();
+        let mut cask_detonations: Vec<(usize, Option<PlayerId>)> = Vec::new();
         let mut mine_detonations: Vec<(usize, Option<PlayerId>)> = Vec::new();
         let mut prism_shatters: Vec<(usize, bool, Option<PlayerId>)> = Vec::new();
         let mut bones_to_cremate: Vec<(usize, Option<PlayerId>)> = Vec::new();
@@ -161,16 +162,27 @@ impl World {
                                     .and_then(|oid| self.players.iter().find(|p| p.id == oid))
                                     .map(|p| if p.has_relic(RelicKind::StaticChain) { 2 } else { 0 })
                                     .unwrap_or(0);
+                                if extra > 0 {
+                                    self.spawn_floating_text(tpos, "CHAIN!", [120, 225, 255], 0.95);
+                                }
                                 self.chain_shock_from(eidx, dmg * 0.65, 2 + extra, 4.5, owner, false);
                             }
                         }
                     }
                 }
                 PropKind::OilCask => {
-                    let pos = self.props[i].pos;
-                    if self.map.overlay(pos.x.floor() as i32, pos.y.floor() as i32) == TileOverlayKind::Fire {
-                        cask_detonations.push(i);
-                        continue;
+                    if let Some(fuse) = &mut self.props[i].fuse_timer {
+                        *fuse -= dt;
+                        if *fuse <= 0.0 {
+                            self.props[i].fuse_timer = None;
+                            cask_detonations.push((i, self.props[i].last_shover));
+                            continue;
+                        }
+                    } else {
+                        let pos = self.props[i].pos;
+                        if self.map.overlay(pos.x.floor() as i32, pos.y.floor() as i32) == TileOverlayKind::Fire {
+                            self.props[i].fuse_timer = Some(OIL_CASK_FUSE_SECS);
+                        }
                     }
                 }
                 PropKind::BonePile => {
@@ -243,7 +255,7 @@ impl World {
                     self.props[i].vel = new_vel;
 
                     // Boulder interactions while moving fast (swept segment checks for 20Hz parity!)
-                    if kind == PropKind::StoneBoulder && speed > 3.0 {
+                    if kind == PropKind::StoneBoulder && speed > 2.2 {
                         let bpos = self.props[i].pos;
                         let shover = self.props[i].last_shover;
 
@@ -271,7 +283,7 @@ impl World {
                                         prism_shatters.push((j, false, shover));
                                     }
                                     PropKind::OilCask if speed > 4.2 => {
-                                        cask_detonations.push(j);
+                                        cask_detonations.push((j, shover));
                                     }
                                     PropKind::StoneBoulder
                                     | PropKind::MagmaMine
@@ -288,7 +300,7 @@ impl World {
                             }
                         }
 
-                        // Crush enemies (ignores DreadKnight armor & breaks Reliquary Lich ward!)
+                        // Crush enemies: velocity-squared impact damage + 0.85s stun + DreadKnight armor break!
                         let mut crushes = Vec::new();
                         for (eidx, e) in self.enemies.iter().enumerate() {
                             if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
@@ -304,10 +316,15 @@ impl World {
                         }
                         for (eidx, eid, epos) in crushes {
                             self.props[i].crush_hit_cds.push((eid, 0.4));
-                            let dmg = 45.0 + speed * 4.5;
+                            let dmg = (speed * speed * 4.5).clamp(30.0, 80.0);
                             self.enemies[eidx].vel += dir * (speed * 0.9);
                             self.enemies[eidx].knockback_timer =
-                                self.enemies[eidx].knockback_timer.max(0.75);
+                                self.enemies[eidx].knockback_timer.max(0.85);
+                            self.enemies[eidx].melee_windup = 0.0;
+                            if self.enemies[eidx].kind == EnemyKind::DreadKnight {
+                                self.enemies[eidx].armor_broken_timer =
+                                    self.enemies[eidx].armor_broken_timer.max(3.0);
+                            }
                             if shover.is_some() {
                                 self.enemies[eidx].last_attacker = shover;
                             }
@@ -318,18 +335,19 @@ impl World {
                                     kind: DamageKind::Physical,
                                     source_pos: pos,
                                     attacker: shover,
-                                    ignores_armor: true, // ignores DreadKnight armor
+                                    ignores_armor: true, // shatters DreadKnight armor!
                                     breaks_boss_ward: true, // breaks Reliquary Lich ward!
                                     heavy: true,
                                     is_dot: false,
                                 },
                             );
+                            self.spawn_floating_text(epos, "CRUSHED!", [255, 210, 96], 1.25);
                             self.pending_events.push(SimEvent::BoulderCrush {
                                 x: epos.x,
                                 y: epos.y,
                             });
-                            self.hitstop_secs = self.hitstop_secs.max(0.045);
-                            self.shake_intensity = self.shake_intensity.max(0.55);
+                            self.hitstop_secs = self.hitstop_secs.max(0.05);
+                            self.shake_intensity = self.shake_intensity.max(0.6);
                         }
                     }
                 } else {
@@ -458,8 +476,8 @@ impl World {
         for idx in molten_detonations {
             self.detonate_molten_bell(idx);
         }
-        for idx in cask_detonations {
-            self.detonate_oil_cask(idx, None);
+        for (idx, owner) in cask_detonations {
+            self.detonate_oil_cask(idx, owner);
         }
         for (idx, owner) in mine_detonations {
             self.detonate_magma_mine(idx, owner);
@@ -556,6 +574,27 @@ impl World {
         self.shake_intensity = self.shake_intensity.max(0.85);
     }
 
+    pub(super) fn ignite_oil_cask(
+        &mut self,
+        prop_idx: usize,
+        attacker: Option<PlayerId>,
+        staggered: bool,
+    ) {
+        if !self.props[prop_idx].active || self.props[prop_idx].kind != PropKind::OilCask {
+            return;
+        }
+        if !staggered {
+            self.detonate_oil_cask(prop_idx, attacker);
+            return;
+        }
+        if self.props[prop_idx].fuse_timer.is_none() {
+            self.props[prop_idx].fuse_timer = Some(OIL_CASK_FUSE_SECS);
+            if attacker.is_some() {
+                self.props[prop_idx].last_shover = attacker;
+            }
+        }
+    }
+
     pub(super) fn detonate_oil_cask(&mut self, prop_idx: usize, attacker: Option<PlayerId>) {
         if !self.props[prop_idx].active {
             return;
@@ -573,7 +612,9 @@ impl World {
             ignores_armor: true,
             breaks_boss_ward: true,
         });
-        self.paint_overlay_circle(pos, radius * 0.85, TileOverlayKind::Fire, 6.5, attacker);
+        // Paint generous sticky burning oil zone (2.6t oil + inner 2.0t fire)
+        self.paint_overlay_circle(pos, OIL_CASK_OIL_ZONE_RADIUS, TileOverlayKind::Oil, 14.0, attacker);
+        self.paint_overlay_circle(pos, 2.0, TileOverlayKind::Fire, 7.0, attacker);
         self.break_cracked_walls_in_radius(pos, radius);
         self.pending_events.push(SimEvent::Explosion {
             x: pos.x,
@@ -581,7 +622,8 @@ impl World {
             radius,
             element: Element::Fire,
         });
-        self.shake_intensity = self.shake_intensity.max(0.65);
+        self.spawn_floating_text(pos, "BARREL BLAST!", [255, 145, 50], 1.3);
+        self.shake_intensity = self.shake_intensity.max(0.7);
     }
 
     pub(super) fn detonate_magma_mine(&mut self, prop_idx: usize, attacker: Option<PlayerId>) {
@@ -635,6 +677,7 @@ impl World {
                 power: 2,
                 owner,
                 from_enemy: false,
+                brazier_boosted: false,
             });
         }
         self.paint_overlay_circle(pos, 1.5, TileOverlayKind::GlassShards, 18.0, owner);
@@ -670,6 +713,7 @@ impl World {
                 power: 2,
                 owner,
                 from_enemy: false,
+                brazier_boosted: false,
             });
         }
         self.pending_events.push(SimEvent::Explosion {
@@ -766,6 +810,7 @@ impl World {
                 self.current_floor,
                 1,
             ));
+            self.spawn_floating_text(pos, "SKULL!", [255, 165, 80], 1.0);
         }
     }
 

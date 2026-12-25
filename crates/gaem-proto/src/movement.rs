@@ -7,7 +7,7 @@
 use crate::{PropKind, TileKind, TileMapSnapshot, TileOverlayKind};
 
 pub const PLAYER_RADIUS: f32 = 0.36;
-pub const PLAYER_MAX_SPEED: f32 = 5.4;
+pub const PLAYER_MAX_SPEED: f32 = 5.8;
 pub const PLAYER_ACCEL: f32 = 18.0;
 pub const PLAYER_ACCEL_ICE: f32 = 4.2;
 
@@ -560,5 +560,45 @@ mod tests {
         let p20 = simulate_1s(&stone_map, start, &walk_right, 20, &props);
         let dist = ((p20.x - 4.0).powi(2) + (p20.y - 2.5).powi(2)).sqrt();
         assert!(dist >= PLAYER_RADIUS + 0.52 - 1e-3);
+
+        // 5. Speed-boosted (Haste/Blink) walk parity across 120Hz / 60Hz / 20Hz
+        let boost_params = PlayerMotionParams {
+            move_x: 1.0,
+            move_y: 0.0,
+            speed_boost: true,
+            ..Default::default()
+        };
+        let b120 = simulate_1s(&stone_map, start, &boost_params, 120, &[]);
+        let b60 = simulate_1s(&stone_map, start, &boost_params, 60, &[]);
+        let b20 = simulate_1s(&stone_map, start, &boost_params, 20, &[]);
+        assert!((b120.x - b60.x).abs() < 0.015 && (b60.x - b20.x).abs() < 0.015);
+        assert!(b20.x > s20.x + 1.5, "speed_boost must travel significantly farther than base walk");
+
+        // 6. Self-frozen ice bowling parity across 120Hz / 60Hz / 20Hz
+        let bowl_start = PlayerMotionState {
+            x: 2.0,
+            y: 5.0,
+            vx: 9.0,
+            vy: 0.0,
+        };
+        let bowl_params = PlayerMotionParams {
+            move_x: 0.0,
+            move_y: 0.4,
+            self_frozen: true,
+            has_frost_skates: true,
+            ..Default::default()
+        };
+        let f120 = simulate_1s(&ice_map, bowl_start, &bowl_params, 120, &[]);
+        let f60 = simulate_1s(&ice_map, bowl_start, &bowl_params, 60, &[]);
+        let f20 = simulate_1s(&ice_map, bowl_start, &bowl_params, 20, &[]);
+        assert!(
+            (f120.x - f60.x).abs() < 0.02 && (f120.y - f60.y).abs() < 0.02,
+            "120Hz vs 60Hz self_frozen mismatch: {f120:?} vs {f60:?}"
+        );
+        assert!(
+            (f60.x - f20.x).abs() < 0.02 && (f60.y - f20.y).abs() < 0.02,
+            "60Hz vs 20Hz self_frozen mismatch: {f60:?} vs {f20:?}"
+        );
+        assert!(f20.vx > 6.5, "ice bowling with skates should retain high slide velocity");
     }
 }

@@ -21,9 +21,12 @@ const MAX_INTERP_FRAMES: usize = 6;
 const MAX_PENDING_INPUTS: usize = 64;
 const SNAP_TELEPORT_DIST: f32 = 2.4; // Hard-snap on Blink / room pull / respawn / hub return
 const SNAP_TELEPORT_DIST_SQ: f32 = SNAP_TELEPORT_DIST * SNAP_TELEPORT_DIST;
+const SERVER_JUMP_SNAP_DIST_SQ: f32 = 1.8 * 1.8; // Immediate per-tick Blink/teleport snap
 const REMOTE_TELEPORT_DIST_SQ: f32 = 16.0;
-const WALK_RECONCILE_DEADBAND: f32 = 0.95;
+const WALK_RECONCILE_DEADBAND: f32 = 0.25;
 const STOP_SETTLE_DELAY_SECS: f32 = 0.12;
+const AIM_ACTIVE_DURATION_SECS: f32 = 0.65;
+const AUTO_FACE_SMOOTH_RATE: f32 = 14.0;
 const BEAM_AIM_SMOOTH_RATE: f32 = 35.0;
 const BEAM_SERVER_HIT_COS_TOL: f32 = 0.9703; // cos(14 deg)
 
@@ -78,6 +81,9 @@ struct HudLocalDigest {
     status_wet: bool,
     status_burn: bool,
     second_wind_ready: bool,
+    heal_cd_tenths: i32,
+    heal_max_cd_tenths: i32,
+    heal_on_cd: bool,
     relics: Vec<RelicKind>,
     queue: Vec<Element>,
 }
@@ -124,6 +130,8 @@ struct HudLocalPayload<'a> {
     status_wet: f32,
     status_burn: f32,
     second_wind_ready: bool,
+    heal_cd: f32,
+    heal_max_cd: f32,
     relics: &'a [RelicKind],
     queue: &'a [Element],
 }
@@ -155,6 +163,9 @@ struct HudPayload<'a> {
     summon_progress: f32,
     players_on_summon: u8,
     player_count: usize,
+    heal_cd: f32,
+    heal_max_cd: f32,
+    relics: &'a [RelicKind],
     local: Option<HudLocalPayload<'a>>,
     players: Vec<HudPartyPayload<'a>>,
     boss: Option<HudBossPayload>,
@@ -202,7 +213,7 @@ pub struct GaemWebClient {
     pending_audio_cmds: Vec<i32>,
     last_bgm_cmd: Option<(u32, u32)>,
     last_beam_cmd: Option<(bool, u32, i32)>,
-    solid_prop_circles: Vec<(f32, f32, f32)>,
+    auth_solid_props: Vec<(f32, f32, f32)>,
     cached_tiles: Vec<TileKind>,
     latest_snap: Option<WorldSnapshot>,
     local_player_id: Option<PlayerId>,
@@ -210,6 +221,9 @@ pub struct GaemWebClient {
     local_move_y: f32,
     local_aim_x: f32,
     local_aim_y: f32,
+    prev_explicit_aim: (f32, f32),
+    explicit_aim_initialized: bool,
+    aim_active_timer: f32,
     local_beam_aim: (f32, f32),
     beam_aim_active: bool,
     server_beams_raw: Vec<(f32, f32, f32, f32)>,
@@ -222,6 +236,7 @@ pub struct GaemWebClient {
     pred_y: f32,
     pred_vx: f32,
     pred_vy: f32,
+    prev_server_local_pos: Option<(f32, f32)>,
     target_server_x: f32,
     target_server_y: f32,
     target_server_vx: f32,
@@ -234,6 +249,7 @@ pub struct GaemWebClient {
     latest_server_time: f32,
     interp_frames: VecDeque<EntityPoseFrame>,
     last_hud_digest: Option<HudDigest>,
+    last_hud_json: String,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -261,7 +277,7 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         pending_audio_cmds: Vec::with_capacity(64),
         last_bgm_cmd: None,
         last_beam_cmd: None,
-        solid_prop_circles: Vec::with_capacity(32),
+        auth_solid_props: Vec::with_capacity(32),
         cached_tiles: Vec::new(),
         latest_snap: None,
         local_player_id: None,
@@ -269,6 +285,9 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         local_move_y: 0.0,
         local_aim_x: 1.0,
         local_aim_y: 0.0,
+        prev_explicit_aim: (1.0, 0.0),
+        explicit_aim_initialized: false,
+        aim_active_timer: 0.0,
         local_beam_aim: (1.0, 0.0),
         beam_aim_active: false,
         server_beams_raw: Vec::new(),
@@ -281,6 +300,7 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         pred_y: 0.0,
         pred_vx: 0.0,
         pred_vy: 0.0,
+        prev_server_local_pos: None,
         target_server_x: 0.0,
         target_server_y: 0.0,
         target_server_vx: 0.0,
@@ -293,6 +313,7 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         latest_server_time: 0.0,
         interp_frames: VecDeque::with_capacity(MAX_INTERP_FRAMES),
         last_hud_digest: None,
+        last_hud_json: String::new(),
     }
 }
 
@@ -390,10 +411,37 @@ impl GaemWebClient {
     pub fn set_local_motion(&mut self, move_x: f32, move_y: f32, aim_x: f32, aim_y: f32) {
         self.local_move_x = move_x;
         self.local_move_y = move_y;
-        if aim_x.abs() > 1e-4 || aim_y.abs() > 1e-4 {
-            self.local_aim_x = aim_x;
-            self.local_aim_y = aim_y;
+        let aim_len = (aim_x * aim_x + aim_y * aim_y).sqrt();
+        if aim_len > 1e-4 {
+            let nx = aim_x / aim_len;
+            let ny = aim_y / aim_len;
+            if !self.explicit_aim_initialized {
+                self.prev_explicit_aim = (nx, ny);
+                self.explicit_aim_initialized = true;
+                self.local_aim_x = nx;
+                self.local_aim_y = ny;
+            } else {
+                let dx = nx - self.prev_explicit_aim.0;
+                let dy = ny - self.prev_explicit_aim.1;
+                if dx * dx + dy * dy > 0.015 * 0.015 {
+                    self.prev_explicit_aim = (nx, ny);
+                    self.local_aim_x = nx;
+                    self.local_aim_y = ny;
+                    self.aim_active_timer = AIM_ACTIVE_DURATION_SECS;
+                }
+            }
         }
+    }
+
+    /// 1-tap `HEAL` client bridge hook (paired with `InputAction::CastHeal` sent over WS).
+    pub fn cast_heal(&mut self) {
+        // Authoritative heal is dispatched via `InputAction::CastHeal` from `web/main.js`.
+        // Keeping this hook clean ensures zero aim-override jitter while walking & healing.
+    }
+
+    /// Returns the most recently serialized HUD JSON payload (or `""` before the first snapshot).
+    pub fn hud_state_json(&self) -> String {
+        self.last_hud_json.clone()
     }
 
     /// Sequenced input hook called by `web/main.js` when sending an `Input` packet;
@@ -487,19 +535,24 @@ impl GaemWebClient {
                 account,
                 friendly_fire,
             } => {
-                if protocol_version != 0 && protocol_version != PROTOCOL_VERSION {
+                if protocol_version != PROTOCOL_VERSION {
                     self.reload_needed = true;
                 }
                 self.local_player_id = Some(player_id);
                 self.pred_initialized = false;
                 self.pred_vx = 0.0;
                 self.pred_vy = 0.0;
+                self.prev_server_local_pos = None;
+                self.aim_active_timer = 0.0;
+                self.explicit_aim_initialized = false;
+                self.auth_solid_props.clear();
                 self.sent_inputs.clear();
                 self.server_clock_initialized = false;
                 self.interp_frames.clear();
                 self.server_beams_raw.clear();
                 self.beam_aim_active = false;
                 self.last_hud_digest = None;
+                self.last_hud_json.clear();
                 self.last_bgm_cmd = None;
                 self.last_beam_cmd = None;
                 let out = serde_json::json!({
@@ -615,6 +668,15 @@ impl GaemWebClient {
         self.server_beams_raw.clear();
         self.server_beams_raw
             .extend(snap.beams.iter().map(|b| (b.x1, b.y1, b.x2, b.y2)));
+
+        // Cache latest raw authoritative solid prop circles BEFORE entity interpolation rewrites `snap.props`.
+        self.auth_solid_props.clear();
+        self.auth_solid_props.extend(
+            snap.props
+                .iter()
+                .filter(|pr| pr.active && is_solid_prop(pr.kind))
+                .map(|pr| (pr.x, pr.y, pr.radius)),
+        );
 
         let active_room = snap
             .map
@@ -746,13 +808,23 @@ impl GaemWebClient {
                     self.rtt_est = self.rtt_est * 0.85 + measured * 0.15;
                 }
 
+                let server_jumped = self
+                    .prev_server_local_pos
+                    .map(|(px, py)| {
+                        let jx = p.x - px;
+                        let jy = p.y - py;
+                        jx * jx + jy * jy > SERVER_JUMP_SNAP_DIST_SQ
+                    })
+                    .unwrap_or(false);
+                self.prev_server_local_pos = Some((p.x, p.y));
+
                 self.target_server_x = p.x;
                 self.target_server_y = p.y;
                 self.target_server_vx = p.vx;
                 self.target_server_vy = p.vy;
                 self.server_snapshot_age = 0.0;
 
-                if !self.pred_initialized {
+                if !self.pred_initialized || server_jumped {
                     self.pred_x = p.x;
                     self.pred_y = p.y;
                     self.pred_vx = p.vx;
@@ -849,6 +921,9 @@ impl GaemWebClient {
                 status_wet: p.status_wet > 0.0,
                 status_burn: p.status_burn > 0.0,
                 second_wind_ready: p.second_wind_ready,
+                heal_cd_tenths: (p.heal_cd.max(0.0) * 10.0).round() as i32,
+                heal_max_cd_tenths: (p.heal_max_cd.max(0.0) * 10.0).round() as i32,
+                heal_on_cd: p.heal_cd > 0.05,
                 relics: p.relics.clone(),
                 queue: p.queue.clone(),
             }),
@@ -877,6 +952,12 @@ impl GaemWebClient {
         }
         self.last_hud_digest = Some(digest);
 
+        let top_heal_cd = local_player.map(|p| p.heal_cd).unwrap_or(0.0);
+        let top_heal_max_cd = local_player.map(|p| p.heal_max_cd).unwrap_or(4.5);
+        let top_relics: &[RelicKind] = local_player
+            .map(|p| p.relics.as_slice())
+            .unwrap_or(&[]);
+
         let payload = HudPayload {
             kind: "hud",
             friendly_fire: snap.friendly_fire,
@@ -885,6 +966,9 @@ impl GaemWebClient {
             summon_progress: snap.summon_progress,
             players_on_summon: snap.players_on_summon,
             player_count: snap.players.len(),
+            heal_cd: top_heal_cd,
+            heal_max_cd: top_heal_max_cd,
+            relics: top_relics,
             local: local_player.map(|p| HudLocalPayload {
                 hp: p.hp,
                 max_hp: p.max_hp,
@@ -895,6 +979,8 @@ impl GaemWebClient {
                 status_wet: p.status_wet,
                 status_burn: p.status_burn,
                 second_wind_ready: p.second_wind_ready,
+                heal_cd: p.heal_cd,
+                heal_max_cd: p.heal_max_cd,
                 relics: &p.relics,
                 queue: &p.queue,
             }),
@@ -918,7 +1004,9 @@ impl GaemWebClient {
             }),
         };
 
-        serde_json::to_string(&payload).unwrap_or_default()
+        let json = serde_json::to_string(&payload).unwrap_or_default();
+        self.last_hud_json = json.clone();
+        json
     }
 
     /// Advance velocity-matched local client-side prediction, phase-locked remote
@@ -952,133 +1040,145 @@ impl GaemWebClient {
         }
 
         // 2. Advance local player continuously using shared `gaem_proto::movement` + gentle correction
+        self.aim_active_timer = (self.aim_active_timer - clamped_dt).max(0.0);
+        let predict_active = matches!(snap.phase, GamePhase::Hub | GamePhase::ActiveRun { .. });
+
         if let Some(pid) = self.local_player_id {
             if let Some(p) = snap.players.iter_mut().find(|p| p.id == pid) {
+                let move_mag = (self.local_move_x * self.local_move_x
+                    + self.local_move_y * self.local_move_y)
+                    .sqrt();
+                let can_walk = p.alive && p.self_frozen <= 0.0;
+
                 if self.pred_initialized {
-                    self.solid_prop_circles.clear();
-                    self.solid_prop_circles.extend(
-                        snap.props
-                            .iter()
-                            .filter(|pr| pr.active && is_solid_prop(pr.kind))
-                            .map(|pr| (pr.x, pr.y, pr.radius)),
-                    );
-
-                    let move_mag = (self.local_move_x * self.local_move_x
-                        + self.local_move_y * self.local_move_y)
-                        .sqrt();
-
-                    if move_mag > 0.05 {
+                    if !predict_active {
+                        // Phase-gated: zero movement / rubber-banding during RelicDraft, Victory, GameOver.
                         self.stopped_time = 0.0;
-                    } else {
-                        self.stopped_time = (self.stopped_time + clamped_dt).min(10.0);
-                    }
-
-                    let can_walk = p.alive && p.self_frozen <= 0.0;
-                    if p.alive {
-                        let motion_params = PlayerMotionParams {
-                            move_x: self.local_move_x,
-                            move_y: self.local_move_y,
-                            channeling: p.channeling.is_some(),
-                            status_frozen: p.status_frozen > 0.0,
-                            self_frozen: p.self_frozen > 0.0,
-                            has_frost_skates: p.relics.contains(&RelicKind::FrostSkates),
-                            speed_boost: false,
-                        };
-                        let next_st = step_player_motion(
-                            PlayerMotionState {
-                                x: self.pred_x,
-                                y: self.pred_y,
-                                vx: self.pred_vx,
-                                vy: self.pred_vy,
-                            },
-                            &motion_params,
-                            clamped_dt,
-                            &snap.map,
-                            &self.solid_prop_circles,
-                        );
-                        self.pred_x = next_st.x;
-                        self.pred_y = next_st.y;
-                        self.pred_vx = next_st.vx;
-                        self.pred_vy = next_st.vy;
-                    } else {
                         self.pred_vx = 0.0;
                         self.pred_vy = 0.0;
-                    }
+                        let raw_ex = self.target_server_x - self.pred_x;
+                        let raw_ey = self.target_server_y - self.pred_y;
+                        if raw_ex * raw_ex + raw_ey * raw_ey > SNAP_TELEPORT_DIST_SQ {
+                            self.pred_x = self.target_server_x;
+                            self.pred_y = self.target_server_y;
+                        } else {
+                            let pull = 1.0 - (-14.0 * clamped_dt).exp();
+                            self.pred_x += raw_ex * pull;
+                            self.pred_y += raw_ey * pull;
+                        }
+                    } else {
+                        if move_mag > 0.05 {
+                            self.stopped_time = 0.0;
+                        } else {
+                            self.stopped_time = (self.stopped_time + clamped_dt).min(10.0);
+                        }
 
-                    // Estimate current authoritative server position accounting for RTT + 75ms server tick pipeline.
-                    let lead = (self.rtt_est + 0.075 + self.server_snapshot_age).clamp(0.075, 0.32);
-                    let (auth_x, auth_y, _, _) = move_circle_against_tiles_and_props(
-                        self.target_server_x,
-                        self.target_server_y,
-                        self.target_server_vx,
-                        self.target_server_vy,
-                        PLAYER_RADIUS,
-                        lead,
-                        true,
-                        p.self_frozen > 0.0,
-                        &snap.map,
-                        &self.solid_prop_circles,
-                    );
+                        if p.alive {
+                            let motion_params = PlayerMotionParams {
+                                move_x: self.local_move_x,
+                                move_y: self.local_move_y,
+                                channeling: p.channeling.is_some(),
+                                status_frozen: p.status_frozen > 0.0,
+                                self_frozen: p.self_frozen > 0.0,
+                                has_frost_skates: p.relics.contains(&RelicKind::FrostSkates),
+                                speed_boost: p.speed_boost,
+                            };
+                            let next_st = step_player_motion(
+                                PlayerMotionState {
+                                    x: self.pred_x,
+                                    y: self.pred_y,
+                                    vx: self.pred_vx,
+                                    vy: self.pred_vy,
+                                },
+                                &motion_params,
+                                clamped_dt,
+                                &snap.map,
+                                &self.auth_solid_props,
+                            );
+                            self.pred_x = next_st.x;
+                            self.pred_y = next_st.y;
+                            self.pred_vx = next_st.vx;
+                            self.pred_vy = next_st.vy;
+                        } else {
+                            self.pred_vx = 0.0;
+                            self.pred_vy = 0.0;
+                        }
 
-                    let ex = auth_x - self.pred_x;
-                    let ey = auth_y - self.pred_y;
-                    let dist = (ex * ex + ey * ey).sqrt();
+                        // Estimate current authoritative server position accounting for RTT + 75ms server tick pipeline.
+                        let lead = (self.rtt_est + 0.075 + self.server_snapshot_age).clamp(0.075, 0.32);
+                        let (auth_x, auth_y, _, _) = move_circle_against_tiles_and_props(
+                            self.target_server_x,
+                            self.target_server_y,
+                            self.target_server_vx,
+                            self.target_server_vy,
+                            PLAYER_RADIUS,
+                            lead,
+                            true,
+                            p.self_frozen > 0.0,
+                            &snap.map,
+                            &self.auth_solid_props,
+                        );
 
-                    let raw_ex = self.target_server_x - self.pred_x;
-                    let raw_ey = self.target_server_y - self.pred_y;
-                    let raw_dist = (raw_ex * raw_ex + raw_ey * raw_ey).sqrt();
+                        let ex = auth_x - self.pred_x;
+                        let ey = auth_y - self.pred_y;
+                        let dist = (ex * ex + ey * ey).sqrt();
 
-                    if dist > SNAP_TELEPORT_DIST && raw_dist > SNAP_TELEPORT_DIST {
-                        self.pred_x = self.target_server_x;
-                        self.pred_y = self.target_server_y;
-                        self.pred_vx = self.target_server_vx;
-                        self.pred_vy = self.target_server_vy;
-                    } else if !p.alive || p.self_frozen > 0.0 || p.hit_flash > 0.05 {
-                        // Tight tracking during bowling, knockback, or death.
-                        let pull = 1.0 - (-16.0 * clamped_dt).exp();
-                        self.pred_x += ex * pull;
-                        self.pred_y += ey * pull;
-                        self.pred_vx += (self.target_server_vx - self.pred_vx) * pull;
-                        self.pred_vy += (self.target_server_vy - self.pred_vy) * pull;
-                    } else if move_mag <= 0.05 {
-                        // Stopped: wait > 0.12s so in-flight stop packets settle, then smoothly glide to exact server pos.
-                        if self.stopped_time > STOP_SETTLE_DELAY_SECS {
-                            let pull = 1.0 - (-8.0 * clamped_dt).exp();
-                            let cand_x = self.pred_x + raw_ex * pull;
-                            let cand_y = self.pred_y + raw_ey * pull;
+                        let raw_ex = self.target_server_x - self.pred_x;
+                        let raw_ey = self.target_server_y - self.pred_y;
+                        let raw_dist = (raw_ex * raw_ex + raw_ey * raw_ey).sqrt();
+
+                        if dist > SNAP_TELEPORT_DIST && raw_dist > SNAP_TELEPORT_DIST {
+                            self.pred_x = self.target_server_x;
+                            self.pred_y = self.target_server_y;
+                            self.pred_vx = self.target_server_vx;
+                            self.pred_vy = self.target_server_vy;
+                        } else if !p.alive || p.self_frozen > 0.0 || p.hit_flash > 0.05 {
+                            // Tight tracking during bowling, knockback, or death.
+                            let pull = 1.0 - (-16.0 * clamped_dt).exp();
+                            self.pred_x += ex * pull;
+                            self.pred_y += ey * pull;
+                            self.pred_vx += (self.target_server_vx - self.pred_vx) * pull;
+                            self.pred_vy += (self.target_server_vy - self.pred_vy) * pull;
+                        } else if move_mag <= 0.05 {
+                            // Stopped: wait > 0.12s so in-flight stop packets settle, then smoothly glide to exact server pos.
+                            if self.stopped_time > STOP_SETTLE_DELAY_SECS {
+                                let pull = 1.0 - (-8.0 * clamped_dt).exp();
+                                let cand_x = self.pred_x + raw_ex * pull;
+                                let cand_y = self.pred_y + raw_ey * pull;
+                                if !collides_solid_tile(cand_x, cand_y, PLAYER_RADIUS, true, &snap.map) {
+                                    self.pred_x = cand_x;
+                                    self.pred_y = cand_y;
+                                }
+                            }
+                        } else if dist > WALK_RECONCILE_DEADBAND {
+                            // Actively walking: 0.25-tile deadband keeps tight parity without 20Hz tug;
+                            // gently pull excess drift (e.g. blocked by dynamic door/boulder).
+                            let excess = dist - WALK_RECONCILE_DEADBAND;
+                            let step = excess * (1.0 - (-3.5 * clamped_dt).exp());
+                            let inv = 1.0 / dist;
+                            let cand_x = self.pred_x + ex * inv * step;
+                            let cand_y = self.pred_y + ey * inv * step;
                             if !collides_solid_tile(cand_x, cand_y, PLAYER_RADIUS, true, &snap.map) {
                                 self.pred_x = cand_x;
                                 self.pred_y = cand_y;
                             }
                         }
-                    } else if dist > WALK_RECONCILE_DEADBAND {
-                        // Actively walking: 0.95-tile deadband eliminates 20Hz tug completely;
-                        // only gently pull excess drift (e.g. blocked by dynamic door/boulder).
-                        let excess = dist - WALK_RECONCILE_DEADBAND;
-                        let step = excess * (1.0 - (-3.5 * clamped_dt).exp());
-                        let inv = 1.0 / dist;
-                        let cand_x = self.pred_x + ex * inv * step;
-                        let cand_y = self.pred_y + ey * inv * step;
-                        if !collides_solid_tile(cand_x, cand_y, PLAYER_RADIUS, true, &snap.map) {
-                            self.pred_x = cand_x;
-                            self.pred_y = cand_y;
-                        }
-                    }
 
-                    // Final solid-prop + tile clamp ensures reconciliation never pulls inside a boulder/torch.
-                    if p.alive {
-                        (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
-                            resolve_circle_against_props(
-                                self.pred_x,
-                                self.pred_y,
-                                self.pred_vx,
-                                self.pred_vy,
-                                PLAYER_RADIUS,
-                                true,
-                                p.self_frozen > 0.0,
-                                &snap.map,
-                                &self.solid_prop_circles,
-                            );
+                        // Final solid-prop + tile clamp ensures reconciliation never pulls inside a boulder/torch.
+                        if p.alive {
+                            (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
+                                resolve_circle_against_props(
+                                    self.pred_x,
+                                    self.pred_y,
+                                    self.pred_vx,
+                                    self.pred_vy,
+                                    PLAYER_RADIUS,
+                                    true,
+                                    p.self_frozen > 0.0,
+                                    &snap.map,
+                                    &self.auth_solid_props,
+                                );
+                        }
                     }
 
                     p.x = self.pred_x;
@@ -1087,7 +1187,9 @@ impl GaemWebClient {
                     p.vy = self.pred_vy;
 
                     // Advance local walk animation smoothly at display frame rate without 20Hz flicker.
-                    if can_walk && (self.pred_vx * self.pred_vx + self.pred_vy * self.pred_vy) > 0.09
+                    if predict_active
+                        && can_walk
+                        && (self.pred_vx * self.pred_vx + self.pred_vy * self.pred_vy) > 0.09
                     {
                         self.local_anim_time = (self.local_anim_time + clamped_dt * 7.0) % 4096.0;
                         p.anim_frame = (self.local_anim_time as u8) % 4;
@@ -1096,7 +1198,27 @@ impl GaemWebClient {
                     }
                 }
 
-                if p.alive && p.self_frozen <= 0.0 {
+                if p.channeling.is_some() {
+                    self.aim_active_timer = AIM_ACTIVE_DURATION_SECS;
+                    if self.explicit_aim_initialized {
+                        self.local_aim_x = self.prev_explicit_aim.0;
+                        self.local_aim_y = self.prev_explicit_aim.1;
+                    }
+                } else if predict_active
+                    && can_walk
+                    && move_mag > 0.08
+                    && self.aim_active_timer <= 0.0
+                {
+                    let walk_ang =
+                        (self.local_move_y / move_mag).atan2(self.local_move_x / move_mag);
+                    let cur_ang = self.local_aim_y.atan2(self.local_aim_x);
+                    let alpha = 1.0 - (-AUTO_FACE_SMOOTH_RATE * clamped_dt).exp();
+                    let next_ang = lerp_angle(cur_ang, walk_ang, alpha);
+                    self.local_aim_x = next_ang.cos();
+                    self.local_aim_y = next_ang.sin();
+                }
+
+                if can_walk {
                     p.aim_x = self.local_aim_x;
                     p.aim_y = self.local_aim_y;
                     if self.local_aim_x < -0.1 {

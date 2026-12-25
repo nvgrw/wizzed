@@ -7,6 +7,7 @@ use glam::Vec2;
 
 use crate::dungeon::DungeonMap;
 
+use super::tables::PLAYER_HEAL_COOLDOWN;
 use super::World;
 
 impl World {
@@ -17,6 +18,11 @@ impl World {
     pub fn snapshot(&mut self) -> WorldSnapshot {
         let events = std::mem::take(&mut self.pending_events);
         self.build_snapshot(events)
+    }
+
+    /// Discard accumulated `pending_events` when no clients are connected so stale SFX/VFX never pile up.
+    pub fn discard_pending_events(&mut self) {
+        self.pending_events.clear();
     }
 
     /// Produce a read-only snapshot without draining `pending_events` (safe for hot-join & inspection).
@@ -71,6 +77,10 @@ impl World {
                     anim_frame: ((p.anim_time as u32) % 4) as u8,
                     facing_left: p.facing_left,
                     hit_flash: p.hit_flash,
+                    heal_cd: p.heal_cd,
+                    heal_max_cd: PLAYER_HEAL_COOLDOWN,
+                    speed_boost: p.speed_boost_timer > 0.0,
+                    invuln_timer: p.invuln_timer,
                 })
                 .collect(),
             enemies: self
@@ -97,6 +107,7 @@ impl World {
                     channeling_raise: e.channeling_raise,
                     hit_flash: e.hit_flash,
                     anim_frame: ((e.anim_time as u32) % 4) as u8,
+                    melee_windup: e.melee_windup,
                 })
                 .collect(),
             props: self
@@ -311,6 +322,12 @@ impl World {
             if !p.relics.contains(&relic) {
                 p.relics.push(relic);
             }
+        }
+    }
+
+    pub fn debug_set_player_hp(&mut self, id: PlayerId, hp: f32) {
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == id) {
+            p.hp = hp.clamp(1.0, p.max_hp);
         }
     }
 }

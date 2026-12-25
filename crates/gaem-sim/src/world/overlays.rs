@@ -24,6 +24,63 @@ impl World {
         ttl: f32,
         owner: Option<PlayerId>,
     ) {
+        if kind == TileOverlayKind::Steam {
+            // Steam gas flows around open conduit corners (e.g. Volt Sluice) while NEVER leaking through solid walls!
+            let sx = center.x.floor() as i32;
+            let sy = center.y.floor() as i32;
+            if !self.map.in_bounds(sx, sy) {
+                return;
+            }
+            let mut q = VecDeque::with_capacity(48);
+            let mut visited: Vec<(u16, u16)> = Vec::with_capacity(48);
+            let mut seed_tiles = Vec::new();
+            let base0 = self.map.tile(sx, sy);
+            if !base0.is_solid() && base0 != TileKind::Pit {
+                seed_tiles.push((sx as u16, sy as u16));
+            } else {
+                for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = sx + dx;
+                    let ny = sy + dy;
+                    if self.map.in_bounds(nx, ny) {
+                        let t = self.map.tile(nx, ny);
+                        if !t.is_solid() && t != TileKind::Pit {
+                            seed_tiles.push((nx as u16, ny as u16));
+                        }
+                    }
+                }
+            }
+            for st in seed_tiles {
+                if !visited.contains(&st) {
+                    visited.push(st);
+                    q.push_back(st);
+                }
+            }
+            while let Some((cx, cy)) = q.pop_front() {
+                let p = Vec2::new(cx as f32 + 0.5, cy as f32 + 0.5);
+                if p.distance(center) > radius + 0.35 {
+                    continue;
+                }
+                self.paint_tile_overlay(cx, cy, kind, ttl, owner);
+                for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if !self.map.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let nt = self.map.tile(nx, ny);
+                    if nt.is_solid() || nt == TileKind::Pit {
+                        continue;
+                    }
+                    let nc = (nx as u16, ny as u16);
+                    if !visited.contains(&nc) {
+                        visited.push(nc);
+                        q.push_back(nc);
+                    }
+                }
+            }
+            return;
+        }
+
         let min_x = (center.x - radius).floor().max(1.0) as u16;
         let max_x = (center.x + radius).ceil().min((self.map.width - 2) as f32) as u16;
         let min_y = (center.y - radius).floor().max(1.0) as u16;
@@ -31,7 +88,7 @@ impl World {
         for ty in min_y..=max_y {
             for tx in min_x..=max_x {
                 let p = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
-                if p.distance(center) <= radius {
+                if p.distance(center) <= radius && self.aoe_reaches(center, p) {
                     self.paint_tile_overlay(tx, ty, kind, ttl, owner);
                 }
             }
@@ -56,7 +113,10 @@ impl World {
         for ty in min_y..=max_y {
             for tx in min_x..=max_x {
                 let p = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
-                if p.distance(center) <= radius && p.distance(exclude_center) >= exclude_radius {
+                if p.distance(center) <= radius
+                    && p.distance(exclude_center) >= exclude_radius
+                    && self.aoe_reaches(center, p)
+                {
                     self.paint_tile_overlay(tx, ty, kind, ttl, owner);
                 }
             }
@@ -114,6 +174,7 @@ impl World {
                         radius: 2.5,
                         element: Element::Ice,
                     });
+                    self.spawn_floating_text(tile_pos, "STEAM BLAST!", [180, 240, 255], 1.0);
                 }
             }
             // Fire onto Water -> Steam

@@ -2239,4 +2239,269 @@ mod tests {
             "Tesla Storm Turret must expire cleanly after its TTL"
         );
     }
+
+    #[test]
+    fn test_cast_heal_restores_hp_enforces_cooldown_and_heals_nearby_ally() {
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        let p1 = world.add_player("h1".into(), "Healer".into(), RobeColor::Emerald, WizardHat::PointedHood);
+        let p2 = world.add_player("h2".into(), "NearAlly".into(), RobeColor::Cobalt, WizardHat::TinBucket);
+        let p3 = world.add_player("h3".into(), "FarAlly".into(), RobeColor::Crimson, WizardHat::SparkCrown);
+
+        world.debug_teleport_player(p1, 10.0, 9.0);
+        world.debug_teleport_player(p2, 11.8, 9.0); // within 2.6t
+        world.debug_teleport_player(p3, 16.5, 9.0); // outside 2.6t
+        world.debug_set_player_hp(p1, 40.0);
+        world.debug_set_player_hp(p2, 50.0);
+        world.debug_set_player_hp(p3, 50.0);
+
+        // 1. 1-tap InputAction::CastHeal heals p1 (+38), p2 (+25), leaves p3 untouched, sets 4.5s CD
+        world.apply_input(
+            p1,
+            PlayerInput {
+                actions: vec![InputAction::CastHeal],
+                ..Default::default()
+            },
+        );
+        world.step(0.05);
+        let s1 = world.snapshot();
+        let sp1 = s1.players.iter().find(|p| p.id == p1).unwrap();
+        let sp2 = s1.players.iter().find(|p| p.id == p2).unwrap();
+        let sp3 = s1.players.iter().find(|p| p.id == p3).unwrap();
+        assert!((sp1.hp - 78.0).abs() < 0.1, "p1 should heal +38 HP (got {})", sp1.hp);
+        assert!((sp2.hp - 75.0).abs() < 0.1, "nearby ally should heal +25 HP (got {})", sp2.hp);
+        assert!((sp3.hp - 50.0).abs() < 0.1, "far ally must not be healed (got {})", sp3.hp);
+        assert!(sp1.heal_cd > 4.0, "heal_cd must be set to 4.5s (got {})", sp1.heal_cd);
+        assert_eq!(sp1.heal_max_cd, 4.5);
+        assert!(s1.floating_texts.iter().any(|t| t.text == "+38 HP!"));
+
+        // 2. Trying CastHeal again while on cooldown must do nothing
+        world.debug_set_player_hp(p1, 40.0);
+        world.apply_input(
+            p1,
+            PlayerInput {
+                actions: vec![InputAction::CastHeal],
+                ..Default::default()
+            },
+        );
+        world.step(0.05);
+        let s2 = world.snapshot();
+        assert!(
+            (s2.players.iter().find(|p| p.id == p1).unwrap().hp - 40.0).abs() < 0.1,
+            "CastHeal must respect cooldown"
+        );
+
+        // 3. After cooldown expires (4.5s), empty-queue Cast(SelfCast) also triggers MEND heal!
+        for _ in 0..92 {
+            world.step(0.05);
+        }
+        world.apply_input(
+            p1,
+            PlayerInput {
+                actions: vec![InputAction::Cast(CastMode::SelfCast)],
+                ..Default::default()
+            },
+        );
+        world.step(0.05);
+        let s3 = world.snapshot();
+        let sp1_end = s3.players.iter().find(|p| p.id == p1).unwrap();
+        assert!(
+            (sp1_end.hp - 78.0).abs() < 0.1,
+            "Empty-queue SelfCast must also cast MEND heal (got hp={})",
+            sp1_end.hp
+        );
+    }
+
+    #[test]
+    fn test_player_enemy_separation_melee_windup_and_post_hit_iframes() {
+        // Part A: Mass-weighted separation pushes overlapping enemy out of player's hitbox
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        let pid = world.add_player("kite".into(), "Kiter".into(), RobeColor::Teal, WizardHat::PointedHood);
+        world.debug_teleport_player(pid, 12.5, 9.5);
+        let skel_id = world.debug_spawn_enemy(EnemyKind::Skeleton, 12.55, 9.5);
+
+        world.step(0.05);
+        let s_sep = world.snapshot();
+        let p = s_sep.players.iter().find(|p| p.id == pid).unwrap();
+        let e = s_sep.enemies.iter().find(|e| e.id == skel_id).unwrap();
+        let sep_dist = ((p.x - e.x).powi(2) + (p.y - e.y).powi(2)).sqrt();
+        assert!(
+            sep_dist >= 0.36 + e.radius - 0.03,
+            "Player and Skeleton must separate cleanly without overlapping hitboxes (dist={})",
+            sep_dist
+        );
+
+        // Part B: Telegraphed 0.38s melee windup lets a kiting player dodge the swing completely!
+        let mut w_dodge = World::new_hub();
+        w_dodge.debug_clear_enemies();
+        let pd = w_dodge.add_player("dodge".into(), "Dodger".into(), RobeColor::Cobalt, WizardHat::PointedHood);
+        w_dodge.debug_teleport_player(pd, 12.5, 9.5);
+        let sid = w_dodge.debug_spawn_enemy(EnemyKind::Skeleton, 13.4, 9.5);
+
+        // Let initial attack_cd (0.6s) expire and observe melee_windup ramping up BEFORE any HP loss
+        let mut saw_windup = false;
+        for _ in 0..16 {
+            w_dodge.step(0.05);
+            let s = w_dodge.snapshot();
+            let sk = s.enemies.iter().find(|e| e.id == sid).unwrap();
+            let pl = s.players.iter().find(|p| p.id == pd).unwrap();
+            if sk.melee_windup > 0.05 {
+                saw_windup = true;
+                assert!(
+                    (pl.hp - 100.0).abs() < 0.1,
+                    "Player must not take damage while melee_windup is still telegraphing"
+                );
+                break;
+            }
+        }
+        assert!(saw_windup, "Skeleton must telegraph melee_windup before dealing melee damage");
+
+        // Now kite away before windup completes -> swing must whiff cleanly!
+        w_dodge.debug_teleport_player(pd, 9.0, 9.5);
+        for _ in 0..10 {
+            w_dodge.step(0.05);
+        }
+        let s_whiff = w_dodge.snapshot();
+        assert!(
+            (s_whiff.players.iter().find(|p| p.id == pd).unwrap().hp - 100.0).abs() < 0.1,
+            "Kiting out of range during melee_windup must dodge the swing"
+        );
+
+        // Part C: 3 surrounding Skeletons trigger post-hit i-frames so player takes ONLY 1 hit, not 3!
+        let mut w_if = World::new_hub();
+        w_if.debug_clear_enemies();
+        let pi = w_if.add_player("if".into(), "Survivor".into(), RobeColor::Crimson, WizardHat::PointedHood);
+        w_if.debug_teleport_player(pi, 12.5, 9.5);
+        w_if.debug_spawn_enemy(EnemyKind::Skeleton, 13.4, 9.5);
+        w_if.debug_spawn_enemy(EnemyKind::Skeleton, 11.6, 9.5);
+        w_if.debug_spawn_enemy(EnemyKind::Skeleton, 12.5, 10.4);
+
+        let mut saw_invuln = false;
+        for _ in 0..24 {
+            w_if.step(0.05);
+            let s = w_if.snapshot();
+            let pl = s.players.iter().find(|p| p.id == pi).unwrap();
+            if pl.invuln_timer > 0.2 {
+                saw_invuln = true;
+                // Only 1 Skeleton hit (12 dmg -> 88 HP) allowed inside the 0.55s i-frame window!
+                assert!(
+                    pl.hp >= 85.0,
+                    "Post-hit i-frames must prevent simultaneous multi-mob shred (hp={})",
+                    pl.hp
+                );
+                break;
+            }
+        }
+        assert!(saw_invuln, "Melee hit must grant 0.55s post-hit invuln_timer");
+    }
+
+    #[test]
+    fn test_aoe_reaches_blocks_explosions_and_overlays_through_walls() {
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        // Solid dividing wall at x = 12 across the whole Hub
+        for y in 1..17 {
+            world.debug_set_tile(12, y, TileKind::Wall);
+        }
+        let pid = world.add_player("wall".into(), "Wall".into(), RobeColor::Crimson, WizardHat::PointedHood);
+        world.debug_teleport_player(pid, 10.8, 9.5);
+        let skel_behind = world.debug_spawn_enemy(EnemyKind::Skeleton, 13.3, 9.5);
+        let cask_behind = world.debug_spawn_prop(PropKind::OilCask, 13.4, 10.2);
+
+        // Cast massive FFF Fire Nova (radius 4.25) on west side of wall x=12
+        push_and_cast(&mut world, pid, &[Element::Fire, Element::Fire, Element::Fire], (1.0, 0.0), CastMode::AoE);
+        for _ in 0..6 {
+            world.step(0.05);
+        }
+
+        let s = world.snapshot();
+        let sk = s.enemies.iter().find(|e| e.id == skel_behind).expect("Skeleton behind wall must survive");
+        assert!(
+            (sk.hp - sk.max_hp).abs() < 0.01,
+            "Fire Nova must NOT damage enemy through solid wall (hp={}/{})",
+            sk.hp,
+            sk.max_hp
+        );
+        assert!(
+            s.props.iter().any(|p| p.id == cask_behind),
+            "Fire Nova must NOT ignite OilCask through solid wall"
+        );
+        let ov_behind = s.map.overlays[9 * s.map.width as usize + 13];
+        assert_eq!(
+            ov_behind,
+            TileOverlayKind::None,
+            "paint_overlay_circle must NOT bleed Fire overlay through solid wall"
+        );
+    }
+
+    #[test]
+    fn test_boulder_crush_armor_break_and_staggered_oil_cask_chain_blast() {
+        // Part A: StoneBoulder crushes DreadKnight for velocity-squared damage + "CRUSHED!" + breaks frontal armor
+        let mut world = World::new_hub();
+        world.debug_clear_enemies();
+        let pid = world.add_player("bowl".into(), "Crusher".into(), RobeColor::Ochre, WizardHat::TinBucket);
+        // Freeze lane along y = 9.5
+        world.debug_teleport_player(pid, 9.0, 9.5);
+        push_and_cast(&mut world, pid, &[Element::Ice, Element::Ice], (1.0, 0.0), CastMode::Forward);
+        for _ in 0..16 {
+            world.step(0.05);
+        }
+        let _bid = world.debug_spawn_prop(PropKind::StoneBoulder, 11.0, 9.5);
+        let dk_id = world.debug_spawn_enemy(EnemyKind::DreadKnight, 13.6, 9.5);
+        world.debug_teleport_player(pid, 9.9, 9.5);
+        push_and_cast(&mut world, pid, &[Element::Shield, Element::Shield], (1.0, 0.0), CastMode::AoE);
+
+        let mut saw_crushed = false;
+        for _ in 0..20 {
+            world.step(0.05);
+            let s = world.snapshot();
+            if s.floating_texts.iter().any(|t| t.text == "CRUSHED!") {
+                saw_crushed = true;
+                break;
+            }
+        }
+        assert!(saw_crushed, "Fast StoneBoulder must emit CRUSHED! on enemy impact");
+        let s_crush = world.snapshot();
+        let dk = s_crush.enemies.iter().find(|e| e.id == dk_id).expect("DreadKnight alive after 1 crush");
+        let dmg_dealt = dk.max_hp - dk.hp;
+        assert!(
+            (30.0..=85.0).contains(&dmg_dealt),
+            "Boulder velocity-squared crush damage should be in 30..=80 (+chip) (got {})",
+            dmg_dealt
+        );
+
+        // Part B: Staggered 0.12s Oil Cask chain-detonation (second cask pops AFTER first cask, not same tick!)
+        let mut w_cask = World::new_hub();
+        w_cask.debug_clear_enemies();
+        let pc = w_cask.add_player("pyro".into(), "Pyro".into(), RobeColor::Crimson, WizardHat::PointedHood);
+        let c1 = w_cask.debug_spawn_prop(PropKind::OilCask, 12.5, 9.5);
+        let c2 = w_cask.debug_spawn_prop(PropKind::OilCask, 14.5, 9.5);
+        w_cask.debug_teleport_player(pc, 10.0, 9.5);
+        push_and_cast(&mut w_cask, pc, &[Element::Fire], (1.0, 0.0), CastMode::Forward);
+
+        let mut c1_popped_tick: Option<usize> = None;
+        let mut c2_popped_tick: Option<usize> = None;
+        let mut barrel_blasts = 0usize;
+        for tick in 0..25 {
+            w_cask.step(0.05);
+            let s = w_cask.snapshot();
+            barrel_blasts += s.floating_texts.iter().filter(|t| t.text == "BARREL BLAST!").count();
+            if c1_popped_tick.is_none() && !s.props.iter().any(|p| p.id == c1) {
+                c1_popped_tick = Some(tick);
+            }
+            if c2_popped_tick.is_none() && !s.props.iter().any(|p| p.id == c2) {
+                c2_popped_tick = Some(tick);
+            }
+        }
+        let t1 = c1_popped_tick.expect("First OilCask must detonate");
+        let t2 = c2_popped_tick.expect("Second OilCask must chain-detonate");
+        assert!(
+            t2 >= t1 + 2,
+            "Second OilCask must detonate on a staggered 0.12s fuse, not same tick (t1={}, t2={})",
+            t1,
+            t2
+        );
+        assert!(barrel_blasts >= 2, "Both detonating OilCasks must emit BARREL BLAST!");
+    }
 }
