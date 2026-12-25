@@ -1,7 +1,7 @@
 FROM gaem-toolchain:latest AS builder
 
 WORKDIR /workspace/gaem
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY web ./web
 

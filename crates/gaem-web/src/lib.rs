@@ -501,12 +501,31 @@ impl GaemWebClient {
             None => return String::new(),
         };
 
-        // 1. Audio state & events
-        let (lx, ly, channeling) = self
+        // 1. Audio state & events (play local beam or nearest audible teammate beam within 14 tiles)
+        let (lx, ly, local_channeling) = self
             .local_player_id
             .and_then(|pid| snap.players.iter().find(|p| p.id == pid))
             .map(|p| (p.x, p.y, p.channeling))
             .unwrap_or((0.0, 0.0, None));
+
+        let channeling = local_channeling.or_else(|| {
+            const MAX_AUDIBLE_DIST_SQ: f32 = 14.0 * 14.0;
+            snap.players
+                .iter()
+                .filter(|p| p.alive && p.channeling.is_some())
+                .filter_map(|p| {
+                    let dx = p.x - lx;
+                    let dy = p.y - ly;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= MAX_AUDIBLE_DIST_SQ {
+                        Some((d2, p.channeling))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .and_then(|(_, ch)| ch)
+        });
 
         self.audio.process_events(&snap.events, lx, ly);
         self.last_channel = channeling;

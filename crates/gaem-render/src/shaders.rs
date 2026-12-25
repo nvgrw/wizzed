@@ -73,6 +73,7 @@ struct WorldOut {
     @location(2) uv: vec2<f32>,
     @location(3) color_ao: vec4<f32>,
     @location(4) @interpolate(flat) tint: vec4<f32>,
+    @location(5) @interpolate(flat) hit_flash: f32,
 };
 
 struct LightingResult {
@@ -201,6 +202,7 @@ fn vs_static(in: StaticVertexIn) -> WorldOut {
     out.uv = in.uv;
     out.color_ao = in.color_ao;
     out.tint = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    out.hit_flash = 0.0;
     out.clip_pos = u_scene.view_proj * vec4<f32>(in.pos, 1.0);
     return out;
 }
@@ -218,6 +220,7 @@ fn vs_prop(in: PropVertexIn) -> WorldOut {
     out.uv = in.uv;
     out.color_ao = vec4<f32>(in.color_ao.rgb, max(in.color_ao.a, in.inst_rot_emissive.w));
     out.tint = in.inst_tint;
+    out.hit_flash = clamp(in.inst_scale_xyz.w, 0.0, 1.0);
     out.clip_pos = u_scene.view_proj * vec4<f32>(world_p, 1.0);
     return out;
 }
@@ -259,9 +262,12 @@ fn shade_world(in: WorldOut, tex: vec4<f32>) -> vec4<f32> {
     let fog_t = clamp((cam_dist - 19.0) / 28.0, 0.0, 0.58);
     lit = mix(lit, vec3<f32>(0.036, 0.028, 0.072), fog_t);
 
-    // Subtle impact flash on heavy hit-stop
+    // Subtle impact flash on heavy hit-stop + crisp white entity hit_flash (`inst_scale_xyz.w`)!
     let hit_flash = u_scene.counts_flags.z;
     lit = mix(lit, lit + vec3<f32>(0.18, 0.16, 0.22), clamp(hit_flash, 0.0, 0.5));
+    if (in.hit_flash > 0.005) {
+        lit = mix(lit, vec3<f32>(1.0, 0.98, 0.92), in.hit_flash * 0.85);
+    }
 
     lit = clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
     if (u_scene.ambient_srgb.w > 0.5) {

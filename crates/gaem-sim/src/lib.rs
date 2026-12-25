@@ -14,8 +14,8 @@ mod tests {
     use std::collections::HashSet;
 
     use gaem_proto::{
-        CastMode, Element, EnemyKind, GamePhase, InputAction, PlayerInput, PropKind, RelicKind,
-        RobeColor, SimEvent, TileKind, WizardHat,
+        CastMode, Element, EnemyKind, GamePhase, InputAction, PlayerInput, ProjectileKind,
+        PropKind, RelicKind, RobeColor, SimEvent, TileKind, TileOverlayKind, WizardHat,
     };
 
     use super::*;
@@ -697,9 +697,9 @@ mod tests {
         }
         assert!(gate1_open, "Puzzle I must open PortcullisClosed cleanly at 20Hz");
 
-        // 2. Puzzle II at 20Hz with slight 5-degree aim offset (tests +-8 deg refraction snap!)
+        // 2. Puzzle II at 20Hz with slight 4-degree aim offset (tests +-4.5 deg refraction snap!)
         world.debug_teleport_player(p1, 49.5, 45.0);
-        let off_ang = 5.0_f32.to_radians();
+        let off_ang = 4.0_f32.to_radians();
         let aim = (off_ang.sin(), off_ang.cos());
         push_and_cast(&mut world, p1, &[Element::Shock], aim, CastMode::Forward);
         let mut gate2_open = false;
@@ -1130,6 +1130,414 @@ mod tests {
                 .iter()
                 .any(|p| p.kind == PropKind::ShieldMonolith),
             "Shield Forward on open floor must still raise a ShieldMonolith"
+        );
+    }
+
+    #[test]
+    fn test_puzzle_ii_glass_prism_anchored_against_bumps_snaps_back_and_use_resets() {
+        let mut world = World::new_run(99, 1);
+        let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Teal, WizardHat::SparkCrown);
+        let ped = (49.5_f32, 50.5_f32);
+
+        // 1. Walking directly into the pedestal-bound GlassPrism must NOT nudge it off-axis!
+        world.debug_teleport_player(p1, 49.5, 48.8);
+        for _ in 0..25 {
+            world.apply_input(
+                p1,
+                PlayerInput {
+                    move_x: 0.0,
+                    move_y: 1.0,
+                    aim_x: 0.0,
+                    aim_y: 1.0,
+                    ..Default::default()
+                },
+            );
+            world.step(0.05);
+        }
+        let s_bump = world.snapshot();
+        let prism = s_bump
+            .props
+            .iter()
+            .find(|p| p.kind == PropKind::GlassPrism && (p.x - ped.0).abs() < 2.0 && (p.y - ped.1).abs() < 2.0)
+            .expect("Puzzle II prism missing");
+        let bump_drift = ((prism.x - ped.0).powi(2) + (prism.y - ped.1).powi(2)).sqrt();
+        assert!(
+            bump_drift < 0.05,
+            "Walking into pedestal GlassPrism must not bump it off pedestal (drift={})",
+            bump_drift
+        );
+
+        // 2. Explicitly shoving it west with Shield AoE moves it, then once velocity settles it
+        // smoothly springs/snaps back onto (49.5, 50.5)!
+        world.debug_teleport_player(p1, 49.5, 49.3);
+        push_and_cast(&mut world, p1, &[Element::Shield], (-1.0, 0.0), CastMode::AoE);
+        world.step(0.05);
+        // Step back north so player doesn't sit on pedestal, and let prism settle + spring back
+        world.debug_teleport_player(p1, 49.5, 45.0);
+        for _ in 0..45 {
+            world.step(0.05);
+        }
+        let s_snap = world.snapshot();
+        let prism2 = s_snap
+            .props
+            .iter()
+            .find(|p| p.kind == PropKind::GlassPrism && (p.x - ped.0).abs() < 2.0 && (p.y - ped.1).abs() < 2.0)
+            .expect("Puzzle II prism missing after spring-back");
+        let snap_drift = ((prism2.x - ped.0).powi(2) + (prism2.y - ped.1).powi(2)).sqrt();
+        assert!(
+            snap_drift < 0.08,
+            "Displaced pedestal GlassPrism must spring back to pedestal center (drift={})",
+            snap_drift
+        );
+
+        // 3. Shattering the prism and pressing Interact (USE) within 2.5t immediately restores it!
+        push_and_cast(&mut world, p1, &[Element::Fire], (0.0, 1.0), CastMode::Forward);
+        for _ in 0..16 {
+            world.step(0.05);
+        }
+        push_and_cast(&mut world, p1, &[Element::Ice], (0.0, 1.0), CastMode::Forward);
+        for _ in 0..16 {
+            world.step(0.05);
+        }
+        // Walk within 2.5t of pedestal and press Interact
+        world.debug_teleport_player(p1, 49.5, 48.5);
+        world.apply_input(
+            p1,
+            PlayerInput {
+                actions: vec![InputAction::Interact],
+                ..Default::default()
+            },
+        );
+        world.step(0.05);
+        let s_use = world.snapshot();
+        assert!(
+            s_use.props.iter().any(|p| {
+                p.kind == PropKind::GlassPrism
+                    && (p.x - ped.0).abs() < 0.05
+                    && (p.y - ped.1).abs() < 0.05
+            }),
+            "Pressing Interact (USE) within 2.5t of PrismPedestal must immediately restore the GlassPrism"
+        );
+    }
+
+    #[test]
+    fn test_shoving_enemy_into_pit_kills_it_immediately() {
+        let mut world = World::new_run(99, 1);
+        let p1 = world.add_player(
+            "shover-acc".into(),
+            "Shover".into(),
+            RobeColor::Ochre,
+            WizardHat::TinBucket,
+        );
+
+        // Room 4 (Prism Cloister) has a Pit moat at x = 50..55, y = 50 (with open floor at x = 48..49, y = 50)
+        // Spawn a DreadKnight right west of the Pit at (49.3, 50.5) and shove it east with Shield+Cast!
+        // First clear the GlassPrism out of the way by shattering it or spawn right next to (50, 50)
+        // Actually spawn at (49.4, 50.5) is on the prism; let's use the open corridor south of the wall:
+        // Wait: (50, 50) is Pit, (49, 50) has Prism; shatter Prism first so path to Pit (50, 50) is clear!
+        world.debug_teleport_player(p1, 49.5, 45.0);
+        push_and_cast(&mut world, p1, &[Element::Fire], (0.0, 1.0), CastMode::Forward);
+        for _ in 0..16 {
+            world.step(0.05);
+        }
+        push_and_cast(&mut world, p1, &[Element::Ice], (0.0, 1.0), CastMode::Forward);
+        for _ in 0..16 {
+            world.step(0.05);
+        }
+
+        // Spawn a Skeleton (radius 0.42, fits through 1-tile pit slit at (50, 50)) right west of Pit,
+        // and stand at (47.2, 50.5) so Shield+Cast shoves it straight east into (50, 50) Pit!
+        let skel_id = world.debug_spawn_enemy(EnemyKind::Skeleton, 49.3, 50.5);
+        world.debug_teleport_player(p1, 47.2, 50.5);
+        push_and_cast(&mut world, p1, &[Element::Shield], (1.0, 0.0), CastMode::Forward);
+
+        let mut died = false;
+        let mut saw_abyss_text = false;
+        for _ in 0..20 {
+            world.step(0.05);
+            let s = world.snapshot();
+            if s.floating_texts.iter().any(|t| t.text == "ABYSS!") {
+                saw_abyss_text = true;
+            }
+            if !s.enemies.iter().any(|e| e.id == skel_id) {
+                died = true;
+                break;
+            }
+        }
+        assert!(died, "Shoving Skeleton into a Pit must kill it immediately");
+        assert!(saw_abyss_text, "Falling into a Pit must emit ABYSS! floating text");
+        let s_end = world.snapshot();
+        assert!(
+            !s_end
+                .props
+                .iter()
+                .any(|p| p.kind == PropKind::BonePile && p.x >= 50.0 && p.y >= 49.0),
+            "Skeleton falling into a Pit must NOT drop a BonePile"
+        );
+        let deltas = world.drain_stat_deltas();
+        assert!(
+            deltas.iter().any(|d| d.account_id == "shover-acc" && d.kills >= 1),
+            "Pit kill must credit the player who shoved the enemy"
+        );
+    }
+
+    #[test]
+    fn test_prism_cloister_rejects_direct_unrefracted_beam_and_accepts_refracted() {
+        let mut world = World::new_run(99, 1);
+        let p1 = world.add_player("a1".into(), "A".into(), RobeColor::Teal, WizardHat::SparkCrown);
+
+        // Shatter the GlassPrism at (49.5, 50.5) so a straight east shot through (50, 50) hits BeamSensor (56, 50)!
+        world.debug_teleport_player(p1, 49.5, 45.0);
+        push_and_cast(&mut world, p1, &[Element::Fire], (0.0, 1.0), CastMode::Forward);
+        for _ in 0..16 {
+            world.step(0.05);
+        }
+        push_and_cast(&mut world, p1, &[Element::Ice], (0.0, 1.0), CastMode::Forward);
+        for _ in 0..16 {
+            world.step(0.05);
+        }
+
+        // Fire a DIRECT unrefracted ShockBeam straight east from (47.5, 50.5) into BeamSensor (56, 50)
+        world.debug_teleport_player(p1, 47.5, 50.5);
+        push_and_cast(&mut world, p1, &[Element::Shock], (1.0, 0.0), CastMode::Forward);
+        for _ in 0..8 {
+            world.apply_input(
+                p1,
+                PlayerInput {
+                    aim_x: 1.0,
+                    aim_y: 0.0,
+                    cast_forward_down: true,
+                    ..Default::default()
+                },
+            );
+            world.step(0.05);
+        }
+        let s_direct = world.snapshot();
+        assert_eq!(
+            s_direct.map.tiles[46 * s_direct.map.width as usize + 37],
+            TileKind::PortcullisClosed,
+            "Direct unrefracted beam MUST NOT unlock Prism Cloister BeamSensor"
+        );
+
+        // Stop channeling, restore the prism via USE, and fire a REFRACTED beam from north!
+        world.apply_input(
+            p1,
+            PlayerInput {
+                aim_x: 0.0,
+                aim_y: 1.0,
+                cast_forward_down: false,
+                actions: vec![InputAction::Interact],
+                ..Default::default()
+            },
+        );
+        world.step(0.05);
+        world.debug_teleport_player(p1, 49.5, 45.0);
+        push_and_cast(&mut world, p1, &[Element::Shock], (0.0, 1.0), CastMode::Forward);
+        for _ in 0..6 {
+            world.apply_input(
+                p1,
+                PlayerInput {
+                    aim_x: 0.0,
+                    aim_y: 1.0,
+                    cast_forward_down: true,
+                    ..Default::default()
+                },
+            );
+            world.step(0.05);
+        }
+        let s_refracted = world.snapshot();
+        assert_eq!(
+            s_refracted.map.tiles[46 * s_refracted.map.width as usize + 37],
+            TileKind::PortcullisOpen,
+            "Refracted beam through GlassPrism MUST unlock Prism Cloister BeamSensor"
+        );
+    }
+
+    #[test]
+    fn test_line_of_sight_blocks_goblin_throw_necro_raise_and_meteor_through_wall() {
+        let mut world = World::new_run(42, 1);
+        let p1 = world.add_player("los".into(), "LOS".into(), RobeColor::Crimson, WizardHat::PointedHood);
+
+        // Room 4 has a solid wall at y = 47, x = 50..58.
+        // 1. Meteor aimed south from (53.5, 45.0) MUST stop in front of wall y = 47, never landing past y = 47.0!
+        world.debug_teleport_player(p1, 53.5, 45.0);
+        push_and_cast(
+            &mut world,
+            p1,
+            &[Element::Fire, Element::Fire, Element::Shock],
+            (0.0, 1.0),
+            CastMode::Forward,
+        );
+        world.step(0.05);
+        let s_met = world.snapshot();
+        let meteor = s_met
+            .projectiles
+            .iter()
+            .find(|pr| pr.kind == ProjectileKind::MeteorShadow)
+            .expect("MeteorShadow should exist");
+        assert!(
+            meteor.y < 47.0,
+            "Meteor must stop before solid wall y=47 (got y={})",
+            meteor.y
+        );
+
+        // 2. OilGoblin on north side of Room 4 wall stub (x=45, y=49..53) vs player on west side:
+        // Place OilGoblin at (46.5, 51.0) and player across solid wall x=45 at (43.5, 51.0) -> no LOS!
+        let mut w_mob = World::new_run(42, 1);
+        let p2 = w_mob.add_player("los2".into(), "LOS2".into(), RobeColor::Teal, WizardHat::PointedHood);
+        w_mob.debug_teleport_player(p2, 43.5, 51.0);
+        let _gob = w_mob.debug_spawn_enemy(EnemyKind::OilGoblin, 46.5, 51.0);
+        let necro_id = w_mob.debug_spawn_enemy(EnemyKind::Necromancer, 46.5, 51.5);
+        let _bone = w_mob.debug_spawn_prop(PropKind::BonePile, 43.5, 51.5);
+
+        // Step for 1.5s: OilGoblin must NOT throw an OilPot through wall x=45,
+        // and Necromancer must NOT channel a raise on BonePile across wall x=45!
+        for _ in 0..30 {
+            w_mob.step(0.05);
+            let s = w_mob.snapshot();
+            assert!(
+                !s.projectiles.iter().any(|pr| pr.kind == ProjectileKind::OilPot),
+                "OilGoblin must not throw OilPot without line-of-sight through wall"
+            );
+            let necro = s.enemies.iter().find(|e| e.id == necro_id).unwrap();
+            assert!(
+                necro.channeling_raise.is_none(),
+                "Necromancer must not channel raise on BonePile behind a solid wall"
+            );
+        }
+    }
+
+    #[test]
+    fn test_overlay_clear_and_repaint_same_tick_no_double_decay() {
+        let mut world = World::new_hub();
+        let pid = world.add_player("ov".into(), "OV".into(), RobeColor::Crimson, WizardHat::PointedHood);
+        world.debug_teleport_player(pid, 12.5, 7.5);
+
+        // Paint Ice under player with SelfFreeze (12s ttl), then WarmCleanse clears Ice to None,
+        // then Ice Nova repaints Ice (14s ttl) — all in ONE tick!
+        world.apply_input(
+            pid,
+            PlayerInput {
+                aim_x: 1.0,
+                aim_y: 0.0,
+                actions: vec![
+                    InputAction::Push(Element::Ice),
+                    InputAction::Cast(CastMode::SelfCast),
+                    InputAction::Push(Element::Fire),
+                    InputAction::Cast(CastMode::SelfCast),
+                    InputAction::Push(Element::Ice),
+                    InputAction::Cast(CastMode::AoE),
+                ],
+                ..Default::default()
+            },
+        );
+        // Step 11 seconds (220 ticks at 0.05s). With double decay (2x rate), a 14s Ice tile would expire at 7s!
+        for _ in 0..220 {
+            world.step(0.05);
+        }
+        let s = world.snapshot();
+        let ov = s.map.overlays[7 * s.map.width as usize + 12];
+        assert_eq!(
+            ov,
+            TileOverlayKind::Ice,
+            "Repainting a cleared overlay in the same tick must NOT double-decay (should survive 11s of 14s TTL)"
+        );
+    }
+
+    #[test]
+    fn test_anim_frame_never_freezes_and_lich_raises_bones_with_sabotage() {
+        // 1. Animation frame keeps cycling past 60s of continuous walking (never saturates u8 at 255!)
+        let mut w_anim = World::new_hub();
+        let pid = w_anim.add_player("walk".into(), "Walk".into(), RobeColor::Teal, WizardHat::PointedHood);
+        w_anim.debug_teleport_player(pid, 12.0, 9.5);
+        for tick in 0..1200 {
+            let dir_x = if (tick / 20) % 2 == 0 { 1.0 } else { -1.0 };
+            w_anim.apply_input(
+                pid,
+                PlayerInput {
+                    move_x: dir_x,
+                    move_y: 0.0,
+                    ..Default::default()
+                },
+            );
+            w_anim.step(0.05);
+        }
+        let mut seen_frames = HashSet::new();
+        for _ in 0..24 {
+            w_anim.apply_input(
+                pid,
+                PlayerInput {
+                    move_x: 1.0,
+                    move_y: 0.0,
+                    ..Default::default()
+                },
+            );
+            w_anim.step(0.05);
+            let s = w_anim.snapshot();
+            seen_frames.insert(s.players[0].anim_frame);
+        }
+        assert!(
+            seen_frames.len() >= 3,
+            "Player anim_frame must keep cycling smoothly after 60s (saw {:?})",
+            seen_frames
+        );
+
+        // 2. Reliquary Lich channels raise on a nearby BonePile and suffers Ritual Sabotage when cremated!
+        let mut w_lich = World::new_run(777, 1);
+        let p1 = w_lich.add_player("sab".into(), "Sab".into(), RobeColor::Crimson, WizardHat::SparkCrown);
+        w_lich.debug_teleport_player(p1, 21.5, 44.5);
+        let _bone = w_lich.debug_spawn_prop(PropKind::BonePile, 18.0, 44.5);
+
+        let mut target_bone_id = None;
+        for _ in 0..80 {
+            w_lich.step(0.05);
+            let s = w_lich.snapshot();
+            if let Some(lich) = s.enemies.iter().find(|e| e.kind == EnemyKind::ReliquaryLich) {
+                if let Some(bid) = lich.channeling_raise {
+                    target_bone_id = Some(bid);
+                    break;
+                }
+            }
+        }
+        let target_bone_id =
+            target_bone_id.expect("Reliquary Lich must begin channeling raise on nearby BonePile");
+        let ro = w_lich.snapshot_readonly();
+        let hp_before = ro
+            .enemies
+            .iter()
+            .find(|e| e.kind == EnemyKind::ReliquaryLich)
+            .unwrap()
+            .hp;
+        let bone_prop = ro
+            .props
+            .iter()
+            .find(|p| p.id == target_bone_id)
+            .expect("Targeted BonePile must exist");
+        // Position right beside the targeted BonePile and cremate it mid-chant with a Fireball!
+        w_lich.debug_teleport_player(p1, bone_prop.x + 1.4, bone_prop.y);
+        push_and_cast(&mut w_lich, p1, &[Element::Fire], (-1.0, 0.0), CastMode::Forward);
+        let mut sabotaged = false;
+        for _ in 0..20 {
+            w_lich.step(0.05);
+            let s = w_lich.snapshot();
+            if s.events.iter().any(|e| matches!(e, SimEvent::BoneCremate { sabotage: true, .. })) {
+                sabotaged = true;
+                break;
+            }
+        }
+        assert!(sabotaged, "Cremating Lich's targeted BonePile must trigger Ritual Sabotage");
+        let hp_after = w_lich
+            .snapshot_readonly()
+            .enemies
+            .iter()
+            .find(|e| e.kind == EnemyKind::ReliquaryLich)
+            .unwrap()
+            .hp;
+        assert!(
+            hp_after <= hp_before - 50.0,
+            "Ritual Sabotage must blast Reliquary Lich for bonus damage (before={}, after={})",
+            hp_before,
+            hp_after
         );
     }
 }

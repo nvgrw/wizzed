@@ -1,0 +1,1078 @@
+//! Sculpted low-poly 3D character, wizard hat, mob & Reliquary Lich boss models
+//! for GAEM's True 3D Midnight Crypt renderer (mini-Magicka / Tunic miniature aesthetic).
+//!
+//! Local coordinate convention for every 3D miniature:
+//! - `+Z` = FORWARD (face, eyes, staff tip, shield front, weapon forward)
+//! - `+Y` = UP (feet planted solidly on `Y = 0.0` for grounded units)
+//! - `+X` = character's LEFT (`-X` = character's RIGHT)
+//!
+//! All geometry uses `SpriteId::WhitePixel` UVs with rich per-vertex `color_ao`
+//! (baked crevice AO, metallic steel/gold sheen, and emissive eyes/crystals) so
+//! every figure receives full 3D Blinn-Phong specular, Fresnel rim lighting,
+//! cast shadows, crisp white hit-flash, and real 3D planar water reflections!
+
+use crate::atlas::SpriteId;
+use crate::mesh::CpuMesh;
+#[cfg(test)]
+use crate::mesh::WorldVertex;
+use glam::{EulerRot, Mat3, Vec3};
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+#[inline]
+fn white_uv_tri() -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let uv = SpriteId::WhitePixel.uv_rect();
+    ([uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]])
+}
+
+/// Push a tapered N-sided 3D frustum/cylinder along Y from `y0` to `y1` centered at `(cx, cz)`.
+#[allow(clippy::too_many_arguments)]
+fn push_frustum(
+    m: &mut CpuMesh,
+    cx: f32,
+    cz: f32,
+    y0: f32,
+    y1: f32,
+    rx0: f32,
+    rz0: f32,
+    rx1: f32,
+    rz1: f32,
+    sides: usize,
+    col_bot: [f32; 4],
+    col_top: [f32; 4],
+    cap_bot: bool,
+    cap_top: bool,
+    pleat_contrast: f32,
+) {
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let (u0, u1, u2) = white_uv_tri();
+    let dy = (y1 - y0).max(0.001);
+    let slope_r = ((rx0 - rx1) + (rz0 - rz1)) * 0.5 / dy;
+
+    for i in 0..sides {
+        let a0 = (i as f32 / sides as f32) * TAU;
+        let a1 = ((i + 1) as f32 / sides as f32) * TAU;
+        let am = (a0 + a1) * 0.5;
+        let norm = Vec3::new(am.cos(), slope_r, am.sin()).normalize_or_zero();
+        let n = norm.to_array();
+
+        let pleat = if pleat_contrast > 0.0 {
+            if i % 2 == 0 {
+                1.0 + pleat_contrast
+            } else {
+                1.0 - pleat_contrast
+            }
+        } else {
+            1.0
+        };
+        let c_top = [
+            (col_top[0] * pleat).min(1.0),
+            (col_top[1] * pleat).min(1.0),
+            (col_top[2] * pleat).min(1.0),
+            col_top[3],
+        ];
+        let c_bot = [
+            (col_bot[0] * pleat).min(1.0),
+            (col_bot[1] * pleat).min(1.0),
+            (col_bot[2] * pleat).min(1.0),
+            col_bot[3],
+        ];
+
+        let p0 = [cx + a0.cos() * rx1, y1, cz + a0.sin() * rz1];
+        let p1 = [cx + a1.cos() * rx1, y1, cz + a1.sin() * rz1];
+        let p2 = [cx + a1.cos() * rx0, y0, cz + a1.sin() * rz0];
+        let p3 = [cx + a0.cos() * rx0, y0, cz + a0.sin() * rz0];
+        m.push_quad(p0, p1, p2, p3, n, uv, c_top, c_top, c_bot, c_bot);
+
+        if cap_top && rx1 > 0.002 && rz1 > 0.002 {
+            m.push_tri(
+                Vec3::new(cx, y1, cz),
+                Vec3::from_array(p1),
+                Vec3::from_array(p0),
+                u0,
+                u1,
+                u2,
+                col_top,
+            );
+        }
+        if cap_bot && rx0 > 0.002 && rz0 > 0.002 {
+            m.push_tri(
+                Vec3::new(cx, y0, cz),
+                Vec3::from_array(p3),
+                Vec3::from_array(p2),
+                u0,
+                u1,
+                u2,
+                col_bot,
+            );
+        }
+    }
+}
+
+/// Push a tilted tapered cone/cylinder segment connecting 3D point `p0` (radius `r0`) to `p1` (radius `r1`).
+#[allow(clippy::too_many_arguments)]
+fn push_limb(
+    m: &mut CpuMesh,
+    p0: Vec3,
+    p1: Vec3,
+    r0: f32,
+    r1: f32,
+    sides: usize,
+    col0: [f32; 4],
+    col1: [f32; 4],
+    cap_top: bool,
+) {
+    let axis = p1 - p0;
+    let len = axis.length();
+    if len < 1e-4 {
+        return;
+    }
+    let up = axis / len;
+    let ref_v = if up.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+    let right = up.cross(ref_v).normalize_or_zero();
+    let fwd = right.cross(up).normalize_or_zero();
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let (u0, u1, u2) = white_uv_tri();
+
+    for i in 0..sides {
+        let a0 = (i as f32 / sides as f32) * TAU;
+        let a1 = ((i + 1) as f32 / sides as f32) * TAU;
+        let am = (a0 + a1) * 0.5;
+        let dir0 = right * a0.cos() + fwd * a0.sin();
+        let dir1 = right * a1.cos() + fwd * a1.sin();
+        let norm = (right * am.cos() + fwd * am.sin()).normalize_or_zero().to_array();
+
+        let v0 = (p1 + dir0 * r1).to_array();
+        let v1 = (p1 + dir1 * r1).to_array();
+        let v2 = (p0 + dir1 * r0).to_array();
+        let v3 = (p0 + dir0 * r0).to_array();
+        m.push_quad(v0, v1, v2, v3, norm, uv, col1, col1, col0, col0);
+
+        if cap_top && r1 > 0.002 {
+            m.push_tri(p1, Vec3::from_array(v1), Vec3::from_array(v0), u0, u1, u2, col1);
+        }
+    }
+}
+
+/// Push a faceted low-poly 3D ellipsoid (skulls, orbs, pauldrons, torsos) with top-to-bottom baked shading.
+fn push_ellipsoid(
+    m: &mut CpuMesh,
+    center: Vec3,
+    radii: Vec3,
+    slices: usize,
+    stacks: usize,
+    col_hi: [f32; 4],
+    col_lo: [f32; 4],
+) {
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let lerp_col = |t: f32| -> [f32; 4] {
+        [
+            col_lo[0] + (col_hi[0] - col_lo[0]) * t,
+            col_lo[1] + (col_hi[1] - col_lo[1]) * t,
+            col_lo[2] + (col_hi[2] - col_lo[2]) * t,
+            col_lo[3] + (col_hi[3] - col_lo[3]) * t,
+        ]
+    };
+
+    for st in 0..stacks {
+        let phi0 = -FRAC_PI_2 + (st as f32 / stacks as f32) * std::f32::consts::PI;
+        let phi1 = -FRAC_PI_2 + ((st + 1) as f32 / stacks as f32) * std::f32::consts::PI;
+        let t0 = (phi0.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let t1 = (phi1.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let c0 = lerp_col(t0);
+        let c1 = lerp_col(t1);
+
+        for sl in 0..slices {
+            let th0 = (sl as f32 / slices as f32) * TAU;
+            let th1 = ((sl + 1) as f32 / slices as f32) * TAU;
+            let pt = |phi: f32, th: f32| -> Vec3 {
+                center
+                    + Vec3::new(
+                        phi.cos() * th.cos() * radii.x,
+                        phi.sin() * radii.y,
+                        phi.cos() * th.sin() * radii.z,
+                    )
+            };
+            let v0 = pt(phi1, th0);
+            let v1 = pt(phi1, th1);
+            let v2 = pt(phi0, th1);
+            let v3 = pt(phi0, th0);
+            let mid_phi = (phi0 + phi1) * 0.5;
+            let mid_th = (th0 + th1) * 0.5;
+            let norm = Vec3::new(
+                mid_phi.cos() * mid_th.cos(),
+                mid_phi.sin(),
+                mid_phi.cos() * mid_th.sin(),
+            )
+            .normalize_or_zero()
+            .to_array();
+            m.push_quad(
+                v0.to_array(),
+                v1.to_array(),
+                v2.to_array(),
+                v3.to_array(),
+                norm,
+                uv,
+                c1,
+                c1,
+                c0,
+                c0,
+            );
+        }
+    }
+}
+
+/// Push an arbitrarily oriented 3D box centered at `center` with `half` extents and Euler `(rx, ry, rz)`.
+fn push_angled_box(
+    m: &mut CpuMesh,
+    center: Vec3,
+    half: Vec3,
+    rot: Vec3,
+    col_hi: [f32; 4],
+    col_lo: [f32; 4],
+) {
+    let mat = Mat3::from_euler(EulerRot::YXZ, rot.y, rot.x, rot.z);
+    let uv = SpriteId::WhitePixel.uv_rect();
+    let xform = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+        (center + mat * Vec3::new(lx * half.x, ly * half.y, lz * half.z)).to_array()
+    };
+    let nform = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        (mat * Vec3::new(nx, ny, nz)).normalize_or_zero().to_array()
+    };
+
+    let side_hi = [
+        (col_hi[0] * 0.92).min(1.0),
+        (col_hi[1] * 0.92).min(1.0),
+        (col_hi[2] * 0.94).min(1.0),
+        col_hi[3],
+    ];
+    let back_hi = [col_hi[0] * 0.78, col_hi[1] * 0.78, col_hi[2] * 0.82, col_hi[3]];
+
+    // +Y top
+    m.push_quad(
+        xform(-1.0, 1.0, -1.0),
+        xform(1.0, 1.0, -1.0),
+        xform(1.0, 1.0, 1.0),
+        xform(-1.0, 1.0, 1.0),
+        nform(0.0, 1.0, 0.0),
+        uv,
+        col_hi,
+        col_hi,
+        col_hi,
+        col_hi,
+    );
+    // -Y bottom
+    m.push_quad(
+        xform(-1.0, -1.0, 1.0),
+        xform(1.0, -1.0, 1.0),
+        xform(1.0, -1.0, -1.0),
+        xform(-1.0, -1.0, -1.0),
+        nform(0.0, -1.0, 0.0),
+        uv,
+        col_lo,
+        col_lo,
+        col_lo,
+        col_lo,
+    );
+    // +Z front
+    m.push_quad(
+        xform(-1.0, 1.0, 1.0),
+        xform(1.0, 1.0, 1.0),
+        xform(1.0, -1.0, 1.0),
+        xform(-1.0, -1.0, 1.0),
+        nform(0.0, 0.0, 1.0),
+        uv,
+        col_hi,
+        col_hi,
+        col_lo,
+        col_lo,
+    );
+    // -Z back
+    m.push_quad(
+        xform(1.0, 1.0, -1.0),
+        xform(-1.0, 1.0, -1.0),
+        xform(-1.0, -1.0, -1.0),
+        xform(1.0, -1.0, -1.0),
+        nform(0.0, 0.0, -1.0),
+        uv,
+        back_hi,
+        back_hi,
+        col_lo,
+        col_lo,
+    );
+    // +X left
+    m.push_quad(
+        xform(1.0, 1.0, 1.0),
+        xform(1.0, 1.0, -1.0),
+        xform(1.0, -1.0, -1.0),
+        xform(1.0, -1.0, 1.0),
+        nform(1.0, 0.0, 0.0),
+        uv,
+        side_hi,
+        side_hi,
+        col_lo,
+        col_lo,
+    );
+    // -X right
+    m.push_quad(
+        xform(-1.0, 1.0, -1.0),
+        xform(-1.0, 1.0, 1.0),
+        xform(-1.0, -1.0, 1.0),
+        xform(-1.0, -1.0, -1.0),
+        nform(-1.0, 0.0, 0.0),
+        uv,
+        side_hi,
+        side_hi,
+        col_lo,
+        col_lo,
+    );
+}
+
+/// Push a flat-backed glowing eye prism (or gem) with crisp emissive luminance.
+#[inline]
+fn push_eye(m: &mut CpuMesh, pos: Vec3, half: Vec3, col: [f32; 4]) {
+    push_angled_box(m, pos, half, Vec3::ZERO, col, col);
+}
+
+// =============================================================================
+// 1. 3D PLAYER WIZARD (Modular Robe + Details/Staff + 5 3D Hats)
+// =============================================================================
+
+/// Neutral-white sculpted Magicka wizard cloak, shoulder mantle & sleeves.
+/// Hem sits cleanly at `Y = 0.16` so articulated striding 3D boots read unmistakably beneath the robe!
+/// Tinted at draw time via `PropInstance.tint = robe_primary` to match all 8 `RobeColor`s cleanly.
+pub fn build_wizard_robe_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    // Main flaring octagonal wizard robe (`Y = 0.16..0.68`) with pleated folds & bottom AO
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.16,
+        0.68,
+        0.34,
+        0.32,
+        0.21,
+        0.20,
+        8,
+        [0.62, 0.60, 0.68, 0.0],
+        [0.98, 0.98, 1.0, 0.04],
+        true,
+        true,
+        0.08,
+    );
+    // Draped shoulder mantle / cowl capelet (`Y = 0.56..0.76`)
+    push_frustum(
+        &mut m,
+        0.0,
+        -0.01,
+        0.54,
+        0.74,
+        0.29,
+        0.26,
+        0.20,
+        0.20,
+        8,
+        [0.74, 0.72, 0.78, 0.0],
+        [1.0, 1.0, 1.0, 0.05],
+        false,
+        true,
+        0.06,
+    );
+    // Outer hood shell wrapping sides & back of head (`Y = 0.66..0.88`, open in front for shadow face!)
+    push_frustum(
+        &mut m,
+        0.0,
+        -0.04,
+        0.68,
+        0.88,
+        0.21,
+        0.19,
+        0.18,
+        0.16,
+        8,
+        [0.78, 0.76, 0.84, 0.0],
+        [1.0, 1.0, 1.0, 0.05],
+        false,
+        true,
+        0.04,
+    );
+    // Right robe sleeve extending toward staff hand (`-X, +Z`)
+    push_limb(
+        &mut m,
+        Vec3::new(-0.18, 0.58, 0.02),
+        Vec3::new(-0.30, 0.50, 0.22),
+        0.10,
+        0.12,
+        6,
+        [0.92, 0.92, 0.96, 0.0],
+        [0.76, 0.74, 0.82, 0.0],
+        true,
+    );
+    // Left casting robe sleeve (`+X, +Z`)
+    push_limb(
+        &mut m,
+        Vec3::new(0.18, 0.58, 0.02),
+        Vec3::new(0.28, 0.50, 0.22),
+        0.10,
+        0.12,
+        6,
+        [0.92, 0.92, 0.96, 0.0],
+        [0.76, 0.74, 0.82, 0.0],
+        true,
+    );
+    m
+}
+
+/// Non-robe-tinted wizard head & sash details: royal gold waist sash/buckle,
+/// pitch-black hood face cavity, and twin glowing golden Magicka eyes!
+/// (Boots & gnarled 3D oak staff are articulated separately for true 3D stride & counter-swing!)
+pub fn build_wizard_details_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(180, 260);
+
+    // Royal gold waist sash & front buckle
+    let gold_hi = [1.0, 0.84, 0.30, 0.22];
+    let gold_lo = [0.68, 0.48, 0.14, 0.08];
+    push_frustum(&mut m, 0.0, 0.0, 0.36, 0.43, 0.278, 0.268, 0.268, 0.258, 8, gold_lo, gold_hi, false, false, 0.0);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.395, 0.275), Vec3::new(0.055, 0.045, 0.025), Vec3::ZERO, [1.0, 0.92, 0.46, 0.32], gold_lo);
+
+    // Pitch-black hood face shadow cavity (`Y = 0.64..0.86`, `z = +0.06..+0.18`)
+    let void_c = [0.03, 0.02, 0.06, 0.0];
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.75, 0.06), Vec3::new(0.155, 0.135, 0.145), 8, 4, void_c, void_c);
+
+    // Two crisp glowing golden-yellow Magicka eyes peering out of the dark hood!
+    let eye_col = [1.0, 0.90, 0.24, 0.98];
+    push_eye(&mut m, Vec3::new(-0.062, 0.75, 0.195), Vec3::new(0.028, 0.026, 0.022), eye_col);
+    push_eye(&mut m, Vec3::new(0.062, 0.75, 0.195), Vec3::new(0.028, 0.026, 0.022), eye_col);
+    m
+}
+
+/// Sculpted dark-leather articulated 3D Wizard Boot (instanced twice per wizard — Left & Right!).
+/// Sole sits flat on `Y = 0.0`, pointed toe faces `+Z`, ankle cuff rises to `Y = 0.22` beneath the cloak hem.
+pub fn build_wizard_boot_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(110, 160);
+    let boot_hi = [0.34, 0.24, 0.38, 0.06];
+    let boot_lo = [0.14, 0.10, 0.20, 0.0];
+    let buckle = [0.92, 0.76, 0.28, 0.22];
+
+    // Ankle cuff shaft (`Y = 0.07..0.22`)
+    push_frustum(&mut m, 0.0, -0.01, 0.07, 0.22, 0.075, 0.075, 0.082, 0.082, 6, boot_lo, boot_hi, false, true, 0.0);
+    // Chunky leather foot & rounded toe pointing `+Z` (`Y = 0.0..0.095`)
+    push_angled_box(&mut m, Vec3::new(0.0, 0.048, 0.055), Vec3::new(0.082, 0.048, 0.135), Vec3::ZERO, boot_hi, boot_lo);
+    // Subtle gold boot buckle accent on front instep
+    push_angled_box(&mut m, Vec3::new(0.0, 0.098, 0.08), Vec3::new(0.042, 0.018, 0.024), Vec3::ZERO, buckle, buckle);
+    m
+}
+
+/// Articulated gnarled 3D Oak Wizard Staff pivoted right at the hand grip `(0, 0, 0)`!
+/// Swings naturally in counter-phase during walking and thrusts forward when channeling spells.
+/// Arcane crystal orb tip sits at local `(0.0, 0.55, 0.12)`.
+pub fn build_wizard_staff_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(180, 260);
+    let wood_hi = [0.60, 0.40, 0.22, 0.0];
+    let wood_lo = [0.34, 0.20, 0.12, 0.0];
+    let gold_hi = [1.0, 0.86, 0.32, 0.24];
+    let gold_lo = [0.68, 0.48, 0.14, 0.08];
+
+    // Gnarled oak staff shaft passing through hand grip `(0, 0, 0)`
+    push_limb(
+        &mut m,
+        Vec3::new(0.0, -0.44, -0.06),
+        Vec3::new(0.0, 0.44, 0.10),
+        0.036,
+        0.046,
+        6,
+        wood_lo,
+        wood_hi,
+        true,
+    );
+    // Gold staff ferrule collar cradling the orb
+    push_limb(
+        &mut m,
+        Vec3::new(0.0, 0.40, 0.09),
+        Vec3::new(0.0, 0.48, 0.11),
+        0.058,
+        0.075,
+        6,
+        gold_lo,
+        gold_hi,
+        true,
+    );
+    // Faceted glowing arcane crystal orb at local `(0.0, 0.55, 0.12)`
+    push_ellipsoid(
+        &mut m,
+        Vec3::new(0.0, 0.55, 0.12),
+        Vec3::new(0.088, 0.098, 0.088),
+        6,
+        4,
+        [0.84, 0.98, 1.0, 0.94],
+        [0.36, 0.78, 1.0, 0.68],
+    );
+    m
+}
+
+/// Neutral-white hip-pivoted articulated 3D Leg & Boot (`Y = -0.36..0.0`, hip pivot at origin).
+/// Instanced twice per walking mob (`Skeleton`, `OilGoblin`, `DreadKnight`) and tinted cleanly via
+/// `PropInstance.tint` (ivory bone, dark moss-emerald, or dark forged steel)!
+pub fn build_mob_leg_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(100, 150);
+    let hi = [0.98, 0.98, 1.0, 0.06];
+    let lo = [0.58, 0.56, 0.64, 0.0];
+    let foot_hi = [0.82, 0.80, 0.88, 0.04];
+    let foot_lo = [0.42, 0.40, 0.48, 0.0];
+
+    // Upper-to-lower leg shaft hanging from hip `(0, 0, 0)` down to ankle `(0, -0.31, 0)`
+    push_frustum(&mut m, 0.0, 0.0, -0.31, 0.0, 0.068, 0.068, 0.078, 0.078, 6, lo, hi, false, true, 0.0);
+    // Grounded boot/foot planted at `Y = -0.36..-0.28`, toe pointing `+Z`
+    push_angled_box(&mut m, Vec3::new(0.0, -0.32, 0.055), Vec3::new(0.078, 0.042, 0.125), Vec3::ZERO, foot_hi, foot_lo);
+    m
+}
+
+/// Hat 0: Classic crooked/bent Magicka 3D pointed wizard hat (tinted by `robe_primary`!).
+pub fn build_hat_pointed_hood() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(220, 320);
+    // Wide flaring octagonal brim (`Y = 0.80..0.85`)
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.80,
+        0.85,
+        0.37,
+        0.37,
+        0.22,
+        0.22,
+        8,
+        [0.64, 0.62, 0.70, 0.0],
+        [0.98, 0.98, 1.0, 0.04],
+        true,
+        false,
+        0.05,
+    );
+    // Lower cone rising straight (`Y = 0.84..1.08`)
+    push_limb(
+        &mut m,
+        Vec3::new(0.0, 0.84, 0.0),
+        Vec3::new(0.03, 1.09, -0.04),
+        0.21,
+        0.13,
+        8,
+        [0.84, 0.84, 0.90, 0.0],
+        [1.0, 1.0, 1.0, 0.05],
+        false,
+    );
+    // Mid cone bending jauntily backward-left (`Y = 1.08..1.28`)
+    push_limb(
+        &mut m,
+        Vec3::new(0.03, 1.08, -0.04),
+        Vec3::new(0.11, 1.28, -0.15),
+        0.13,
+        0.065,
+        7,
+        [0.90, 0.90, 0.96, 0.0],
+        [1.0, 1.0, 1.0, 0.06],
+        false,
+    );
+    // Crooked floppy tip (`Y = 1.27..1.38`)
+    push_limb(
+        &mut m,
+        Vec3::new(0.11, 1.27, -0.15),
+        Vec3::new(0.18, 1.35, -0.24),
+        0.065,
+        0.012,
+        6,
+        [0.92, 0.92, 0.98, 0.0],
+        [1.0, 1.0, 1.0, 0.08],
+        true,
+    );
+    m
+}
+
+/// Hat 1: Goofy dented steel 3D Tin Bucket Helm (metallic silver-grey, untinted).
+pub fn build_hat_tin_bucket() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(180, 260);
+    let steel_hi = [0.78, 0.82, 0.92, 0.25];
+    let steel_lo = [0.36, 0.40, 0.50, 0.08];
+    // Cylindrical bucket shell (`Y = 0.72..1.14`)
+    push_frustum(&mut m, 0.0, 0.02, 0.72, 1.14, 0.24, 0.24, 0.21, 0.21, 10, steel_lo, steel_hi, false, true, 0.05);
+    // Rolled bottom lip
+    push_frustum(&mut m, 0.0, 0.02, 0.70, 0.75, 0.265, 0.265, 0.255, 0.255, 10, steel_hi, steel_hi, true, true, 0.0);
+    // Dark front eye-slit bar on `+Z`
+    push_angled_box(&mut m, Vec3::new(0.0, 0.86, 0.235), Vec3::new(0.12, 0.025, 0.02), Vec3::ZERO, [0.05, 0.04, 0.09, 0.0], [0.02, 0.02, 0.04, 0.0]);
+    // Wire bail ear studs
+    push_angled_box(&mut m, Vec3::new(-0.24, 0.94, 0.02), Vec3::new(0.03, 0.03, 0.03), Vec3::ZERO, steel_hi, steel_lo);
+    push_angled_box(&mut m, Vec3::new(0.24, 0.94, 0.02), Vec3::new(0.03, 0.03, 0.03), Vec3::ZERO, steel_hi, steel_lo);
+    m
+}
+
+/// Hat 2: Radiant 5-point jagged golden 3D Spark Crown (untinted gold, emissive!).
+pub fn build_hat_spark_crown() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(200, 300);
+    let gold_hi = [1.0, 0.88, 0.30, 0.55];
+    let gold_lo = [0.76, 0.52, 0.14, 0.25];
+    // Crown band (`Y = 0.82..0.93`)
+    push_frustum(&mut m, 0.0, 0.0, 0.82, 0.93, 0.21, 0.21, 0.22, 0.22, 10, gold_lo, gold_hi, false, true, 0.0);
+    // 5 jagged lightning spires around the band
+    for i in 0..5 {
+        let ang = (i as f32 / 5.0) * TAU + FRAC_PI_2;
+        let bx = ang.cos() * 0.19;
+        let bz = ang.sin() * 0.19;
+        let tip_h = if i == 0 { 1.18 } else { 1.12 };
+        push_limb(
+            &mut m,
+            Vec3::new(bx, 0.91, bz),
+            Vec3::new(bx * 1.18, tip_h, bz * 1.18),
+            0.048,
+            0.010,
+            4,
+            gold_hi,
+            [1.0, 0.98, 0.72, 0.95],
+            true,
+        );
+    }
+    m
+}
+
+/// Hat 3: Grim-cute 3D Plague Doctor wide-brim hat + curved aged-ivory beak mask (untinted).
+pub fn build_hat_plague_beak() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(220, 320);
+    let dark_hi = [0.22, 0.20, 0.28, 0.04];
+    let dark_lo = [0.10, 0.09, 0.16, 0.0];
+    let gold = [0.95, 0.78, 0.28, 0.22];
+    // Wide flat gothic plague hat brim + crown
+    push_frustum(&mut m, 0.0, 0.0, 0.84, 0.88, 0.36, 0.36, 0.34, 0.34, 10, dark_lo, dark_hi, true, true, 0.0);
+    push_frustum(&mut m, 0.0, 0.0, 0.88, 1.06, 0.21, 0.21, 0.19, 0.19, 8, dark_lo, dark_hi, false, true, 0.0);
+    push_frustum(&mut m, 0.0, 0.0, 0.88, 0.93, 0.22, 0.22, 0.215, 0.215, 8, gold, gold, false, false, 0.0);
+    // Sculpted tapered aged-ivory beak projecting boldly forward (`+Z`)!
+    let ivory_hi = [0.96, 0.92, 0.82, 0.08];
+    let ivory_lo = [0.68, 0.62, 0.52, 0.0];
+    push_limb(
+        &mut m,
+        Vec3::new(0.0, 0.74, 0.14),
+        Vec3::new(0.0, 0.67, 0.42),
+        0.095,
+        0.020,
+        6,
+        ivory_hi,
+        ivory_lo,
+        true,
+    );
+    // Gleaming round dark-amber plague lenses
+    let lens = [1.0, 0.86, 0.38, 0.82];
+    push_eye(&mut m, Vec3::new(-0.075, 0.76, 0.20), Vec3::new(0.032, 0.032, 0.025), lens);
+    push_eye(&mut m, Vec3::new(0.075, 0.76, 0.20), Vec3::new(0.032, 0.032, 0.025), lens);
+    m
+}
+
+/// Hat 4: Twin curved 3D Jester Cowl horns tipped with gleaming golden bells (`tint = robe_primary`).
+pub fn build_hat_jester_cowl() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(220, 320);
+    // Snug jester cap
+    push_frustum(&mut m, 0.0, 0.0, 0.80, 0.94, 0.23, 0.22, 0.19, 0.19, 8, [0.76, 0.74, 0.82, 0.0], [1.0, 1.0, 1.0, 0.05], false, true, 0.06);
+    // Left & right sweeping curved jester horns
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_limb(
+            &mut m,
+            Vec3::new(sign * 0.12, 0.90, 0.0),
+            Vec3::new(sign * 0.28, 1.12, -0.04),
+            0.09,
+            0.055,
+            6,
+            [0.86, 0.86, 0.92, 0.0],
+            [1.0, 1.0, 1.0, 0.06],
+            false,
+        );
+        push_limb(
+            &mut m,
+            Vec3::new(sign * 0.28, 1.12, -0.04),
+            Vec3::new(sign * 0.38, 1.02, 0.04),
+            0.055,
+            0.022,
+            5,
+            [0.92, 0.92, 0.98, 0.0],
+            [1.0, 1.0, 1.0, 0.08],
+            true,
+        );
+        // Gleaming bright bell tip (high emissive lift so it pops cleanly!)
+        push_ellipsoid(
+            &mut m,
+            Vec3::new(sign * 0.40, 1.00, 0.05),
+            Vec3::splat(0.055),
+            6,
+            4,
+            [1.0, 0.92, 0.45, 0.72],
+            [0.88, 0.72, 0.25, 0.45],
+        );
+    }
+    m
+}
+
+// =============================================================================
+// 2. ALL 7 3D MOBS & COLOSSAL RELIQUARY LICH BOSS
+// =============================================================================
+
+/// 3D Crypt Skeleton: sculpted ivory skull with blazing red eye sockets, slender ribcage & bone legs,
+/// flowing tattered crimson back-cape, notched 3D iron sword & cracked buckler shield!
+pub fn build_skeleton_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(420, 620);
+    let bone_hi = [0.96, 0.93, 0.86, 0.06];
+    let bone_lo = [0.62, 0.58, 0.52, 0.0];
+    let socket = [0.04, 0.03, 0.06, 0.0];
+    let cape_hi = [0.76, 0.16, 0.24, 0.04];
+    let cape_lo = [0.34, 0.07, 0.14, 0.0];
+    let steel_hi = [0.84, 0.88, 0.98, 0.28];
+    let steel_lo = [0.40, 0.44, 0.56, 0.06];
+    let bronze = [0.78, 0.58, 0.24, 0.15];
+
+    // (Articulated bone legs are instanced via `MobLeg` at hip height `Y = 0.38`!)
+    // Pelvis + spine + sculpted ribcage (`Y = 0.36..0.78`)
+    push_angled_box(&mut m, Vec3::new(0.0, 0.40, 0.0), Vec3::new(0.14, 0.055, 0.08), Vec3::ZERO, bone_hi, bone_lo);
+    push_limb(&mut m, Vec3::new(0.0, 0.42, -0.02), Vec3::new(0.0, 0.82, 0.03), 0.045, 0.042, 6, bone_lo, bone_hi, false);
+    for &ry in &[0.52_f32, 0.62, 0.72] {
+        let rw = if ry > 0.68 { 0.18 } else { 0.155 };
+        push_angled_box(&mut m, Vec3::new(0.0, ry, 0.02), Vec3::new(rw, 0.032, 0.10), Vec3::ZERO, bone_hi, bone_lo);
+    }
+
+    // Sculpted faceted 3D ivory Skull (`Y = 0.84..1.10`) with jaw & blazing red eye sockets!
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.96, 0.05), Vec3::new(0.155, 0.145, 0.155), 8, 5, bone_hi, bone_lo);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.84, 0.11), Vec3::new(0.085, 0.045, 0.075), Vec3::ZERO, bone_hi, bone_lo);
+    push_angled_box(&mut m, Vec3::new(-0.06, 0.96, 0.185), Vec3::new(0.038, 0.034, 0.022), Vec3::ZERO, socket, socket);
+    push_angled_box(&mut m, Vec3::new(0.06, 0.96, 0.185), Vec3::new(0.038, 0.034, 0.022), Vec3::ZERO, socket, socket);
+    let red_eye = [1.0, 0.24, 0.16, 0.98];
+    push_eye(&mut m, Vec3::new(-0.06, 0.96, 0.205), Vec3::new(0.022, 0.020, 0.015), red_eye);
+    push_eye(&mut m, Vec3::new(0.06, 0.96, 0.205), Vec3::new(0.022, 0.020, 0.015), red_eye);
+
+    // Flowing tattered crimson back-cape (`z = -0.10..-0.28`, unmistakable silhouette!)
+    push_angled_box(
+        &mut m,
+        Vec3::new(0.0, 0.48, -0.18),
+        Vec3::new(0.24, 0.34, 0.03),
+        Vec3::new(0.22, 0.0, 0.0),
+        cape_hi,
+        cape_lo,
+    );
+    push_angled_box(&mut m, Vec3::new(0.0, 0.78, -0.04), Vec3::new(0.22, 0.05, 0.12), Vec3::ZERO, cape_hi, cape_lo);
+
+    // Skeletal arms
+    push_limb(&mut m, Vec3::new(-0.20, 0.74, 0.0), Vec3::new(-0.28, 0.56, 0.18), 0.035, 0.032, 5, bone_hi, bone_lo, true);
+    push_limb(&mut m, Vec3::new(0.20, 0.74, 0.0), Vec3::new(0.26, 0.56, 0.16), 0.035, 0.032, 5, bone_hi, bone_lo, true);
+
+    // Notched gleaming steel 3D sword held forward-right (`-X`, reaching forward `+Z`!)
+    push_angled_box(&mut m, Vec3::new(-0.29, 0.56, 0.20), Vec3::new(0.09, 0.028, 0.03), Vec3::new(0.35, 0.0, 0.0), bronze, bronze);
+    push_angled_box(&mut m, Vec3::new(-0.29, 0.68, 0.42), Vec3::new(0.035, 0.045, 0.24), Vec3::new(-0.42, 0.0, 0.0), steel_hi, steel_lo);
+
+    // Cracked round-hex iron buckler on left arm (`+X`)
+    push_angled_box(&mut m, Vec3::new(0.28, 0.54, 0.22), Vec3::new(0.04, 0.18, 0.16), Vec3::new(0.0, 0.35, 0.0), steel_hi, steel_lo);
+    push_angled_box(&mut m, Vec3::new(0.30, 0.54, 0.24), Vec3::new(0.03, 0.055, 0.055), Vec3::new(0.0, 0.35, 0.0), bronze, bronze);
+    m
+}
+
+/// 3D Oil-Pot Goblin: squat hunched dark-emerald gremlin, sharp angled 3D pointed ears,
+/// glowing amber eyes, brown leather belt/pack, clutching a 3D iron-banded oil jug out front!
+pub fn build_oil_goblin_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(380, 560);
+    let skin_hi = [0.46, 0.74, 0.30, 0.04];
+    let skin_lo = [0.22, 0.40, 0.16, 0.0];
+    let leather_hi = [0.48, 0.30, 0.18, 0.0];
+    let leather_lo = [0.26, 0.15, 0.10, 0.0];
+    let jug_hi = [0.34, 0.26, 0.44, 0.24];
+    let jug_lo = [0.14, 0.10, 0.22, 0.10];
+    let iron = [0.54, 0.58, 0.68, 0.18];
+
+    // (Articulated goblin legs are instanced via `MobLeg` at hip height `Y = 0.28`!)
+    // Squat hunched gremlin torso + leather belt & backpack
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.44, -0.02), Vec3::new(0.22, 0.20, 0.19), 8, 4, skin_hi, skin_lo);
+    push_frustum(&mut m, 0.0, -0.02, 0.30, 0.38, 0.225, 0.195, 0.225, 0.195, 8, leather_lo, leather_hi, false, false, 0.0);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.48, -0.22), Vec3::new(0.14, 0.14, 0.09), Vec3::ZERO, leather_hi, leather_lo);
+
+    // Big hunched goblin head (`Y = 0.58..0.84, z = +0.08`) + sneaky nose + blazing amber eyes!
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.70, 0.08), Vec3::new(0.19, 0.145, 0.175), 8, 4, skin_hi, skin_lo);
+    push_limb(&mut m, Vec3::new(0.0, 0.68, 0.22), Vec3::new(0.0, 0.64, 0.33), 0.048, 0.014, 5, skin_hi, skin_lo, true);
+    let amber = [1.0, 0.86, 0.22, 0.98];
+    push_eye(&mut m, Vec3::new(-0.075, 0.73, 0.24), Vec3::new(0.032, 0.026, 0.022), amber);
+    push_eye(&mut m, Vec3::new(0.075, 0.73, 0.24), Vec3::new(0.032, 0.026, 0.022), amber);
+
+    // Huge sharp angled 3D pointed goblin ears sweeping out left & right!
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_limb(
+            &mut m,
+            Vec3::new(sign * 0.15, 0.72, 0.05),
+            Vec3::new(sign * 0.40, 0.82, -0.04),
+            0.065,
+            0.012,
+            4,
+            skin_hi,
+            [0.62, 0.88, 0.42, 0.06],
+            true,
+        );
+    }
+
+    // Gremlin arms clutching a big 3D iron-banded dark-glass oil jug out front (`z = +0.29`)!
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_limb(&mut m, Vec3::new(sign * 0.20, 0.50, 0.04), Vec3::new(sign * 0.16, 0.44, 0.26), 0.05, 0.048, 5, skin_hi, skin_lo, true);
+    }
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.44, 0.29), Vec3::new(0.16, 0.17, 0.15), 8, 5, jug_hi, jug_lo);
+    push_frustum(&mut m, 0.0, 0.29, 0.40, 0.48, 0.168, 0.158, 0.168, 0.158, 8, iron, iron, false, false, 0.0);
+    // Jug neck & glowing burning fuse wick at `(0.0, 0.68, 0.29)`
+    push_frustum(&mut m, 0.0, 0.29, 0.58, 0.67, 0.065, 0.065, 0.052, 0.052, 6, leather_lo, leather_hi, false, true, 0.0);
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.70, 0.29), Vec3::new(0.055, 0.07, 0.055), 6, 3, [1.0, 0.76, 0.22, 0.98], [1.0, 0.36, 0.08, 0.95]);
+    m
+}
+
+/// 3D Iron-Clad Dread Knight: broad imposing horned dark-steel armor, curved silver horns,
+/// blazing crimson visor slit, huge angled silver-trimmed frontal heater shield & heavy greatsword!
+pub fn build_dread_knight_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(480, 700);
+    let steel_hi = [0.46, 0.50, 0.62, 0.20];
+    let steel_lo = [0.18, 0.20, 0.28, 0.05];
+    let silver = [0.88, 0.92, 1.0, 0.38];
+    let crimson = [1.0, 0.20, 0.24, 0.98];
+    let crest_red = [0.76, 0.16, 0.24, 0.12];
+
+    // (Articulated dark-steel armored greaves are instanced via `MobLeg` at hip height `Y = 0.39`!)
+    // Broad armored dark-steel cuirass & waist tassets (`Y = 0.38..0.90`)
+    push_frustum(&mut m, 0.0, 0.0, 0.38, 0.90, 0.24, 0.20, 0.30, 0.24, 8, steel_lo, steel_hi, true, true, 0.04);
+    // Massive rounded steel shoulder pauldrons with silver trim
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_ellipsoid(&mut m, Vec3::new(sign * 0.32, 0.82, 0.0), Vec3::new(0.14, 0.13, 0.15), 7, 4, silver, steel_lo);
+    }
+
+    // Sculpted Knight Greathelm (`Y = 0.88..1.18`) + blazing crimson visor slit!
+    push_frustum(&mut m, 0.0, 0.02, 0.88, 1.18, 0.19, 0.20, 0.16, 0.17, 8, steel_lo, steel_hi, false, true, 0.04);
+    push_angled_box(&mut m, Vec3::new(0.0, 1.02, 0.20), Vec3::new(0.11, 0.024, 0.025), Vec3::ZERO, crimson, crimson);
+    // Curved sweeping silver knight horns!
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_limb(&mut m, Vec3::new(sign * 0.14, 1.08, 0.02), Vec3::new(sign * 0.30, 1.18, 0.08), 0.05, 0.032, 5, steel_hi, silver, false);
+        push_limb(&mut m, Vec3::new(sign * 0.30, 1.18, 0.08), Vec3::new(sign * 0.34, 1.34, 0.16), 0.032, 0.008, 5, silver, silver, true);
+    }
+
+    // HUGE angled 3D silver-trimmed frontal Heater Shield (`z = +0.34`, unmistakably armored!)
+    push_angled_box(&mut m, Vec3::new(0.14, 0.54, 0.34), Vec3::new(0.28, 0.34, 0.055), Vec3::new(-0.08, 0.18, 0.0), silver, steel_lo);
+    push_angled_box(&mut m, Vec3::new(0.14, 0.54, 0.37), Vec3::new(0.22, 0.28, 0.035), Vec3::new(-0.08, 0.18, 0.0), steel_hi, steel_lo);
+    push_angled_box(&mut m, Vec3::new(0.15, 0.56, 0.395), Vec3::new(0.06, 0.18, 0.02), Vec3::new(-0.08, 0.18, 0.0), crest_red, crest_red);
+
+    // Heavy forged 3D Greatsword held on right side (`-X`)
+    push_angled_box(&mut m, Vec3::new(-0.34, 0.58, 0.16), Vec3::new(0.14, 0.035, 0.04), Vec3::new(0.32, 0.0, 0.0), silver, steel_lo);
+    push_angled_box(&mut m, Vec3::new(-0.34, 0.88, 0.36), Vec3::new(0.045, 0.36, 0.075), Vec3::new(0.45, 0.0, 0.0), silver, steel_hi);
+    m
+}
+
+/// 3D Necromancer Acolyte: tall gaunt dark-violet draped robe, pale 3D skull mask with glowing
+/// purple eyes, and tall ornate 3D bone staff crowned with a pulsing violet soul-crystal!
+pub fn build_necromancer_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(380, 560);
+    let robe_hi = [0.36, 0.16, 0.56, 0.06];
+    let robe_lo = [0.12, 0.06, 0.22, 0.0];
+    let trim_v = [0.68, 0.34, 0.98, 0.28];
+    let bone_hi = [0.92, 0.89, 0.82, 0.08];
+    let bone_lo = [0.56, 0.52, 0.48, 0.0];
+
+    // Tall gaunt dark-violet draped robe (`Y = 0.04..0.92`)
+    push_frustum(&mut m, 0.0, 0.0, 0.04, 0.90, 0.31, 0.29, 0.17, 0.17, 8, robe_lo, robe_hi, true, true, 0.09);
+    // Pointed arcane shoulder mantle + violet rune trim
+    push_frustum(&mut m, 0.0, 0.0, 0.72, 0.92, 0.28, 0.24, 0.18, 0.18, 8, robe_hi, trim_v, false, true, 0.05);
+
+    // Tall pointed cultist hood + pale sculpted 3D skull mask + blazing purple eyes!
+    push_frustum(&mut m, 0.0, -0.04, 0.88, 1.24, 0.21, 0.20, 0.06, 0.08, 7, robe_hi, robe_lo, false, true, 0.04);
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.98, 0.08), Vec3::new(0.125, 0.135, 0.125), 8, 4, bone_hi, bone_lo);
+    let purp_eye = [0.88, 0.42, 1.0, 0.98];
+    push_eye(&mut m, Vec3::new(-0.05, 0.99, 0.195), Vec3::new(0.026, 0.024, 0.02), purp_eye);
+    push_eye(&mut m, Vec3::new(0.05, 0.99, 0.195), Vec3::new(0.026, 0.024, 0.02), purp_eye);
+
+    // Gaunt sleeves
+    push_limb(&mut m, Vec3::new(-0.18, 0.80, 0.02), Vec3::new(-0.30, 0.66, 0.20), 0.08, 0.10, 6, robe_hi, robe_lo, true);
+    push_limb(&mut m, Vec3::new(0.18, 0.80, 0.02), Vec3::new(0.24, 0.68, 0.22), 0.08, 0.10, 6, robe_hi, robe_lo, true);
+
+    // Tall ornate 3D Bone Staff (`x = -0.32, z = +0.22`, rising to `Y = 1.38`) + pulsing violet soul-crystal!
+    push_limb(&mut m, Vec3::new(-0.30, 0.04, 0.18), Vec3::new(-0.33, 1.22, 0.24), 0.036, 0.042, 6, bone_lo, bone_hi, true);
+    // Bone cradle prongs
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_limb(
+            &mut m,
+            Vec3::new(-0.33, 1.18, 0.24),
+            Vec3::new(-0.33 + sign * 0.11, 1.36, 0.26),
+            0.028,
+            0.012,
+            4,
+            bone_hi,
+            bone_hi,
+            true,
+        );
+    }
+    push_ellipsoid(
+        &mut m,
+        Vec3::new(-0.33, 1.34, 0.25),
+        Vec3::new(0.095, 0.115, 0.095),
+        6,
+        4,
+        [0.92, 0.56, 1.0, 0.98],
+        [0.48, 0.18, 0.92, 0.82],
+    );
+    m
+}
+
+/// 3D Frost Wraith: hovering jagged crystalline spectral torso, sharp icy-cyan crown horns,
+/// glowing white-blue eyes, and twin floating jagged 3D ice-scythe blades!
+pub fn build_frost_wraith_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(380, 560);
+    let ice_hi = [0.68, 0.96, 1.0, 0.52];
+    let ice_mid = [0.28, 0.72, 0.96, 0.34];
+    let ice_lo = [0.12, 0.28, 0.58, 0.16];
+    let white_ice = [0.92, 0.99, 1.0, 0.98];
+
+    // Jagged inverted-cone spectral tail + faceted icy torso (`Y = 0.04..0.96`)
+    push_frustum(&mut m, 0.0, 0.0, 0.04, 0.48, 0.04, 0.04, 0.24, 0.22, 6, ice_lo, ice_mid, true, false, 0.10);
+    push_frustum(&mut m, 0.0, 0.0, 0.48, 0.94, 0.24, 0.22, 0.18, 0.18, 6, ice_mid, ice_hi, false, true, 0.08);
+
+    // Faceted frost-crystal skull head + blazing white-cyan eyes
+    push_ellipsoid(&mut m, Vec3::new(0.0, 1.00, 0.04), Vec3::new(0.16, 0.15, 0.15), 6, 4, ice_hi, ice_mid);
+    push_eye(&mut m, Vec3::new(-0.06, 1.01, 0.175), Vec3::new(0.032, 0.024, 0.022), white_ice);
+    push_eye(&mut m, Vec3::new(0.06, 1.01, 0.175), Vec3::new(0.032, 0.024, 0.022), white_ice);
+
+    // Sharp sweeping icy-cyan crystalline crown horns!
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_limb(&mut m, Vec3::new(sign * 0.10, 1.08, 0.0), Vec3::new(sign * 0.28, 1.34, -0.06), 0.05, 0.010, 4, ice_hi, white_ice, true);
+    }
+    push_limb(&mut m, Vec3::new(0.0, 1.12, -0.02), Vec3::new(0.0, 1.32, -0.08), 0.045, 0.010, 4, ice_hi, white_ice, true);
+
+    // Twin floating jagged 3D ice-scythe blades hovering at left & right!
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_angled_box(
+            &mut m,
+            Vec3::new(sign * 0.36, 0.64, 0.20),
+            Vec3::new(0.04, 0.26, 0.09),
+            Vec3::new(0.45, sign * 0.25, sign * 0.35),
+            white_ice,
+            ice_mid,
+        );
+        push_limb(
+            &mut m,
+            Vec3::new(sign * 0.38, 0.56, 0.26),
+            Vec3::new(sign * 0.26, 0.36, 0.44),
+            0.055,
+            0.008,
+            4,
+            ice_hi,
+            white_ice,
+            true,
+        );
+    }
+    m
+}
+
+/// 3D Reliquary Lich Boss (drawn at `1.65×` colossal sovereign scale!):
+/// Towering skeletal monarch in royal crimson-and-gold draped vestments, sculpted skull head with
+/// multi-pronged golden crown & blazing emerald eyes, and towering golden-bone scepter!
+pub fn build_reliquary_lich_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(540, 800);
+    let vest_hi = [0.76, 0.14, 0.26, 0.08];
+    let vest_lo = [0.24, 0.05, 0.14, 0.0];
+    let violet = [0.46, 0.18, 0.72, 0.16];
+    let gold_hi = [1.0, 0.86, 0.30, 0.45];
+    let gold_lo = [0.68, 0.46, 0.12, 0.14];
+    let bone_hi = [0.96, 0.94, 0.88, 0.10];
+    let bone_lo = [0.58, 0.54, 0.50, 0.0];
+    let soul_green = [0.28, 1.0, 0.62, 0.98];
+
+    // Towering royal crimson & violet cathedral robes (`Y = 0.04..1.02`)
+    push_frustum(&mut m, 0.0, 0.0, 0.04, 0.96, 0.38, 0.34, 0.24, 0.22, 8, vest_lo, vest_hi, true, true, 0.08);
+    // Gold front stole & violet cathedral collar
+    push_angled_box(&mut m, Vec3::new(0.0, 0.52, 0.28), Vec3::new(0.09, 0.44, 0.03), Vec3::new(-0.12, 0.0, 0.0), gold_hi, gold_lo);
+    push_frustum(&mut m, 0.0, -0.02, 0.84, 1.06, 0.34, 0.30, 0.24, 0.24, 8, violet, gold_hi, false, true, 0.06);
+
+    // Massive spiked golden royal pauldrons
+    for sign in [-1.0_f32, 1.0_f32] {
+        push_ellipsoid(&mut m, Vec3::new(sign * 0.34, 0.94, 0.0), Vec3::new(0.15, 0.13, 0.16), 7, 4, gold_hi, vest_lo);
+        push_limb(&mut m, Vec3::new(sign * 0.38, 0.98, 0.0), Vec3::new(sign * 0.50, 1.16, 0.0), 0.045, 0.010, 4, gold_hi, gold_hi, true);
+    }
+
+    // Imposing sculpted Lich Skull (`Y = 1.02..1.32`) with blazing emerald soul eyes!
+    push_ellipsoid(&mut m, Vec3::new(0.0, 1.16, 0.06), Vec3::new(0.17, 0.16, 0.17), 8, 5, bone_hi, bone_lo);
+    push_angled_box(&mut m, Vec3::new(0.0, 1.03, 0.13), Vec3::new(0.09, 0.05, 0.08), Vec3::ZERO, bone_hi, bone_lo);
+    push_eye(&mut m, Vec3::new(-0.065, 1.17, 0.22), Vec3::new(0.034, 0.028, 0.024), soul_green);
+    push_eye(&mut m, Vec3::new(0.065, 1.17, 0.22), Vec3::new(0.034, 0.028, 0.024), soul_green);
+
+    // Multi-pronged 6-spike Royal Golden Crown (`Y = 1.26..1.52`)!
+    push_frustum(&mut m, 0.0, 0.05, 1.26, 1.36, 0.175, 0.175, 0.19, 0.19, 8, gold_lo, gold_hi, false, true, 0.0);
+    for i in 0..6 {
+        let ang = (i as f32 / 6.0) * TAU;
+        let bx = ang.cos() * 0.17;
+        let bz = 0.05 + ang.sin() * 0.17;
+        let h = if i % 2 == 0 { 1.54 } else { 1.46 };
+        push_limb(&mut m, Vec3::new(bx, 1.34, bz), Vec3::new(bx * 1.12, h, bz), 0.042, 0.008, 4, gold_hi, [1.0, 0.96, 0.65, 0.85], true);
+    }
+
+    // Towering Golden-Bone Necromantic Scepter (`x = -0.40, z = +0.24`) topped with blazing emerald soul cage!
+    push_limb(&mut m, Vec3::new(-0.36, 0.04, 0.18), Vec3::new(-0.42, 1.34, 0.26), 0.045, 0.052, 6, gold_lo, gold_hi, true);
+    push_frustum(&mut m, -0.42, 0.26, 1.26, 1.38, 0.08, 0.08, 0.13, 0.13, 6, gold_lo, gold_hi, false, true, 0.0);
+    push_ellipsoid(&mut m, Vec3::new(-0.42, 1.46, 0.26), Vec3::new(0.11, 0.13, 0.11), 6, 4, soul_green, [0.46, 0.18, 0.92, 0.90]);
+    m
+}
+
+/// 3D Hub Training Dummy: oak T-post, burlap-wrapped 3D straw torso, crimson-white bullseye target & straw head!
+pub fn build_training_dummy_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    let wood_hi = [0.56, 0.36, 0.20, 0.0];
+    let wood_lo = [0.32, 0.18, 0.10, 0.0];
+    let straw_hi = [0.82, 0.68, 0.42, 0.04];
+    let straw_lo = [0.52, 0.40, 0.24, 0.0];
+    let red = [0.92, 0.20, 0.24, 0.12];
+    let white = [0.96, 0.94, 0.90, 0.08];
+
+    // Cross wooden base planted on `Y = 0.0` + center stake + T-arms
+    push_angled_box(&mut m, Vec3::new(0.0, 0.04, 0.0), Vec3::new(0.30, 0.04, 0.07), Vec3::ZERO, wood_hi, wood_lo);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.04, 0.0), Vec3::new(0.07, 0.04, 0.30), Vec3::ZERO, wood_hi, wood_lo);
+    push_frustum(&mut m, 0.0, 0.0, 0.04, 0.96, 0.065, 0.065, 0.055, 0.055, 6, wood_lo, wood_hi, false, true, 0.0);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.68, 0.0), Vec3::new(0.38, 0.045, 0.045), Vec3::ZERO, wood_hi, wood_lo);
+
+    // Burlap stuffed straw torso (`Y = 0.36..0.82`) + crisp 3D bullseye target on `+Z`!
+    push_frustum(&mut m, 0.0, 0.0, 0.36, 0.80, 0.20, 0.17, 0.22, 0.18, 8, straw_lo, straw_hi, true, true, 0.04);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.58, 0.19), Vec3::new(0.14, 0.14, 0.02), Vec3::ZERO, red, red);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.58, 0.205), Vec3::new(0.09, 0.09, 0.015), Vec3::ZERO, white, white);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.58, 0.215), Vec3::new(0.045, 0.045, 0.012), Vec3::ZERO, red, red);
+
+    // Round stuffed burlap head + button eyes
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.96, 0.0), Vec3::new(0.15, 0.15, 0.15), 8, 4, straw_hi, straw_lo);
+    let btn = [0.08, 0.06, 0.12, 0.0];
+    push_eye(&mut m, Vec3::new(-0.055, 0.97, 0.145), Vec3::new(0.022, 0.022, 0.015), btn);
+    push_eye(&mut m, Vec3::new(0.055, 0.97, 0.145), Vec3::new(0.022, 0.022, 0.015), btn);
+    m
+}
+
+/// 3D Floating Flaming Friendly Skull (summoned by BoneSpark relic!): ivory skull + blazing amber eyes!
+pub fn build_friendly_skull_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(180, 260);
+    let bone_hi = [1.0, 0.96, 0.86, 0.20];
+    let bone_lo = [0.76, 0.62, 0.46, 0.08];
+    let flame_eye = [1.0, 0.84, 0.22, 0.98];
+
+    push_ellipsoid(&mut m, Vec3::new(0.0, 0.26, 0.0), Vec3::new(0.20, 0.19, 0.20), 8, 5, bone_hi, bone_lo);
+    push_angled_box(&mut m, Vec3::new(0.0, 0.10, 0.07), Vec3::new(0.11, 0.06, 0.10), Vec3::ZERO, bone_hi, bone_lo);
+    push_eye(&mut m, Vec3::new(-0.075, 0.27, 0.19), Vec3::new(0.042, 0.036, 0.025), flame_eye);
+    push_eye(&mut m, Vec3::new(0.075, 0.27, 0.19), Vec3::new(0.042, 0.036, 0.025), flame_eye);
+    // Tiny flaming crest ridge on skull crown
+    push_limb(&mut m, Vec3::new(0.0, 0.42, -0.02), Vec3::new(0.0, 0.62, -0.06), 0.10, 0.015, 5, [1.0, 0.52, 0.14, 0.92], [1.0, 0.92, 0.36, 0.98], true);
+    m
+}
+
+/// Validate that a `CpuMesh` is non-empty, triangle-aligned, has valid index bounds & unit-length normals.
+#[cfg(test)]
+pub fn assert_mesh_valid(name: &str, m: &CpuMesh) {
+    assert!(!m.vertices.is_empty(), "{name} mesh had no vertices");
+    assert!(!m.indices.is_empty(), "{name} mesh had no indices");
+    assert_eq!(m.indices.len() % 3, 0, "{name} indices not multiple of 3");
+    let vlen = m.vertices.len() as u32;
+    for &idx in &m.indices {
+        assert!(idx < vlen, "{name} index {idx} out of bounds {vlen}");
+    }
+    for (vi, WorldVertex { pos, normal, .. }) in m.vertices.iter().enumerate() {
+        assert!(
+            pos.iter().all(|v| v.is_finite()),
+            "{name} vert {vi} non-finite pos: {pos:?}"
+        );
+        let nlen = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        assert!(
+            (nlen - 1.0).abs() < 0.05,
+            "{name} vert {vi} normal not unit length: {normal:?} (len={nlen})"
+        );
+    }
+}

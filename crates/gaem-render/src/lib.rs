@@ -20,6 +20,7 @@
 
 pub mod atlas;
 pub mod mesh;
+pub mod models;
 pub mod particles;
 pub mod shaders;
 
@@ -43,7 +44,6 @@ const MAX_LIGHTS: usize = 12;
 const MAX_SHADOW_LIGHTS: usize = 4;
 const MAX_OCCLUDERS: usize = 24;
 
-const FLAG_ROBE_SWAP: f32 = 1.0;
 const FLAG_EMISSIVE: f32 = 2.0;
 const FLAG_FLAT_XZ: f32 = 4.0;
 const FLAG_UNLIT: f32 = 8.0;
@@ -243,6 +243,49 @@ impl GpuMesh {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum CharModel {
+    WizardRobe = 0,
+    WizardDetails = 1,
+    HatPointedHood = 2,
+    HatTinBucket = 3,
+    HatSparkCrown = 4,
+    HatPlagueBeak = 5,
+    HatJesterCowl = 6,
+    Skeleton = 7,
+    OilGoblin = 8,
+    DreadKnight = 9,
+    Necromancer = 10,
+    FrostWraith = 11,
+    ReliquaryLich = 12,
+    TrainingDummy = 13,
+    FriendlySkull = 14,
+    WizardBoot = 15,
+    WizardStaff = 16,
+    MobLeg = 17,
+}
+
+const CHAR_MODEL_COUNT: usize = 18;
+
+struct CharMeshBatch {
+    mesh: GpuMesh,
+    buf: DynamicBuffer<PropInstance>,
+    insts: Vec<PropInstance>,
+    uploaded: u32,
+}
+
+impl CharMeshBatch {
+    fn new(device: &wgpu::Device, label: &'static str, cpu: &CpuMesh, cap: usize) -> Self {
+        Self {
+            mesh: GpuMesh::from_cpu(device, label, cpu),
+            buf: DynamicBuffer::new(device, label, wgpu::BufferUsages::VERTEX, cap),
+            insts: Vec::with_capacity(cap),
+            uploaded: 0,
+        }
+    }
+}
+
 struct RenderTargets {
     swap_w: u32,
     swap_h: u32,
@@ -324,6 +367,9 @@ pub struct Renderer {
     mesh_dome: GpuMesh,
     mesh_ice_cube: GpuMesh,
 
+    // Pre-built procedural 3D character, hat, mob & Reliquary Lich boss models (15 modular meshes!)
+    char_batches: [CharMeshBatch; CHAR_MODEL_COUNT],
+
     // Dynamic instance buffers
     inst_boulder_buf: DynamicBuffer<PropInstance>,
     inst_cask_buf: DynamicBuffer<PropInstance>,
@@ -359,8 +405,10 @@ pub struct Renderer {
     /// Safe-area insets `[top, right, bottom, left]` in physical swapchain pixels (for iOS standalone fullscreen).
     safe_insets: [f32; 4],
 
-    // Rolling 3D boulder spin angles keyed by prop ID
+    // Rolling 3D boulder spin angles & smooth 360-deg character/mob yaw angles keyed by entity ID
     boulder_rot: HashMap<u32, Vec3>,
+    player_yaw: HashMap<u32, f32>,
+    enemy_yaw: HashMap<u32, f32>,
 
     // Smooth 3D floating-point camera & juice state (ZERO low-res staircasing!)
     camera_focus: Vec2,
@@ -1215,6 +1263,28 @@ impl Renderer {
         let mesh_ice_cube =
             GpuMesh::from_cpu(&device, "gaem-mesh-ice-cube", &mesh::build_ice_cube_mesh());
 
+        // Pre-build all 15 sculpted low-poly 3D wizard, hat, mob & Reliquary Lich boss models once at boot!
+        let char_batches = [
+            CharMeshBatch::new(&device, "gaem-char-wiz-robe", &models::build_wizard_robe_mesh(), 8),
+            CharMeshBatch::new(&device, "gaem-char-wiz-details", &models::build_wizard_details_mesh(), 8),
+            CharMeshBatch::new(&device, "gaem-char-hat-hood", &models::build_hat_pointed_hood(), 8),
+            CharMeshBatch::new(&device, "gaem-char-hat-bucket", &models::build_hat_tin_bucket(), 8),
+            CharMeshBatch::new(&device, "gaem-char-hat-crown", &models::build_hat_spark_crown(), 8),
+            CharMeshBatch::new(&device, "gaem-char-hat-beak", &models::build_hat_plague_beak(), 8),
+            CharMeshBatch::new(&device, "gaem-char-hat-jester", &models::build_hat_jester_cowl(), 8),
+            CharMeshBatch::new(&device, "gaem-char-skeleton", &models::build_skeleton_mesh(), 32),
+            CharMeshBatch::new(&device, "gaem-char-oil-goblin", &models::build_oil_goblin_mesh(), 24),
+            CharMeshBatch::new(&device, "gaem-char-dread-knight", &models::build_dread_knight_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-necromancer", &models::build_necromancer_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-frost-wraith", &models::build_frost_wraith_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-reliquary-lich", &models::build_reliquary_lich_mesh(), 4),
+            CharMeshBatch::new(&device, "gaem-char-training-dummy", &models::build_training_dummy_mesh(), 8),
+            CharMeshBatch::new(&device, "gaem-char-friendly-skull", &models::build_friendly_skull_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-wizard-boot", &models::build_wizard_boot_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-wizard-staff", &models::build_wizard_staff_mesh(), 8),
+            CharMeshBatch::new(&device, "gaem-char-mob-leg", &models::build_mob_leg_mesh(), 96),
+        ];
+
         let dungeon_vb = DynamicBuffer::new(
             &device,
             "gaem-dungeon-vb",
@@ -1359,6 +1429,7 @@ impl Renderer {
             mesh_brazier,
             mesh_dome,
             mesh_ice_cube,
+            char_batches,
             inst_boulder_buf,
             inst_cask_buf,
             inst_brazier_buf,
@@ -1390,6 +1461,8 @@ impl Renderer {
             tethers: Vec::with_capacity(8),
             safe_insets: [0.0; 4],
             boulder_rot: HashMap::with_capacity(32),
+            player_yaw: HashMap::with_capacity(8),
+            enemy_yaw: HashMap::with_capacity(64),
             camera_focus: Vec2::ZERO,
             smooth_aim: Vec2::ZERO,
             camera_initialized: false,
@@ -1529,7 +1602,7 @@ impl Renderer {
         // 3. Rebuild static 3D dungeon mesh & wall occluders ONLY when `tiles_rev` changes!
         self.ensure_dungeon_cached(snap);
 
-        // 4. Populate all dynamic 3D prop, water, billboard, and 2D HUD staging lists
+        // 4. Populate all dynamic 3D prop, character/mob, water, billboard, and 2D HUD staging lists
         self.boulder_insts.clear();
         self.cask_insts.clear();
         self.brazier_insts.clear();
@@ -1538,13 +1611,16 @@ impl Renderer {
         self.prism_insts.clear();
         self.dome_insts.clear();
         self.ice_cube_insts.clear();
+        for batch in &mut self.char_batches {
+            batch.insts.clear();
+        }
         self.water_tiles.clear();
         self.bb_cutout.clear();
         self.bb_blend.clear();
         self.glow_insts.clear();
         self.hud_insts.clear();
 
-        self.build_scene_3d(snap, local_player_id, focus_xz, virt_w, virt_h, t);
+        self.build_scene_3d(snap, local_player_id, focus_xz, virt_w, virt_h, t, clamped_dt);
 
         let (mut main_scene_uni, mut refl_scene_uni) =
             self.build_scene_uniforms(snap, cam_pos, focus_xz, main_vp, refl_vp, t, clamped_dt);
@@ -1597,6 +1673,9 @@ impl Renderer {
         let n_ice_cube =
             self.inst_ice_cube_buf
                 .upload(&self.device, &self.queue, &self.ice_cube_insts);
+        for batch in &mut self.char_batches {
+            batch.uploaded = batch.buf.upload(&self.device, &self.queue, &batch.insts);
+        }
         let n_water = self
             .water_buf
             .upload(&self.device, &self.queue, &self.water_tiles);
@@ -1653,7 +1732,7 @@ impl Renderer {
                 rpass.draw_indexed(0..self.dungeon_index_count, 0, 0..1);
             }
 
-            // Mirrored opaque 3D props
+            // Mirrored opaque 3D props + True 3D Wizards, Hats, Mobs & Reliquary Lich Boss!
             rpass.set_pipeline(&self.prop_opaque_refl_pipeline);
             rpass.set_bind_group(0, &self.refl_scene_uni_bg, &[]);
             rpass.set_bind_group(1, &self.atlas_bg, &[]);
@@ -1661,6 +1740,9 @@ impl Renderer {
             draw_instanced_mesh(&mut rpass, &self.mesh_cask, &self.inst_cask_buf.buffer, n_cask);
             draw_instanced_mesh(&mut rpass, &self.mesh_brazier, &self.inst_brazier_buf.buffer, n_brazier);
             draw_instanced_mesh(&mut rpass, &self.mesh_pillar, &self.inst_pillar_opaque_buf.buffer, n_pillar_op);
+            for batch in &self.char_batches {
+                draw_instanced_mesh(&mut rpass, &batch.mesh, &batch.buf.buffer, batch.uploaded);
+            }
 
             // Mirrored upright HD-2D wizards, enemies & projectiles
             if n_bb_cutout > 0 {
@@ -1755,7 +1837,7 @@ impl Renderer {
                 mpass.draw_indexed(0..self.dungeon_index_count, 0, 0..1);
             }
 
-            // 2b. Opaque 3D Props (rolling stone boulders, oil casks, torch braziers, violet monoliths)
+            // 2b. Opaque 3D Props + True 3D Wizards, 5 Hats, All 7 Mobs & Reliquary Lich Boss!
             mpass.set_pipeline(&self.prop_opaque_main_pipeline);
             mpass.set_bind_group(0, &self.main_scene_uni_bg, &[]);
             mpass.set_bind_group(1, &self.atlas_bg, &[]);
@@ -1763,6 +1845,9 @@ impl Renderer {
             draw_instanced_mesh(&mut mpass, &self.mesh_cask, &self.inst_cask_buf.buffer, n_cask);
             draw_instanced_mesh(&mut mpass, &self.mesh_brazier, &self.inst_brazier_buf.buffer, n_brazier);
             draw_instanced_mesh(&mut mpass, &self.mesh_pillar, &self.inst_pillar_opaque_buf.buffer, n_pillar_op);
+            for batch in &self.char_batches {
+                draw_instanced_mesh(&mut mpass, &batch.mesh, &batch.buf.buffer, batch.uploaded);
+            }
 
             // 2c. Planar-Reflected 3D Water, Frozen Ice, Oil & Electrified Surfaces
             if n_water > 0 {
@@ -2045,6 +2130,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_scene_3d(
         &mut self,
         snap: &WorldSnapshot,
@@ -2053,6 +2139,7 @@ impl Renderer {
         virt_w: f32,
         virt_h: f32,
         t: f32,
+        dt: f32,
     ) {
         let map_w = snap.map.width as i32;
         let map_h = snap.map.height as i32;
@@ -2209,15 +2296,21 @@ impl Renderer {
             self.push_prop_3d(prop, focus_xz, t, anim_fast);
         }
 
-        // 3. HD-2D Wizards + 5 Hats + Self-Frozen 3D Ice Cubes + Projected HUD
+        // 3. True 3D Wizards + All 5 3D Hats + Self-Frozen 3D Ice Cubes + Projected HUD
+        if self.player_yaw.len() > 32 {
+            self.player_yaw.retain(|id, _| snap.players.iter().any(|p| p.id == *id));
+        }
         for player in &snap.players {
             let is_local = local_player_id == Some(player.id);
-            self.push_player_3d(player, is_local, focus_xz, virt_w, virt_h, t);
+            self.push_player_3d(player, is_local, focus_xz, virt_w, virt_h, t, dt);
         }
 
-        // 4. HD-2D Enemies + 24x24 Reliquary Lich + Projected HP Bars
+        // 4. True 3D Mobs + Colossal 3D Reliquary Lich Boss + Projected HP Bars
+        if self.enemy_yaw.len() > 128 {
+            self.enemy_yaw.retain(|id, _| snap.enemies.iter().any(|e| e.id == *id));
+        }
         for enemy in &snap.enemies {
-            self.push_enemy_3d(enemy, snap, focus_xz, virt_w, virt_h, t);
+            self.push_enemy_3d(enemy, snap, focus_xz, virt_w, virt_h, t, dt);
         }
 
         // 5. Necromancer dark-emerald 3D raise tethers
@@ -3207,6 +3300,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_player_3d(
         &mut self,
         p: &PlayerSnapshot,
@@ -3215,41 +3309,91 @@ impl Renderer {
         virt_w: f32,
         virt_h: f32,
         t: f32,
+        dt: f32,
     ) {
         if (p.x - focus_xz.x).abs() > 19.0 || (p.y - focus_xz.y).abs() > 19.0 {
             return;
         }
 
-        let flip_x = if p.facing_left { 1.0 } else { 0.0 };
-        let (pri_u8, shd_u8) = p.robe.palette();
-        let robe_pri = [
-            pri_u8[0] as f32 / 255.0,
-            pri_u8[1] as f32 / 255.0,
-            pri_u8[2] as f32 / 255.0,
-            p.hit_flash.clamp(0.0, 1.0),
-        ];
-        let robe_shd = [
-            shd_u8[0] as f32 / 255.0,
-            shd_u8[1] as f32 / 255.0,
-            shd_u8[2] as f32 / 255.0,
-            0.25, // cutout alpha threshold
-        ];
+        // Smooth 360-degree yaw facing `atan2(aim_x, aim_y)` (or velocity fallback)
+        let aim_len_sq = p.aim_x * p.aim_x + p.aim_y * p.aim_y;
+        let vel_len_sq = p.vx * p.vx + p.vy * p.vy;
+        let target_yaw = if aim_len_sq > 0.02 {
+            p.aim_x.atan2(p.aim_y)
+        } else if vel_len_sq > 0.04 {
+            p.vx.atan2(p.vy)
+        } else if p.facing_left {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            std::f32::consts::FRAC_PI_2
+        };
+        let yaw_alpha = 1.0 - (-20.0 * dt).exp();
+        let yaw = match self.player_yaw.get_mut(&p.id) {
+            Some(cur) => {
+                *cur = lerp_angle(*cur, target_yaw, yaw_alpha);
+                *cur
+            }
+            None => {
+                self.player_yaw.insert(p.id, target_yaw);
+                target_yaw
+            }
+        };
 
-        // Grounded dark-fantasy motion (Octopath / Hyper Light Drifter feel):
-        // ZERO goofy side-to-side waddling or bouncy rubber-hose hopping!
-        // Only crisp 2-frame stride, subtle forward cast lean while channeling, and snappy hit recoil!
-        let moving = p.alive && p.self_frozen <= 0.05 && (p.vx * p.vx + p.vy * p.vy > 0.08);
-        let facing_sign = if p.facing_left { -1.0_f32 } else { 1.0_f32 };
-        let lean = if p.hit_flash > 0.05 {
-            -facing_sign * 0.08 * p.hit_flash
-        } else if p.channeling.is_some() {
-            facing_sign * 0.06
+        let (pri_u8, _) = p.robe.palette();
+        let mut status_mul = [1.0_f32, 1.0, 1.0];
+        if p.status_frozen > 0.05 {
+            status_mul = [0.68, 0.94, 1.0];
+        } else if p.status_burn > 0.05 {
+            status_mul = [1.0, 0.74, 0.54];
+        } else if p.status_wet > 0.05 {
+            status_mul = [0.78, 0.90, 1.0];
+        }
+        let robe_tint = [
+            (pri_u8[0] as f32 / 255.0) * status_mul[0],
+            (pri_u8[1] as f32 / 255.0) * status_mul[1],
+            (pri_u8[2] as f32 / 255.0) * status_mul[2],
+            1.0,
+        ];
+        let detail_tint = [status_mul[0], status_mul[1], status_mul[2], 1.0];
+        let hit_flash = p.hit_flash.clamp(0.0, 1.0);
+
+        // Articulated 3D stride (NO goofy waddling `rot_z = 0`, YES crisp Magicka/Tunic striding boots & counter-swinging staff!)
+        let speed_sq = vel_len_sq;
+        let moving = p.alive && p.self_frozen <= 0.05 && speed_sq > 0.06;
+        let stride_phase = t * 11.0 + p.id as f32 * 1.7;
+        let stride_s = if moving { stride_phase.sin() } else { 0.0 };
+        let stride_bob = if moving {
+            (2.0 * stride_phase).sin().abs() * 0.042
         } else {
             0.0
         };
+        let pitch_x = if !p.alive {
+            std::f32::consts::FRAC_PI_2
+        } else if hit_flash > 0.05 {
+            -0.14 * hit_flash
+        } else if p.channeling.is_some() {
+            0.08
+        } else if moving {
+            0.10
+        } else {
+            0.0
+        };
+        let base_y = if !p.alive { 0.16 } else { stride_bob };
 
-        // Pure unlit deep contact shadow glued directly under the wizard's boots!
-        self.bb_blend.push(make_shadow(p.x, p.y, 0.78, 0.56, 0.88));
+        // Forward & left world XZ basis vectors matching `WORLD_3D_WGSL::rotate_euler_yxz`!
+        let fwd_x = yaw.sin();
+        let fwd_z = yaw.cos();
+        let left_x = yaw.cos();
+        let left_z = -yaw.sin();
+
+        // Pure unlit deep contact shadow glued directly under the 3D wizard!
+        self.bb_blend.push(make_shadow(
+            p.x,
+            p.y,
+            if p.alive { 0.80 } else { 1.05 },
+            if p.alive { 0.62 } else { 0.85 },
+            0.88,
+        ));
 
         // Elemental Self-Ward glowing ring
         if let Some(ward_el) = p.ward_element {
@@ -3273,108 +3417,108 @@ impl Renderer {
             ));
         }
 
-        let mut tint = [1.0f32; 4];
-        if p.status_frozen > 0.05 {
-            tint = [0.68, 0.94, 1.0, 1.0];
-        } else if p.status_burn > 0.05 {
-            tint = [1.0, 0.76, 0.56, 1.0];
-        } else if p.status_wet > 0.05 {
-            tint = [0.78, 0.90, 1.0, 1.0];
+        // Push 3D Wizard Robe + Details + Equipped 3D Hat + Articulated Left/Right Boots + Counter-Swinging 3D Staff!
+        let (hat_model, hat_uses_robe, hat_emissive) = match p.hat {
+            WizardHat::PointedHood => (CharModel::HatPointedHood, true, 0.0),
+            WizardHat::TinBucket => (CharModel::HatTinBucket, false, 0.0),
+            WizardHat::SparkCrown => (CharModel::HatSparkCrown, false, 0.45),
+            WizardHat::PlagueBeak => (CharModel::HatPlagueBeak, false, 0.0),
+            WizardHat::JesterCowl => (CharModel::HatJesterCowl, true, 0.0),
+        };
+        let wiz_scale = if p.self_frozen > 0.05 { 0.90 } else { 1.02 };
+
+        self.char_batches[CharModel::WizardRobe as usize].insts.push(PropInstance {
+            pos_scale: [p.x, base_y, p.y, wiz_scale],
+            rot_emissive: [pitch_x, yaw, 0.0, 0.0],
+            tint: robe_tint,
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+        self.char_batches[CharModel::WizardDetails as usize].insts.push(PropInstance {
+            pos_scale: [p.x, base_y, p.y, wiz_scale],
+            rot_emissive: [pitch_x, yaw, 0.0, 0.0],
+            tint: detail_tint,
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+        self.char_batches[hat_model as usize].insts.push(PropInstance {
+            pos_scale: [p.x, base_y, p.y, wiz_scale],
+            rot_emissive: [pitch_x, yaw, 0.0, hat_emissive],
+            tint: if hat_uses_robe { robe_tint } else { detail_tint },
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
+
+        // Articulated Left & Right 3D Boots striding cleanly beneath the cloak!
+        if p.alive {
+            let side_off = 0.13 * wiz_scale;
+            let stride_len = 0.19 * wiz_scale;
+            let idle_fwd = 0.04 * wiz_scale;
+            for &(side_sign, s_val) in &[(1.0_f32, stride_s), (-1.0_f32, -stride_s)] {
+                let fwd_disp = if moving { stride_len * s_val } else { idle_fwd };
+                let bx = p.x + left_x * (side_sign * side_off) + fwd_x * fwd_disp;
+                let bz = p.y + left_z * (side_sign * side_off) + fwd_z * fwd_disp;
+                let by = if moving {
+                    0.095 * s_val.max(0.0) + 0.045 * (-s_val).max(0.0)
+                } else {
+                    0.0
+                };
+                let bpitch = if moving { -0.36 * s_val } else { 0.0 };
+                self.char_batches[CharModel::WizardBoot as usize].insts.push(PropInstance {
+                    pos_scale: [bx, by, bz, wiz_scale],
+                    rot_emissive: [bpitch, yaw, 0.0, 0.0],
+                    tint: detail_tint,
+                    scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+                });
+            }
         }
 
-        if p.self_frozen > 0.05 {
-            // Upright wizard sprite encased inside a real 3D translucent ice cube!
-            self.bb_cutout.push(BillboardInstance {
-                pos_rot: [p.x, 0.02, p.y, 0.0],
-                size_flip: [0.95, 0.95, flip_x, FLAG_ROBE_SWAP],
-                uv_rect: SpriteId::WizardWalk0.uv_rect(),
-                tint: [0.75, 0.96, 1.0, 1.0],
-                robe_primary: robe_pri,
-                robe_shadow: robe_shd,
-            });
-            self.ice_cube_insts.push(PropInstance {
-                pos_scale: [p.x, 0.0, p.y, 1.0],
-                rot_emissive: [0.0, (t * 1.5).sin() * 0.08, 0.0, 0.45],
-                tint: [0.76, 0.96, 1.0, 0.62],
-                scale_xyz: [1.0, 1.05, 1.0, 0.0],
-            });
-        } else if !p.alive {
-            self.bb_cutout.push(BillboardInstance {
-                pos_rot: [p.x, 0.0, p.y, 0.0],
-                size_flip: [1.05, 1.05, flip_x, FLAG_ROBE_SWAP],
-                uv_rect: SpriteId::WizardDown.uv_rect(),
-                tint: [0.85, 0.85, 0.95, 0.95],
-                robe_primary: robe_pri,
-                robe_shadow: robe_shd,
-            });
+        // Articulated Counter-Swinging 3D Oak Staff pivoted at the wizard's right hand (`-0.31, 0.50, 0.22`)!
+        let staff_pitch = if !p.alive {
+            std::f32::consts::FRAC_PI_2
+        } else if p.channeling.is_some() {
+            0.46
+        } else if moving {
+            0.24 * stride_s + 0.14
         } else {
-            // Crisp firmly grounded 7Hz 2-frame pixel stride (zero goofy bounce/waddle!)
-            let frame = if moving { ((t * 7.0) as u8) & 1 } else { 0 };
-            let body_sp = if frame == 0 {
-                SpriteId::WizardWalk0
-            } else {
-                SpriteId::WizardWalk1
-            };
-            let bw = 1.08;
-            let bh = 1.08;
-            self.bb_cutout.push(BillboardInstance {
-                pos_rot: [p.x, 0.0, p.y, lean],
-                size_flip: [bw, bh, flip_x, FLAG_ROBE_SWAP],
-                uv_rect: body_sp.uv_rect(),
-                tint,
-                robe_primary: robe_pri,
-                robe_shadow: robe_shd,
-            });
+            0.08
+        };
+        let (hx_off, hz_off) = rotate_xz_yaw(-0.31 * wiz_scale, 0.22 * wiz_scale, yaw);
+        let hand_x = p.x + hx_off;
+        let hand_y = if !p.alive { 0.14 } else { base_y + 0.50 * wiz_scale };
+        let hand_z = p.y + hz_off;
+        self.char_batches[CharModel::WizardStaff as usize].insts.push(PropInstance {
+            pos_scale: [hand_x, hand_y, hand_z, wiz_scale],
+            rot_emissive: [staff_pitch, yaw, 0.0, 0.0],
+            tint: detail_tint,
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
+        });
 
-            // Pixel-locked coplanar hat placement aligned flush with the wizard's brow!
-            let (hat_sp, hat_px_shift, hat_uses_robe) = match p.hat {
-                WizardHat::PointedHood => (SpriteId::HatPointedHood, 4.5_f32, true),
-                WizardHat::TinBucket => (SpriteId::HatTinBucket, 3.8_f32, false),
-                WizardHat::SparkCrown => (SpriteId::HatSparkCrown, 4.6_f32, false),
-                WizardHat::PlagueBeak => (SpriteId::HatPlagueBeak, 2.5_f32, false),
-                WizardHat::JesterCowl => (SpriteId::HatJesterCowl, 4.2_f32, true),
-            };
-            let bob_px = if frame == 1 { -1.0_f32 } else { 0.0 };
-            let hat_dh = ((hat_px_shift + bob_px) / 16.0) * bh;
-            let hat_lx = -hat_dh * lean.sin();
-            let hat_ly = hat_dh * lean.cos();
-            let hat_flags = if hat_uses_robe {
-                FLAG_ROBE_SWAP
-            } else if p.hat == WizardHat::SparkCrown {
-                FLAG_EMISSIVE
-            } else {
-                0.0
-            };
-            self.bb_cutout.push(BillboardInstance {
-                pos_rot: [
-                    p.x + hat_lx,
-                    hat_ly * 0.96,
-                    p.y - hat_ly * 0.28 + 0.015,
-                    lean,
-                ],
-                size_flip: [bw, bh, flip_x, hat_flags],
-                uv_rect: hat_sp.uv_rect(),
-                tint,
-                robe_primary: robe_pri,
-                robe_shadow: if hat_uses_robe {
-                    robe_shd
-                } else {
-                    [0.0, 0.0, 0.0, 0.25]
-                },
+        if p.self_frozen > 0.05 {
+            // Encase the 3D wizard inside our translucent 3D cyan ice cube!
+            self.ice_cube_insts.push(PropInstance {
+                pos_scale: [p.x, 0.0, p.y, 1.04],
+                rot_emissive: [0.0, yaw, 0.0, 0.45],
+                tint: [0.74, 0.96, 1.0, 0.56],
+                scale_xyz: [1.0, 1.15, 1.0, 0.0],
             });
-
-            // Live wizard staff-tip volumetric glow & floor bloom reflecting queued/channeled elements!
-            let staff_dx = if p.facing_left { -0.34 } else { 0.34 };
+        } else if p.alive {
+            // Live queued-element volumetric glow locked directly onto the swinging/thrusting 3D staff orb tip `(0, 0.55, 0.12)`!
+            let tip_ly = 0.55 * wiz_scale;
+            let tip_lz = 0.12 * wiz_scale;
+            let tip_y1 = tip_ly * staff_pitch.cos() - tip_lz * staff_pitch.sin();
+            let tip_z1 = tip_ly * staff_pitch.sin() + tip_lz * staff_pitch.cos();
+            let (tx_off, tz_off) = rotate_xz_yaw(0.0, tip_z1, yaw);
+            let staff_x = hand_x + tx_off;
+            let staff_y = hand_y + tip_y1;
+            let staff_z = hand_z + tz_off;
             let pulse = 0.92 + 0.08 * (t * 8.5 + p.id as f32).sin();
             if let Some((col, boost)) = wizard_magic_glow(&p.queue, p.channeling) {
                 let q_sz = 1.05 + boost * 0.45;
                 self.glow_insts.push(make_glow_halo(
-                    p.x + staff_dx,
-                    0.76,
-                    p.y + 0.06,
+                    staff_x,
+                    staff_y,
+                    staff_z,
                     q_sz * pulse,
-                    [col[0], col[1], col[2], (0.38 + boost * 0.16) * pulse],
-                    0.82,
+                    [col[0], col[1], col[2], (0.42 + boost * 0.16) * pulse],
+                    0.85,
                     0.25,
                 ));
                 self.glow_insts.push(make_glow_pool(
@@ -3386,14 +3530,14 @@ impl Renderer {
                     0.0,
                 ));
             } else {
-                // Subtle warm personal lantern aura around idle wizard
+                // Subtle warm personal lantern aura at the 3D staff crystal tip
                 self.glow_insts.push(make_glow_halo(
-                    p.x + staff_dx,
-                    0.74,
-                    p.y + 0.05,
-                    1.15,
-                    [0.98, 0.84, 0.56, 0.16 * pulse],
-                    0.45,
+                    staff_x,
+                    staff_y,
+                    staff_z,
+                    0.95,
+                    [0.72, 0.94, 1.0, 0.22 * pulse],
+                    0.55,
                     0.0,
                 ));
             }
@@ -3556,6 +3700,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_enemy_3d(
         &mut self,
         e: &EnemySnapshot,
@@ -3564,6 +3709,7 @@ impl Renderer {
         virt_w: f32,
         virt_h: f32,
         t: f32,
+        dt: f32,
     ) {
         if e.hp <= 0.0 && e.kind != EnemyKind::TrainingDummy {
             return;
@@ -3572,96 +3718,172 @@ impl Renderer {
             return;
         }
 
-        let flip_x = if e.facing_x < -0.1 { 1.0 } else { 0.0 };
-        let moving = e.vx * e.vx + e.vy * e.vy > 0.06;
+        // Smooth 360-degree yaw facing `atan2(facing_x, facing_y)` (or velocity fallback; TrainingDummy faces camera!)
+        let vel_len_sq = e.vx * e.vx + e.vy * e.vy;
+        let face_len_sq = e.facing_x * e.facing_x + e.facing_y * e.facing_y;
+        let target_yaw = if e.kind == EnemyKind::TrainingDummy {
+            0.18 // subtly angled toward camera so bullseye reads clearly!
+        } else if face_len_sq > 0.02 {
+            e.facing_x.atan2(e.facing_y)
+        } else if vel_len_sq > 0.04 {
+            e.vx.atan2(e.vy)
+        } else {
+            0.0
+        };
+        let yaw_alpha = 1.0 - (-14.0 * dt).exp();
+        let yaw = match self.enemy_yaw.get_mut(&e.id) {
+            Some(cur) => {
+                *cur = lerp_angle(*cur, target_yaw, yaw_alpha);
+                *cur
+            }
+            None => {
+                self.enemy_yaw.insert(e.id, target_yaw);
+                target_yaw
+            }
+        };
+
+        let moving = vel_len_sq > 0.08;
         let phase_seed = e.id as f32 * 1.73;
         let is_boss = e.kind == EnemyKind::ReliquaryLich;
+        let hit_flash = e.hit_flash.clamp(0.0, 1.0);
 
-        // Crisp dark-fantasy grounded poses & high-craft 24x24 archetype scale (ZERO goofy waddling or rubber-hose hopping!)
-        let (frame, base_size, y_lift, lean, sh_w, sh_h) = match e.kind {
+        let (model, scale, y_lift, pitch_x, sh_w, sh_h, stride_hz) = match e.kind {
             EnemyKind::Skeleton => {
-                let fr = if moving { ((t * 6.5 + phase_seed) as u8) & 1 } else { 0 };
-                (fr, 1.30, 0.0, 0.0, 0.78, 0.54)
+                let ph = t * 10.5 + phase_seed;
+                let step = if moving { (2.0 * ph).sin().abs() * 0.035 } else { 0.0 };
+                let p_x = if hit_flash > 0.05 { -0.15 * hit_flash } else if moving { 0.08 } else { 0.0 };
+                (CharModel::Skeleton, 1.04, step, p_x, 0.80, 0.60, 10.5_f32)
             }
             EnemyKind::OilGoblin => {
-                let fr = if moving { ((t * 8.0 + phase_seed) as u8) & 1 } else { 0 };
-                (fr, 1.16, 0.0, 0.0, 0.74, 0.52)
+                let ph = t * 13.0 + phase_seed;
+                let step = if moving { (2.0 * ph).sin().abs() * 0.04 } else { 0.0 };
+                let p_x = if hit_flash > 0.05 { -0.15 * hit_flash } else if moving { 0.10 } else { 0.0 };
+                (CharModel::OilGoblin, 0.96, step, p_x, 0.76, 0.58, 13.0_f32)
             }
             EnemyKind::DreadKnight => {
-                let fr = if moving { ((t * 4.4 + phase_seed) as u8) & 1 } else { 0 };
-                (fr, 1.48, 0.0, 0.0, 0.98, 0.68)
+                let ph = t * 6.5 + phase_seed;
+                let step = if moving { (2.0 * ph).sin().abs() * 0.03 } else { 0.0 };
+                let p_x = if hit_flash > 0.05 { -0.10 * hit_flash } else if moving { 0.07 } else { 0.0 };
+                (CharModel::DreadKnight, 1.18, step, p_x, 1.06, 0.80, 6.5_f32)
             }
             EnemyKind::Necromancer => {
-                let chanting = e.channeling_raise.is_some();
-                let hover = 0.06 + 0.035 * (t * 2.6 + phase_seed).sin();
-                let fr = if chanting { ((t * 7.0) as u8) & 1 } else { ((t * 2.8 + phase_seed) as u8) & 1 };
-                (fr, 1.38, hover, 0.0, 0.80, 0.56)
+                let hover = 0.06 + 0.045 * (t * 2.8 + phase_seed).sin();
+                let p_x = if hit_flash > 0.05 { -0.12 * hit_flash } else if e.channeling_raise.is_some() { 0.08 } else { 0.0 };
+                (CharModel::Necromancer, 1.06, hover, p_x, 0.82, 0.62, 0.0)
             }
             EnemyKind::FrostWraith => {
-                let hover = 0.14 + 0.055 * (t * 3.0 + phase_seed).sin();
-                let fr = ((t * 5.0 + phase_seed) as u8) & 1;
-                (fr, 1.40, hover, 0.0, 0.70, 0.50)
+                let hover = 0.22 + 0.08 * (t * 3.5 + phase_seed).sin();
+                let p_x = if hit_flash > 0.05 { -0.12 * hit_flash } else if moving { 0.10 } else { 0.0 };
+                (CharModel::FrostWraith, 1.08, hover, p_x, 0.74, 0.56, 0.0)
             }
             EnemyKind::ReliquaryLich => {
-                let hover = 0.18 + 0.065 * (t * 2.2).sin();
-                let fr = ((t * 4.0) as u8) & 1;
-                (fr, 1.80, hover, 0.0, 1.30, 0.88)
+                let hover = 0.20 + 0.08 * (t * 2.4).sin();
+                let p_x = if hit_flash > 0.05 { -0.12 * hit_flash } else { 0.0 };
+                (CharModel::ReliquaryLich, 1.68, hover, p_x, 1.48, 1.12, 0.0)
             }
             EnemyKind::TrainingDummy => {
-                let wobble = if e.hit_flash > 0.01 { (t * 38.0).sin() * 0.16 * e.hit_flash } else { 0.0 };
-                let fr = if e.hit_flash > 0.05 { 1 } else { 0 };
-                (fr, 1.08, 0.0, wobble, 0.72, 0.52)
+                let wobble = if hit_flash > 0.01 { -(t * 36.0).sin() * 0.22 * hit_flash } else { 0.0 };
+                (CharModel::TrainingDummy, 1.02, 0.0, wobble, 0.78, 0.60, 0.0)
             }
             EnemyKind::FriendlySkull => {
-                let hover = 0.22 + 0.06 * (t * 4.5 + phase_seed).sin();
-                let fr = ((t * 6.5 + phase_seed) as u8) & 1;
-                (fr, 0.92, hover, 0.0, 0.54, 0.42)
+                let hover = 0.36 + 0.08 * (t * 5.0 + phase_seed).sin();
+                (CharModel::FriendlySkull, 0.92, hover, 0.0, 0.56, 0.44, 0.0)
             }
         };
 
-        let sp = match (e.kind, frame) {
-            (EnemyKind::Skeleton, 0) => SpriteId::Skeleton0,
-            (EnemyKind::Skeleton, _) => SpriteId::Skeleton1,
-            (EnemyKind::Necromancer, 0) => SpriteId::Necromancer0,
-            (EnemyKind::Necromancer, _) => SpriteId::Necromancer1,
-            (EnemyKind::OilGoblin, 0) => SpriteId::OilGoblin0,
-            (EnemyKind::OilGoblin, _) => SpriteId::OilGoblin1,
-            (EnemyKind::DreadKnight, 0) => SpriteId::DreadKnight0,
-            (EnemyKind::DreadKnight, _) => SpriteId::DreadKnight1,
-            (EnemyKind::FrostWraith, 0) => SpriteId::FrostWraith0,
-            (EnemyKind::FrostWraith, _) => SpriteId::FrostWraith1,
-            (EnemyKind::TrainingDummy, 0) => SpriteId::TrainingDummy0,
-            (EnemyKind::TrainingDummy, _) => SpriteId::TrainingDummy1,
-            (EnemyKind::FriendlySkull, 0) => SpriteId::FriendlySkull0,
-            (EnemyKind::FriendlySkull, _) => SpriteId::FriendlySkull1,
-            (EnemyKind::ReliquaryLich, 0) => SpriteId::ReliquaryLich0,
-            (EnemyKind::ReliquaryLich, _) => SpriteId::ReliquaryLich1,
-        };
-
-        // Pure unlit dark ground contact shadow glued directly beneath every monster!
+        // Pure unlit dark ground contact shadow glued directly beneath every 3D mob!
         self.bb_blend.push(make_shadow(e.x, e.y, sh_w, sh_h, 0.88));
 
-        // Necromancer glowing ritual circle when raising a bone pile!
-        if e.kind == EnemyKind::Necromancer && e.channeling_raise.is_some() {
-            let pulse = 0.72 + 0.28 * (t * 11.0).sin();
-            self.bb_blend.push(make_flat_xz(
-                e.x,
-                0.036,
-                e.y,
-                1.45,
-                1.45,
-                t * 2.2,
-                SpriteId::RingCircle,
-                [0.34, 0.98, 0.58, 0.85 * pulse],
-                true,
+        // Necromancer glowing ritual circle & bone-staff violet glow!
+        if e.kind == EnemyKind::Necromancer {
+            let (ox, oz) = rotate_xz_yaw(-0.33 * scale, 0.25 * scale, yaw);
+            let pulse = 0.82 + 0.18 * (t * 7.5 + phase_seed).sin();
+            self.glow_insts.push(make_glow_halo(
+                e.x + ox,
+                y_lift + 1.34 * scale,
+                e.y + oz,
+                if e.channeling_raise.is_some() { 1.85 } else { 1.15 },
+                [0.82, 0.40, 1.0, (if e.channeling_raise.is_some() { 0.68 } else { 0.38 }) * pulse],
+                0.80,
+                0.25,
             ));
-            self.glow_insts.push(make_glow_pool(
+            if e.channeling_raise.is_some() {
+                self.bb_blend.push(make_flat_xz(
+                    e.x,
+                    0.036,
+                    e.y,
+                    1.45,
+                    1.45,
+                    t * 2.2,
+                    SpriteId::RingCircle,
+                    [0.34, 0.98, 0.58, 0.85 * pulse],
+                    true,
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    e.x,
+                    0.038,
+                    e.y,
+                    2.0,
+                    [0.32, 0.96, 0.56, 0.28 * pulse],
+                    0.65,
+                ));
+            }
+        }
+
+        // Oil-Pot Goblin live flickering flame + warm halo perched directly on its rotated 3D oil jug wick!
+        if e.kind == EnemyKind::OilGoblin {
+            let (jx, jz) = rotate_xz_yaw(0.0, 0.29 * scale, yaw);
+            let fsp = if (((t * 10.0) as u32) ^ e.id) & 1 == 0 {
+                SpriteId::OverlayFire0
+            } else {
+                SpriteId::OverlayFire1
+            };
+            self.bb_blend.push(make_upright(
+                e.x + jx,
+                y_lift + 0.64 * scale,
+                e.y + jz,
+                0.34,
+                0.38,
+                fsp,
+                [1.0, 0.86, 0.44, 0.95],
+                true,
+                true,
+                0.08,
+            ));
+            self.glow_insts.push(make_glow_torch(
+                e.x + jx,
+                y_lift + 0.78 * scale,
+                e.y + jz,
+                1.15,
+                [1.0, 0.56, 0.16, 0.44],
+            ));
+        }
+
+        // Friendly Skull live flame wreath + golden glow!
+        if e.kind == EnemyKind::FriendlySkull {
+            let fsp = if (((t * 12.0) as u32) ^ e.id) & 1 == 0 {
+                SpriteId::OverlayFire0
+            } else {
+                SpriteId::OverlayFire1
+            };
+            self.bb_blend.push(make_upright(
                 e.x,
-                0.038,
+                y_lift + 0.22,
+                e.y - 0.04,
+                0.56,
+                0.62,
+                fsp,
+                [1.0, 0.80, 0.36, 0.82],
+                true,
+                true,
+                0.08,
+            ));
+            self.glow_insts.push(make_glow_torch(
+                e.x,
+                y_lift + 0.36,
                 e.y,
-                2.0,
-                [0.32, 0.96, 0.56, 0.28 * pulse],
-                0.65,
+                1.35,
+                [1.0, 0.62, 0.20, 0.42],
             ));
         }
 
@@ -3671,19 +3893,45 @@ impl Renderer {
                 e.x,
                 0.04,
                 e.y,
-                base_size * 1.35,
-                base_size * 1.35,
+                scale * 1.45,
+                scale * 1.45,
                 t * 1.2,
                 SpriteId::RingCircle,
                 [0.72, 0.36, 1.0, 0.88 * pulse],
                 true,
             ));
+
+            // Colossal Reliquary Lich: 3 orbiting glowing 3D crystal phylacteries while its ward is active!
+            if is_boss {
+                for k in 0..3 {
+                    let ang = t * 1.85 + k as f32 * (std::f32::consts::TAU / 3.0);
+                    let orbit_r = 1.18;
+                    let px = e.x + ang.cos() * orbit_r;
+                    let pz = e.y + ang.sin() * orbit_r;
+                    let py = 1.42 + (t * 3.6 + k as f32 * 2.1).sin() * 0.14;
+                    self.prism_insts.push(PropInstance {
+                        pos_scale: [px, py, pz, 0.68],
+                        rot_emissive: [0.20, -ang * 2.0, 0.0, 0.96],
+                        tint: [0.46, 1.0, 0.74, 0.90],
+                        scale_xyz: [1.0, 1.35, 1.0, 0.0],
+                    });
+                    self.glow_insts.push(make_glow_halo(
+                        px,
+                        py,
+                        pz,
+                        1.25,
+                        [0.42, 0.98, 0.72, 0.52 * pulse],
+                        0.82,
+                        0.30,
+                    ));
+                }
+            }
         }
 
         if let Some(bone_id) = e.channeling_raise {
             if let Some(bone) = snap.props.iter().find(|pr| pr.id == bone_id) {
                 self.tethers.push((
-                    Vec3::new(e.x, 0.56, e.y),
+                    Vec3::new(e.x, 0.95, e.y),
                     Vec3::new(bone.x, 0.18, bone.y),
                 ));
             }
@@ -3698,70 +3946,70 @@ impl Renderer {
             tint = [0.76, 0.88, 1.0, 1.0];
         }
 
-        let emissive_flag = if matches!(
-            e.kind,
-            EnemyKind::FrostWraith | EnemyKind::FriendlySkull | EnemyKind::ReliquaryLich
-        ) {
-            FLAG_EMISSIVE
-        } else {
-            0.0
+        let extra_emissive = match e.kind {
+            EnemyKind::FrostWraith => 0.16,
+            EnemyKind::FriendlySkull => 0.22,
+            EnemyKind::ReliquaryLich => 0.10,
+            _ => 0.0,
         };
 
-        // Crisp recoil flinch ONLY on actual hit impact!
-        let recoil = if e.kind != EnemyKind::TrainingDummy && e.hit_flash > 0.05 {
-            let dir_sign = if e.facing_x < 0.0 { 1.0 } else { -1.0 };
-            dir_sign * 0.09 * e.hit_flash
-        } else {
-            0.0
-        };
-
-        self.bb_cutout.push(BillboardInstance {
-            pos_rot: [e.x, y_lift, e.y, lean + recoil],
-            size_flip: [base_size, base_size, flip_x, emissive_flag],
-            uv_rect: sp.uv_rect(),
+        // Push the sculpted True 3D Mob / Boss miniature!
+        self.char_batches[model as usize].insts.push(PropInstance {
+            pos_scale: [e.x, y_lift, e.y, scale],
+            rot_emissive: [pitch_x, yaw, 0.0, extra_emissive],
             tint,
-            robe_primary: [0.0, 0.0, 0.0, e.hit_flash.clamp(0.0, 1.0)],
-            robe_shadow: [0.0, 0.0, 0.0, 0.25],
+            scale_xyz: [1.0, 1.0, 1.0, hit_flash],
         });
 
-        // Subtle emissive flame glow on OilGoblin's flaming oil jug wick!
-        if e.kind == EnemyKind::OilGoblin {
-            let jug_dx = if flip_x > 0.5 { -0.28 } else { 0.28 };
-            self.glow_insts.push(make_glow_torch(
-                e.x + jug_dx,
-                0.76,
-                e.y + 0.04,
-                0.95,
-                [1.0, 0.56, 0.16, 0.36],
-            ));
+        // Articulated hip-pivoted 3D striding legs for walking mobs (Skeleton, OilGoblin, DreadKnight)!
+        if let Some((hip_y, hip_sep, leg_scale_xz, leg_scale_y, leg_col)) = match e.kind {
+            EnemyKind::Skeleton => Some((0.36, 0.10, 0.72, 1.0, [0.92, 0.89, 0.82])),
+            EnemyKind::OilGoblin => Some((0.28, 0.11, 0.92, 0.78, [0.38, 0.62, 0.24])),
+            EnemyKind::DreadKnight => Some((0.38, 0.14, 1.24, 1.06, [0.38, 0.42, 0.54])),
+            _ => None,
+        } {
+            let leg_s = if moving { (t * stride_hz + phase_seed).sin() } else { 0.0 };
+            let leg_tint = [
+                leg_col[0] * tint[0],
+                leg_col[1] * tint[1],
+                leg_col[2] * tint[2],
+                1.0,
+            ];
+            let left_x = yaw.cos();
+            let left_z = -yaw.sin();
+            for &(side_sign, swing) in &[(1.0_f32, -0.58 * leg_s), (-1.0_f32, 0.58 * leg_s)] {
+                let lx = e.x + left_x * (side_sign * hip_sep * scale);
+                let lz = e.y + left_z * (side_sign * hip_sep * scale);
+                self.char_batches[CharModel::MobLeg as usize].insts.push(PropInstance {
+                    pos_scale: [lx, y_lift + hip_y * scale, lz, scale],
+                    rot_emissive: [swing, yaw, 0.0, 0.0],
+                    tint: leg_tint,
+                    scale_xyz: [leg_scale_xz, leg_scale_y, leg_scale_xz, hit_flash],
+                });
+            }
         }
 
         if is_boss {
             let pulse = 0.88 + 0.12 * (t * 5.0).sin();
             self.glow_insts.push(make_glow_halo(
                 e.x,
-                0.95 + y_lift,
+                1.35 + y_lift,
                 e.y,
-                2.8,
-                [0.42, 0.96, 0.72, 0.34 * pulse],
+                3.2,
+                [0.42, 0.96, 0.72, 0.36 * pulse],
                 0.45,
                 0.55,
-            ));
-        } else if e.kind == EnemyKind::FriendlySkull {
-            self.glow_insts.push(make_glow_halo(
-                e.x,
-                0.65 + y_lift,
-                e.y,
-                1.25,
-                [1.0, 0.62, 0.22, 0.30],
-                0.65,
-                0.0,
             ));
         }
 
         if !is_boss && e.max_hp > 0.0 && e.hp < e.max_hp {
+            let bar_y = match e.kind {
+                EnemyKind::DreadKnight => 1.62,
+                EnemyKind::Necromancer | EnemyKind::FrostWraith => 1.52,
+                _ => 1.34,
+            };
             if let Some((hx, hy)) =
-                self.project_world_to_hud(Vec3::new(e.x, 1.25 + y_lift, e.y), virt_w, virt_h)
+                self.project_world_to_hud(Vec3::new(e.x, bar_y + y_lift, e.y), virt_w, virt_h)
             {
                 let ratio = (e.hp / e.max_hp).clamp(0.0, 1.0);
                 let col = if e.kind == EnemyKind::FriendlySkull {
@@ -4551,6 +4799,24 @@ fn make_upright(
     }
 }
 
+/// Shortest-arc angular interpolation for silky 360-degree 3D character/mob turning.
+#[inline]
+fn lerp_angle(cur: f32, target: f32, alpha: f32) -> f32 {
+    let mut diff = (target - cur).rem_euclid(std::f32::consts::TAU);
+    if diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    cur + diff * alpha
+}
+
+/// Rotate local `(lx, lz)` around `+Y` by `yaw` matching `WORLD_3D_WGSL::rotate_euler_yxz`.
+#[inline]
+fn rotate_xz_yaw(lx: f32, lz: f32, yaw: f32) -> (f32, f32) {
+    let cy = yaw.cos();
+    let sy = yaw.sin();
+    (lx * cy + lz * sy, -lx * sy + lz * cy)
+}
+
 /// Per-chamber atmospheric Midnight Crypt ambient color mood.
 #[inline]
 fn room_ambient_mood(snap: &WorldSnapshot) -> Vec3 {
@@ -5250,13 +5516,32 @@ mod tests {
         ];
 
         for (name, m) in meshes {
-            assert!(!m.vertices.is_empty(), "{name} mesh had no vertices");
-            assert!(!m.indices.is_empty(), "{name} mesh had no indices");
-            assert_eq!(m.indices.len() % 3, 0, "{name} indices not triangles");
-            let vlen = m.vertices.len() as u32;
-            for &idx in &m.indices {
-                assert!(idx < vlen, "{name} index {idx} out of bounds {vlen}");
-            }
+            models::assert_mesh_valid(name, &m);
+        }
+
+        // Validate ALL 15 sculpted 3D character, hat, mob & Reliquary Lich boss models!
+        let char_meshes = [
+            ("wizard_robe", models::build_wizard_robe_mesh()),
+            ("wizard_details", models::build_wizard_details_mesh()),
+            ("hat_pointed_hood", models::build_hat_pointed_hood()),
+            ("hat_tin_bucket", models::build_hat_tin_bucket()),
+            ("hat_spark_crown", models::build_hat_spark_crown()),
+            ("hat_plague_beak", models::build_hat_plague_beak()),
+            ("hat_jester_cowl", models::build_hat_jester_cowl()),
+            ("skeleton", models::build_skeleton_mesh()),
+            ("oil_goblin", models::build_oil_goblin_mesh()),
+            ("dread_knight", models::build_dread_knight_mesh()),
+            ("necromancer", models::build_necromancer_mesh()),
+            ("frost_wraith", models::build_frost_wraith_mesh()),
+            ("reliquary_lich", models::build_reliquary_lich_mesh()),
+            ("training_dummy", models::build_training_dummy_mesh()),
+            ("friendly_skull", models::build_friendly_skull_mesh()),
+            ("wizard_boot", models::build_wizard_boot_mesh()),
+            ("wizard_staff", models::build_wizard_staff_mesh()),
+            ("mob_leg", models::build_mob_leg_mesh()),
+        ];
+        for (name, m) in char_meshes {
+            models::assert_mesh_valid(name, &m);
         }
     }
 }

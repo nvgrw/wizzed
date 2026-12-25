@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gaem_proto::{
     public_id_for_account, BeamSegment, CastMode, ChannelKind, Element, EnemyKind, EnemySnapshot,
@@ -155,11 +157,14 @@ struct Enemy {
     status_frozen: f32,
     channeling_raise: Option<EntityId>,
     raise_timer: f32,
+    raise_cd: f32,
     attack_cd: f32,
     hit_flash: f32,
     hit_sfx_cd: f32,
     anim_time: f32,
     dummy_regen_timer: f32,
+    knockback_timer: f32,
+    fell_in_pit: bool,
     last_attacker: Option<PlayerId>,
     activated: bool,
 }
@@ -258,13 +263,27 @@ pub struct World {
     stat_deltas: Vec<StatDelta>,
 }
 
+static HUB_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_entropy_seed() -> u64 {
+    let time_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 ^ ((d.as_nanos() >> 64) as u64))
+        .unwrap_or(0xCAFE_BABE_1337_0001);
+    let seq = HUB_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = time_nanos.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 impl World {
     pub fn new_hub() -> Self {
         let map = build_hub_map();
         let mut world = Self {
             tick: 0,
             time: 0.0,
-            rng: ChaCha8Rng::seed_from_u64(0xCAFE_BABE_1337_0001),
+            rng: ChaCha8Rng::seed_from_u64(fresh_entropy_seed()),
             next_player_id: 1,
             next_entity_id: 100,
             next_text_id: 1,
@@ -468,11 +487,14 @@ impl World {
             status_frozen: 0.0,
             channeling_raise: None,
             raise_timer: 0.0,
+            raise_cd: if kind == EnemyKind::ReliquaryLich { 3.0 } else { 0.0 },
             attack_cd: 0.6,
             hit_flash: 0.0,
             hit_sfx_cd: 0.0,
             anim_time: 0.0,
             dummy_regen_timer: 0.0,
+            knockback_timer: 0.0,
+            fell_in_pit: false,
             last_attacker: None,
             activated: matches!(kind, EnemyKind::FriendlySkull | EnemyKind::TrainingDummy),
         }
@@ -948,15 +970,22 @@ impl World {
         {
             *time_left -= dt;
             if *time_left <= 0.0 {
-                let fallback = choices[0];
-                let unpicked: Vec<PlayerId> = self
+                let choices_copy = *choices;
+                let unpicked: Vec<(PlayerId, RelicKind)> = self
                     .players
                     .iter()
                     .filter(|p| !picked_by.contains(&p.id))
-                    .map(|p| p.id)
+                    .map(|p| {
+                        let pick = choices_copy
+                            .iter()
+                            .copied()
+                            .find(|r| !p.relics.contains(r))
+                            .unwrap_or(choices_copy[0]);
+                        (p.id, pick)
+                    })
                     .collect();
-                for pid in unpicked {
-                    self.pick_relic(pid, fallback);
+                for (pid, relic) in unpicked {
+                    self.pick_relic(pid, relic);
                 }
                 self.resume_active_run();
             }
@@ -1167,7 +1196,7 @@ impl World {
                     let accel = if on_ice { 4.2 } else { 18.0 };
                     p.vel = p.vel.lerp(target_vel, exp_lerp_factor(accel, dt));
                     if move_dir.length_squared() > 0.01 {
-                        p.anim_time += dt * 7.0;
+                        p.anim_time = (p.anim_time + dt * 7.0).rem_euclid(4096.0);
                     }
                 }
             }
@@ -1234,6 +1263,7 @@ impl World {
 
         let mut altar_idx = None;
         let mut reset_boulder_idx = None;
+        let mut reset_prism_ped: Option<(u16, u16)> = None;
         for (i, prop) in self.props.iter().enumerate() {
             if !prop.active {
                 continue;
@@ -1249,6 +1279,15 @@ impl World {
                     if prop.pos.distance(home) > 0.8 && (dist < 2.1 || p_pos.distance(home) < 2.1) {
                         reset_boulder_idx = Some((i, home));
                     }
+                }
+            }
+        }
+        if altar_idx.is_none() && reset_boulder_idx.is_none() {
+            for ped in &self.map.prism_pedestals {
+                let ped_pos = Vec2::new(ped.tile.0 as f32 + 0.5, ped.tile.1 as f32 + 0.5);
+                if p_pos.distance(ped_pos) <= 2.5 {
+                    reset_prism_ped = Some(ped.tile);
+                    break;
                 }
             }
         }
@@ -1274,6 +1313,29 @@ impl World {
             self.props[idx].vel = Vec2::ZERO;
             self.props[idx].stuck_timer = 0.0;
             self.spawn_floating_text(home, "BOULDER RESET!", [160, 235, 255], 1.05);
+        } else if let Some(ped_tile) = reset_prism_ped {
+            let ped_pos = Vec2::new(ped_tile.0 as f32 + 0.5, ped_tile.1 as f32 + 0.5);
+            if let Some(existing) = self.props.iter_mut().find(|p| {
+                p.active && p.kind == PropKind::GlassPrism && p.pedestal_tile == Some(ped_tile)
+            }) {
+                existing.pos = ped_pos;
+                existing.vel = Vec2::ZERO;
+                existing.stuck_timer = 0.0;
+            } else {
+                let id = self.alloc_entity_id();
+                self.props.push(Self::make_prop(
+                    id,
+                    PropKind::GlassPrism,
+                    ped_pos,
+                    None,
+                    None,
+                    Some(ped_tile),
+                ));
+            }
+            if let Some(ped) = self.map.prism_pedestals.iter_mut().find(|p| p.tile == ped_tile) {
+                ped.respawn_timer = 0.0;
+            }
+            self.spawn_floating_text(ped_pos, "PRISM RESTORED", [140, 235, 255], 0.95);
         }
     }
 
@@ -1308,6 +1370,8 @@ impl World {
             let dmg = if has_skates { base * 1.5 } else { base };
             let knock = (epos - seg_start).normalize_or_zero() * (6.5 + speed * 0.5);
             self.enemies[eidx].vel += knock;
+            self.enemies[eidx].knockback_timer = self.enemies[eidx].knockback_timer.max(0.75);
+            self.enemies[eidx].last_attacker = Some(pid);
             self.damage_enemy(
                 eidx,
                 dmg,
@@ -1414,7 +1478,18 @@ impl World {
             }
 
             SpellAction::Meteor => {
-                let target = p_pos + aim * 5.2;
+                // March along aim up to 5.2 tiles, stopping 0.35 tiles before any solid wall!
+                let mut target = p_pos + aim * 5.2;
+                let max_d = 5.2_f32;
+                let steps = 36usize;
+                for s in 1..=steps {
+                    let d = (s as f32 / steps as f32) * max_d;
+                    let pt = p_pos + aim * d;
+                    if self.map.tile(pt.x.floor() as i32, pt.y.floor() as i32).is_solid() {
+                        target = p_pos + aim * (d - 0.35).max(0.0);
+                        break;
+                    }
+                }
                 let id = self.alloc_entity_id();
                 self.projectiles.push(Projectile {
                     id,
@@ -1624,6 +1699,8 @@ impl World {
                     }
                     if in_push_cone(e.pos, e.radius) {
                         e.vel += aim * (shove_speed * 0.85);
+                        e.knockback_timer = e.knockback_timer.max(0.75);
+                        e.last_attacker = Some(pid);
                         push_hits.push(eidx);
                     }
                 }
@@ -1895,6 +1972,8 @@ impl World {
                     if dist <= radius {
                         let dir = if dist > 0.05 { diff / dist } else { aim };
                         e.vel += dir * (shove_speed * 0.85);
+                        e.knockback_timer = e.knockback_timer.max(0.75);
+                        e.last_attacker = Some(pid);
                         shove_hits.push(eidx);
                     }
                 }
@@ -2262,7 +2341,8 @@ impl World {
             let ty = pt.y.floor() as i32;
             let tile = self.map.tile(tx, ty);
 
-            if tile == TileKind::BeamSensor {
+            // BeamSensor ONLY triggers on a refracted beam (passed through a GlassPrism, depth >= 1)!
+            if tile == TileKind::BeamSensor && is_refracted {
                 let tcoord = (tx as u16, ty as u16);
                 if !sensors_triggered.contains(&tcoord) {
                     sensors_triggered.push(tcoord);
@@ -2453,8 +2533,8 @@ impl World {
                 if has_prism_split {
                     out_dirs.push(dir);
                 }
-                // Gentle +-8 deg magnetic snap toward aligned BeamSensors so mouse/stick aim feels great!
-                let snap_cos = 8.0_f32.to_radians().cos();
+                // Rewarding +-4.5 deg magnetic snap toward aligned BeamSensors
+                let snap_cos = 4.5_f32.to_radians().cos();
                 for od in &mut out_dirs {
                     let mut best_dot = snap_cos;
                     let mut snapped = *od;
@@ -2944,6 +3024,10 @@ impl World {
                 let dist = diff.length();
                 if dist <= rad && dist > 0.15 {
                     e.vel += (diff / dist) * 14.0 * dt;
+                    e.knockback_timer = e.knockback_timer.max(0.5);
+                    if owner.is_some() {
+                        e.last_attacker = owner;
+                    }
                     damaged.push(eidx);
                 }
             }
@@ -3287,6 +3371,11 @@ impl World {
                             self.props[i].crush_hit_cds.push((eid, 0.4));
                             let dmg = 45.0 + speed * 4.5;
                             self.enemies[eidx].vel += dir * (speed * 0.9);
+                            self.enemies[eidx].knockback_timer =
+                                self.enemies[eidx].knockback_timer.max(0.75);
+                            if shover.is_some() {
+                                self.enemies[eidx].last_attacker = shover;
+                            }
                             self.damage_enemy(
                                 eidx,
                                 dmg,
@@ -3385,21 +3474,30 @@ impl World {
                     }
                 }
 
-                // Puzzle II anti-soft-lock: auto-respawn GlassPrism if shoved into a Pit, >6 tiles
-                // away from its PrismPedestal, or wedged in a corner!
+                // Puzzle II pedestal anchoring: keep pedestal-bound GlassPrisms aligned on their
+                // PrismPedestal so bumping/shoving them slightly off-axis never breaks the wall-slit
+                // sightline to the BeamSensor!
                 if kind == PropKind::GlassPrism {
                     if let Some((px, py)) = self.props[i].pedestal_tile {
                         let ppos = self.props[i].pos;
                         let ptile = self.map.tile(ppos.x.floor() as i32, ppos.y.floor() as i32);
                         let ped_pos = Vec2::new(px as f32 + 0.5, py as f32 + 0.5);
+                        let drift = ppos.distance(ped_pos);
                         if ptile == TileKind::Pit {
                             // Shatter into pit so pedestal cleanly respawns it
                             prism_shatters.push((i, false, self.props[i].last_shover));
-                        } else if ppos.distance(ped_pos) > 6.0
-                            || (self.props[i].vel.length_squared() < 0.04
-                                && ppos.distance(ped_pos) > 1.0
-                                && self.is_prop_corner_wedged(ppos, self.props[i].radius))
-                        {
+                        } else if drift > 0.35 && self.props[i].vel.length() < 0.4 {
+                            // Gently spring/snap back onto pedestal center once blast velocity settles
+                            let pull_t = exp_lerp_factor(9.0, dt);
+                            let next_p = ppos.lerp(ped_pos, pull_t);
+                            if next_p.distance(ped_pos) <= 0.06 {
+                                self.props[i].pos = ped_pos;
+                                self.props[i].vel = Vec2::ZERO;
+                            } else {
+                                self.props[i].pos = next_p;
+                            }
+                            self.props[i].stuck_timer = 0.0;
+                        } else if drift > 6.0 {
                             self.props[i].stuck_timer += dt;
                             if self.props[i].stuck_timer >= 2.5 {
                                 self.props[i].pos = ped_pos;
@@ -3627,19 +3725,44 @@ impl World {
         let bone_id = self.props[prop_idx].id;
         let pos = self.props[prop_idx].pos;
 
-        // Check for Ritual Sabotage! Any Necromancer actively raising this BonePile takes massive backlash!
-        let mut sabotaged_necros = Vec::new();
+        // Check for Ritual Sabotage! Any Necromancer or Reliquary Lich actively raising this BonePile takes massive backlash!
+        let mut sabotaged = Vec::new();
         for (eidx, e) in self.enemies.iter_mut().enumerate() {
             if e.hp > 0.0 && e.channeling_raise == Some(bone_id) {
                 e.channeling_raise = None;
                 e.raise_timer = 0.0;
                 e.status_burn = 4.0;
-                sabotaged_necros.push((eidx, e.pos));
+                if e.kind == EnemyKind::ReliquaryLich {
+                    e.attack_cd = e.attack_cd.max(1.8);
+                    e.raise_cd = 6.5;
+                    e.vel *= 0.2;
+                }
+                sabotaged.push((eidx, e.kind, e.pos));
             }
         }
-        let sabotage = !sabotaged_necros.is_empty();
-        for (eidx, npos) in sabotaged_necros {
-            self.damage_enemy(eidx, 50.0, DamageKind::Fire, pos, owner, true, false, true, false);
+        let sabotage = !sabotaged.is_empty();
+        for (eidx, ekind, npos) in sabotaged {
+            if ekind == EnemyKind::ReliquaryLich {
+                // Ritual Sabotage blasts the Lich for bonus unmitigated damage + ward drain + stagger!
+                let bonus = 65.0;
+                self.enemies[eidx].hp -= bonus;
+                self.enemies[eidx].hit_flash = 1.0;
+                if self.enemies[eidx].ward_active {
+                    self.enemies[eidx].ward_hp = (self.enemies[eidx].ward_hp - 50.0).max(0.0);
+                }
+                if owner.is_some() {
+                    self.enemies[eidx].last_attacker = owner;
+                }
+                self.pending_events.push(SimEvent::HitImpact {
+                    x: npos.x,
+                    y: npos.y,
+                    amount: bonus,
+                    friendly_fire: false,
+                    heavy: true,
+                });
+            } else {
+                self.damage_enemy(eidx, 50.0, DamageKind::Fire, pos, owner, true, false, true, false);
+            }
             self.spawn_floating_text(npos, "RITUAL SABOTAGE!", [255, 110, 48], 1.35);
             self.hitstop_secs = self.hitstop_secs.max(0.05);
             self.shake_intensity = self.shake_intensity.max(0.6);
@@ -3849,12 +3972,13 @@ impl World {
             }
         }
 
-        // Decay overlay timers sparsely in O(active_overlays)
+        // Decay overlay timers sparsely in O(active_overlays) with zero duplicate entries
         let mut idx_pos = 0;
         while idx_pos < self.map.active_overlays.len() {
             let i = self.map.active_overlays[idx_pos];
             if self.map.overlays[i] == TileOverlayKind::None {
                 self.map.overlay_timers[i] = 0.0;
+                self.map.overlay_queued[i] = false;
                 self.map.active_overlays.swap_remove(idx_pos);
                 continue;
             }
@@ -3862,6 +3986,7 @@ impl World {
             if self.map.overlay_timers[i] <= 0.0 {
                 self.map.overlays[i] = TileOverlayKind::None;
                 self.map.overlay_timers[i] = 0.0;
+                self.map.overlay_queued[i] = false;
                 self.map.active_overlays.swap_remove(idx_pos);
             } else {
                 idx_pos += 1;
@@ -3990,7 +4115,9 @@ impl World {
             self.enemies[i].status_burn = (self.enemies[i].status_burn - dt).max(0.0);
             self.enemies[i].status_frozen = (self.enemies[i].status_frozen - dt).max(0.0);
             self.enemies[i].attack_cd = (self.enemies[i].attack_cd - dt).max(0.0);
-            self.enemies[i].anim_time += dt * 5.0;
+            self.enemies[i].raise_cd = (self.enemies[i].raise_cd - dt).max(0.0);
+            self.enemies[i].knockback_timer = (self.enemies[i].knockback_timer - dt).max(0.0);
+            self.enemies[i].anim_time = (self.enemies[i].anim_time + dt * 5.0).rem_euclid(4096.0);
 
             if self.enemies[i].status_burn > 0.0 {
                 let pos = self.enemies[i].pos;
@@ -4146,7 +4273,10 @@ impl World {
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(6.0, dt));
-                    if dist < 9.5 && self.enemies[i].attack_cd <= 0.0 {
+                    if dist < 9.5
+                        && self.enemies[i].attack_cd <= 0.0
+                        && self.has_line_of_sight(pos, target_pos)
+                    {
                         self.enemies[i].attack_cd = 2.6;
                         let pid = self.alloc_entity_id();
                         self.projectiles.push(Projectile {
@@ -4166,13 +4296,14 @@ impl World {
 
                 EnemyKind::Necromancer => {
                     if let Some(bone_id) = self.enemies[i].channeling_raise {
-                        // Continue raising BonePile
-                        if let Some(bpos) = self
+                        // Continue raising BonePile if active and still in line-of-sight
+                        let valid_bpos = self
                             .props
                             .iter()
                             .find(|p| p.active && p.id == bone_id && p.kind == PropKind::BonePile)
                             .map(|p| p.pos)
-                        {
+                            .filter(|&bpos| self.has_line_of_sight(pos, bpos));
+                        if let Some(bpos) = valid_bpos {
                             self.enemies[i].vel *= (-8.0 * dt).exp();
                             self.enemies[i].raise_timer += dt;
                             if self.enemies[i].raise_timer >= 2.2 {
@@ -4187,11 +4318,16 @@ impl World {
                             self.enemies[i].raise_timer = 0.0;
                         }
                     } else {
-                        // Look for nearby BonePile to raise!
+                        // Look for nearby BonePile with line-of-sight to raise!
                         let near_bone = if self.enemies[i].attack_cd <= 0.0 {
                             self.props
                                 .iter()
-                                .filter(|p| p.active && p.kind == PropKind::BonePile && p.pos.distance(pos) <= 9.5)
+                                .filter(|p| {
+                                    p.active
+                                        && p.kind == PropKind::BonePile
+                                        && p.pos.distance(pos) <= 9.5
+                                        && self.has_line_of_sight(pos, p.pos)
+                                })
                                 .min_by(|a, b| {
                                     a.pos
                                         .distance_squared(pos)
@@ -4327,18 +4463,103 @@ impl World {
                             );
                         }
                     }
+
+                    // Reliquary Lich raises its own BonePiles (2.4s channel, 6.5s cd, <5 skeletons)
+                    // and inherits Ritual Sabotage if players cremate the targeted bone pile mid-chant!
+                    if let Some(bone_id) = self.enemies[i].channeling_raise {
+                        let valid_bpos = self
+                            .props
+                            .iter()
+                            .find(|p| p.active && p.id == bone_id && p.kind == PropKind::BonePile)
+                            .map(|p| p.pos)
+                            .filter(|&bpos| self.has_line_of_sight(pos, bpos));
+                        if let Some(bpos) = valid_bpos {
+                            self.enemies[i].vel *= (-3.5 * dt).exp();
+                            self.enemies[i].raise_timer += dt;
+                            if self.enemies[i].raise_timer >= 2.4 {
+                                self.enemies[i].channeling_raise = None;
+                                self.enemies[i].raise_timer = 0.0;
+                                self.enemies[i].raise_cd = 6.5;
+                                consumed_bones.push(bone_id);
+                                spawned_skeletons.push((bpos, self.enemies[i].room_id));
+                            }
+                        } else {
+                            self.enemies[i].channeling_raise = None;
+                            self.enemies[i].raise_timer = 0.0;
+                        }
+                    } else if self.enemies[i].raise_cd <= 0.0 {
+                        let lich_room = self.enemies[i].room_id;
+                        let skels_in_sanctum = self
+                            .enemies
+                            .iter()
+                            .filter(|e| {
+                                e.hp > 0.0
+                                    && e.kind == EnemyKind::Skeleton
+                                    && e.room_id == lich_room
+                            })
+                            .count()
+                            + spawned_skeletons.len();
+                        if skels_in_sanctum < 5 {
+                            let near_bone = self
+                                .props
+                                .iter()
+                                .filter(|p| {
+                                    p.active
+                                        && p.kind == PropKind::BonePile
+                                        && p.pos.distance(pos) <= 9.0
+                                        && self.has_line_of_sight(pos, p.pos)
+                                })
+                                .min_by(|a, b| {
+                                    a.pos
+                                        .distance_squared(pos)
+                                        .partial_cmp(&b.pos.distance_squared(pos))
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|p| p.id);
+                            if let Some(bid) = near_bone {
+                                self.enemies[i].channeling_raise = Some(bid);
+                                self.enemies[i].raise_timer = 0.0;
+                            }
+                        }
+                    }
                 }
 
                 EnemyKind::TrainingDummy | EnemyKind::FriendlySkull => {}
             }
 
-            // Integrate enemy position against tiles & solid props
+            // Integrate enemy position against tiles & solid props:
+            // Walking enemies steer around chasm Pits voluntarily, but fall into the abyss when knocked/shoved over!
             let vel = self.enemies[i].vel;
             let rad = self.enemies[i].radius;
+            let is_walker = matches!(
+                kind,
+                EnemyKind::Skeleton
+                    | EnemyKind::OilGoblin
+                    | EnemyKind::DreadKnight
+                    | EnemyKind::Necromancer
+            );
+            let avoid_pits = is_walker && self.enemies[i].knockback_timer <= 0.0;
             let (np, nv) =
-                self.move_entity_against_world_and_props(pos, vel, rad, dt, false, false, None);
+                self.move_entity_against_world_and_props(pos, vel, rad, dt, avoid_pits, false, None);
             self.enemies[i].pos = np;
             self.enemies[i].vel = nv;
+
+            if is_walker
+                && self.map.tile(np.x.floor() as i32, np.y.floor() as i32) == TileKind::Pit
+            {
+                let max_hp = self.enemies[i].max_hp;
+                self.enemies[i].hp = 0.0;
+                self.enemies[i].fell_in_pit = true;
+                self.enemies[i].channeling_raise = None;
+                self.pending_events.push(SimEvent::HitImpact {
+                    x: np.x,
+                    y: np.y,
+                    amount: max_hp,
+                    friendly_fire: false,
+                    heavy: true,
+                });
+                self.spawn_floating_text(np, "ABYSS!", [180, 120, 255], 1.25);
+            }
         }
 
         // Apply raised skeletons & consumed bones
@@ -4371,12 +4592,12 @@ impl World {
     }
 
     fn cleanup_dead_enemies(&mut self) {
-        let mut drops: Vec<(EnemyKind, Vec2, Option<PlayerId>)> = Vec::new();
+        let mut drops: Vec<(EnemyKind, Vec2, Option<PlayerId>, bool)> = Vec::new();
         let mut lich_defeated = false;
 
         for e in &self.enemies {
             if e.hp <= 0.0 && e.kind != EnemyKind::TrainingDummy {
-                drops.push((e.kind, e.pos, e.last_attacker));
+                drops.push((e.kind, e.pos, e.last_attacker, e.fell_in_pit));
                 if e.kind == EnemyKind::ReliquaryLich {
                     lich_defeated = true;
                 }
@@ -4384,7 +4605,7 @@ impl World {
         }
         self.enemies.retain(|e| e.hp > 0.0 || e.kind == EnemyKind::TrainingDummy);
 
-        for (kind, pos, attacker) in drops {
+        for (kind, pos, attacker, fell_in_pit) in drops {
             if kind == EnemyKind::FriendlySkull {
                 continue;
             }
@@ -4392,6 +4613,10 @@ impl World {
                 if let Some(acc) = self.players.iter().find(|p| p.id == pid).map(|p| p.account_id.clone()) {
                     self.record_stat_delta(acc, |d| d.kills += 1);
                 }
+            }
+            if fell_in_pit {
+                // Enemy plummeted into a chasm pit — no bone pile or oil puddle left behind!
+                continue;
             }
             match kind {
                 EnemyKind::Skeleton => {
@@ -4562,11 +4787,30 @@ impl World {
     }
 
     fn roll_relic_choices(&mut self) -> [RelicKind; 3] {
-        let mut pool = RelicKind::ALL.to_vec();
+        // Prefer relics NOT already owned by all alive players; only fall back if all 8 are owned!
+        let alive_players: Vec<&Player> = self.players.iter().filter(|p| p.alive).collect();
+        let mut preferred = Vec::new();
+        let mut fallback = Vec::new();
+        for &r in &RelicKind::ALL {
+            let owned_by_all = !alive_players.is_empty()
+                && alive_players.iter().all(|p| p.relics.contains(&r));
+            if owned_by_all {
+                fallback.push(r);
+            } else {
+                preferred.push(r);
+            }
+        }
         let mut out = Vec::with_capacity(3);
-        for _ in 0..3 {
-            let idx = self.rng.gen_range(0..pool.len());
-            out.push(pool.remove(idx));
+        while out.len() < 3 {
+            if !preferred.is_empty() {
+                let idx = self.rng.gen_range(0..preferred.len());
+                out.push(preferred.remove(idx));
+            } else if !fallback.is_empty() {
+                let idx = self.rng.gen_range(0..fallback.len());
+                out.push(fallback.remove(idx));
+            } else {
+                out.push(RelicKind::ALL[0]);
+            }
         }
         [out[0], out[1], out[2]]
     }
@@ -4840,6 +5084,12 @@ impl World {
             if dist <= radius + e.radius {
                 let dir = if dist > 0.05 { diff / dist } else { Vec2::new(1.0, 0.0) };
                 e.vel += dir * knockback;
+                if knockback > 0.5 {
+                    e.knockback_timer = e.knockback_timer.max(0.65);
+                    if owner.is_some() {
+                        e.last_attacker = owner;
+                    }
+                }
                 match kind {
                     DamageKind::Fire => e.status_burn = e.status_burn.max(3.0),
                     DamageKind::Ice if e.kind != EnemyKind::FrostWraith => {
@@ -5104,13 +5354,17 @@ impl World {
                                     PropKind::StoneBoulder if p_on_ice => 2.2,
                                     PropKind::StoneBoulder => 0.35, // heavy on dry stone; needs Ice + Shield shove
                                     PropKind::OilCask => 1.6,
+                                    // Keep pedestal-bound puzzle prisms anchored against walking bumps!
+                                    PropKind::GlassPrism if self.props[j].pedestal_tile.is_some() => 0.0,
                                     PropKind::GlassPrism => 0.9,
                                     _ => 0.0,
                                 };
-                                let push_speed = (-vn).min(6.5);
-                                self.props[j].vel += (-n) * push_speed * (nudge_strength * sub_dt);
-                                if kind != PropKind::StoneBoulder || p_on_ice {
-                                    self.props[j].last_shover = Some(pid);
+                                if nudge_strength > 0.0 {
+                                    let push_speed = (-vn).min(6.5);
+                                    self.props[j].vel += (-n) * push_speed * (nudge_strength * sub_dt);
+                                    if kind != PropKind::StoneBoulder || p_on_ice {
+                                        self.props[j].last_shover = Some(pid);
+                                    }
                                 }
                             }
                         }
@@ -5206,6 +5460,22 @@ impl World {
         (p, vel)
     }
 
+    fn has_line_of_sight(&self, from: Vec2, to: Vec2) -> bool {
+        let diff = to - from;
+        let dist = diff.length();
+        if dist < 0.05 {
+            return true;
+        }
+        let steps = ((dist / 0.2).ceil() as usize).max(1);
+        for s in 1..steps {
+            let pt = from + diff * (s as f32 / steps as f32);
+            if self.map.tile(pt.x.floor() as i32, pt.y.floor() as i32).is_solid() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn collides_solid_prop(&self, pos: Vec2, radius: f32) -> bool {
         self.props.iter().any(|prop| {
             prop.active
@@ -5288,7 +5558,7 @@ impl World {
                     ward_element: p.ward_element,
                     ward_hp: p.ward_hp,
                     channeling: p.channeling,
-                    anim_frame: (p.anim_time as u8) % 4,
+                    anim_frame: ((p.anim_time as u32) % 4) as u8,
                     facing_left: p.facing_left,
                     hit_flash: p.hit_flash,
                 })
@@ -5316,7 +5586,7 @@ impl World {
                     status_frozen: e.status_frozen,
                     channeling_raise: e.channeling_raise,
                     hit_flash: e.hit_flash,
-                    anim_frame: (e.anim_time as u8) % 4,
+                    anim_frame: ((e.anim_time as u32) % 4) as u8,
                 })
                 .collect(),
             props: self

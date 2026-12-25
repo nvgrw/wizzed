@@ -928,13 +928,21 @@ input[type="text"] {
   border: 2px solid var(--hp);
   padding: 6px 14px;
   font-size: 12px;
-  z-index: 50;
+  z-index: 65;
   max-width: min(560px, 92vw);
   text-align: center;
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
   line-height: 1.35;
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.conn-toast.clickable {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* Mobile / Coarse Pointer Responsive Rules */

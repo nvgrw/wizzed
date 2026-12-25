@@ -50,6 +50,8 @@ pub struct DungeonMap {
     pub tiles: Vec<TileKind>,
     pub overlays: Vec<TileOverlayKind>,
     pub overlay_timers: Vec<f32>,
+    /// Tracks whether each tile index is already present in `active_overlays` (prevents duplicate decay).
+    pub overlay_queued: Vec<bool>,
     /// Sparse list of tile indices with a non-`None` overlay for O(active) overlay updates.
     pub active_overlays: Vec<usize>,
     pub rooms: Vec<RoomInfo>,
@@ -75,6 +77,7 @@ impl DungeonMap {
             tiles: vec![TileKind::Wall; len],
             overlays: vec![TileOverlayKind::None; len],
             overlay_timers: vec![0.0; len],
+            overlay_queued: vec![false; len],
             active_overlays: Vec::new(),
             rooms: Vec::new(),
             spawn_points: Vec::new(),
@@ -131,10 +134,10 @@ impl DungeonMap {
     pub fn set_overlay(&mut self, x: u16, y: u16, kind: TileOverlayKind, ttl: f32) {
         if self.in_bounds(x as i32, y as i32) {
             let i = self.idx(x, y);
-            let was_none = self.overlays[i] == TileOverlayKind::None;
             self.overlays[i] = kind;
             self.overlay_timers[i] = if kind == TileOverlayKind::None { 0.0 } else { ttl };
-            if was_none && kind != TileOverlayKind::None {
+            if kind != TileOverlayKind::None && !self.overlay_queued[i] {
+                self.overlay_queued[i] = true;
                 self.active_overlays.push(i);
             }
         }

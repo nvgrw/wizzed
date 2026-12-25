@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, Request, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -611,7 +611,12 @@ async fn handle_ws(socket: WebSocket, state: AppState, profile: AccountProfile) 
                         )) {
                             let _ = ws_tx.send(Message::Text(json.into())).await;
                         }
-                        let _ = ws_tx.send(Message::Close(None)).await;
+                        let _ = ws_tx
+                            .send(Message::Close(Some(CloseFrame {
+                                code: 4001,
+                                reason: Utf8Bytes::from_static("session_replaced"),
+                            })))
+                            .await;
                         break;
                     }
                     direct = rx_direct.recv() => {

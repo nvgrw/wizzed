@@ -1,0 +1,9 @@
+target/
+data/
+.jj/
+.git/
+web/pkg/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

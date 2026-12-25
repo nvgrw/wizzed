@@ -56,7 +56,10 @@ const isCoarsePointer = () =>
 let client = null;
 let ws = null;
 let seq = 0;
+const RECONNECT_BACKOFF_MS = [1500, 3000, 6000, 10000];
 let reconnectTimer = null;
+let reconnectAttempt = 0;
+let sessionReplaced = false;
 let livenessTimer = null;
 let lastWsMsgMs = 0;
 let firstSnapshotReceived = false;
@@ -1335,6 +1338,9 @@ function connectWebSocket() {
 
   ws.onopen = () => {
     lastWsMsgMs = performance.now();
+    reconnectAttempt = 0;
+    sessionReplaced = false;
+    connToast.classList.remove("clickable");
     showToast(null);
     if (!firstSnapshotReceived) {
       setBootProgress(94, "Entering Midnight Crypt...");
@@ -1365,19 +1371,41 @@ function connectWebSocket() {
     }
   };
 
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
     if (livenessTimer !== null) {
       clearInterval(livenessTimer);
       livenessTimer = null;
     }
-    if (firstSnapshotReceived) {
-      showToast("Disconnected — reconnecting...");
-    } else {
-      setBootProgress(80, "Reconnecting to Midnight Crypt...");
+    if (ev && (ev.code === 4001 || ev.reason === "session_replaced")) {
+      sessionReplaced = true;
+      connToast.classList.add("clickable");
+      if (!firstSnapshotReceived && bootLoader) {
+        setBootProgress(100, "Opened in another tab — tap the banner below to reconnect.");
+      }
+      showToast("Opened in another tab — tap here to reconnect");
+      return;
     }
-    reconnectTimer = setTimeout(connectWebSocket, 1500);
+
+    const delay = RECONNECT_BACKOFF_MS[Math.min(reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)];
+    reconnectAttempt += 1;
+    const secs = delay % 1000 === 0 ? `${delay / 1000}s` : `${(delay / 1000).toFixed(1)}s`;
+    connToast.classList.remove("clickable");
+    if (firstSnapshotReceived) {
+      showToast(`Disconnected — reconnecting in ${secs}...`);
+    } else {
+      setBootProgress(80, `Reconnecting to Midnight Crypt (${secs})...`);
+    }
+    reconnectTimer = setTimeout(connectWebSocket, delay);
   };
 }
+
+connToast.addEventListener("click", () => {
+  if (!sessionReplaced) return;
+  sessionReplaced = false;
+  reconnectAttempt = 0;
+  connToast.classList.remove("clickable");
+  connectWebSocket();
+});
 
 let resizeRafId = null;
 let lastCanvasW = 0;
