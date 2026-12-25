@@ -623,10 +623,13 @@ pub fn build_dungeon_chunks(
                             top_c,
                         );
 
-                        // Neighbor check: hide shared face ONLY when neighbor wall is at least as tall (watertight!)
+                        // Neighbor check: hide shared face ONLY when neighbor wall is at least as tall (watertight!),
+                        // and hide internal shared faces between adjacent `PortcullisClosed` tiles (zero Z-fighting!).
                         let hides_face = |nt: TileKind, ntx: i32, nty: i32| -> bool {
+                            if tile == TileKind::PortcullisClosed {
+                                return nt == TileKind::PortcullisClosed;
+                            }
                             matches!(nt, TileKind::Wall | TileKind::CrackedWall)
-                                && tile != TileKind::PortcullisClosed
                                 && !is_isolated_pillar(ntx, nty)
                                 && wall_height_at(ntx, nty, nt) >= wh - 0.01
                         };
@@ -736,14 +739,17 @@ pub fn build_dungeon_chunks(
                             );
                         }
 
-                        // Closed portcullises still wear an ornate overhead stone archway!
+                        // Closed portcullises wear a clean overhead stone archway anchored ONLY to true stone walls
+                        // (never treating adjacent `PortcullisClosed` tiles as walls, eliminating lintel/jamb Z-fighting!).
                         if tile == TileKind::PortcullisClosed {
-                            let wn = is_wall_block(tile_at(tx, ty - 1));
-                            let ws = is_wall_block(tile_at(tx, ty + 1));
-                            let ww = is_wall_block(tile_at(tx - 1, ty));
-                            let we = is_wall_block(tile_at(tx + 1, ty));
-                            let dn = is_door_tile(tile_at(tx, ty - 1));
-                            let ds = is_door_tile(tile_at(tx, ty + 1));
+                            let is_stone = |t: TileKind| matches!(t, TileKind::Wall | TileKind::CrackedWall);
+                            let is_gate_or_door = |t: TileKind| is_door_tile(t) || t == TileKind::PortcullisClosed;
+                            let wn = is_stone(tile_at(tx, ty - 1));
+                            let ws = is_stone(tile_at(tx, ty + 1));
+                            let ww = is_stone(tile_at(tx - 1, ty));
+                            let we = is_stone(tile_at(tx + 1, ty));
+                            let dn = is_gate_or_door(tile_at(tx, ty - 1));
+                            let ds = is_gate_or_door(tile_at(tx, ty + 1));
                             emit_door_archway(out, tx, ty, wn, ws, ww, we, dn || ds || (wn && ws), trim_uv, pillar_uv, brick_uv);
                         }
                         continue;
@@ -1241,14 +1247,14 @@ fn emit_door_archway(
     if is_ns_span {
         // East-West corridor passing through a vertical doorway (spanning Z)
         if wall_n {
-            out.push_box(x0 + 0.18, x1 - 0.18, 0.0, 1.68, z0, z0 + j, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+            out.push_box(x0 + 0.18, x1 - 0.18, 0.0, 1.655, z0, z0 + j, trim_uv, pillar_uv, top_c, hi_c, lo_c);
         }
         if wall_s {
-            out.push_box(x0 + 0.18, x1 - 0.18, 0.0, 1.68, z1 - j, z1, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+            out.push_box(x0 + 0.18, x1 - 0.18, 0.0, 1.655, z1 - j, z1, trim_uv, pillar_uv, top_c, hi_c, lo_c);
         }
-        // Continuous high overhead lintel bridging cleanly from North wall to South wall
-        let lz0 = if wall_n { z0 - 0.04 } else { z0 };
-        let lz1 = if wall_s { z1 + 0.04 } else { z1 };
+        // Continuous high overhead lintel bridging cleanly from North wall to South wall (zero inter-tile overlap!)
+        let lz0 = if wall_n { z0 - 0.04 } else { z0 + 0.002 };
+        let lz1 = if wall_s { z1 + 0.04 } else { z1 - 0.002 };
         out.push_box(
             x0 + 0.16,
             x1 - 0.16,
@@ -1281,14 +1287,14 @@ fn emit_door_archway(
     } else {
         // North-South corridor passing through a horizontal doorway (spanning X)
         if wall_w {
-            out.push_box(x0, x0 + j, 0.0, 1.68, z0 + 0.18, z1 - 0.18, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+            out.push_box(x0, x0 + j, 0.0, 1.655, z0 + 0.18, z1 - 0.18, trim_uv, pillar_uv, top_c, hi_c, lo_c);
         }
         if wall_e {
-            out.push_box(x1 - j, x1, 0.0, 1.68, z0 + 0.18, z1 - 0.18, trim_uv, pillar_uv, top_c, hi_c, lo_c);
+            out.push_box(x1 - j, x1, 0.0, 1.655, z0 + 0.18, z1 - 0.18, trim_uv, pillar_uv, top_c, hi_c, lo_c);
         }
-        // Continuous high overhead lintel bridging cleanly from West wall to East wall
-        let lx0 = if wall_w { x0 - 0.04 } else { x0 };
-        let lx1 = if wall_e { x1 + 0.04 } else { x1 };
+        // Continuous high overhead lintel bridging cleanly from West wall to East wall (zero inter-tile overlap!)
+        let lx0 = if wall_w { x0 - 0.04 } else { x0 + 0.002 };
+        let lx1 = if wall_e { x1 + 0.04 } else { x1 - 0.002 };
         out.push_box(
             lx0,
             lx1,
