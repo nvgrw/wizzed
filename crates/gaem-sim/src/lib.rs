@@ -3332,4 +3332,37 @@ mod tests {
             assert_eq!(s_frozen.map.tiles[gy as usize * s_frozen.map.width as usize + gx as usize], TileKind::PortcullisOpen);
         }
     }
+
+    #[test]
+    fn test_boulder_glides_along_pit_ledge_without_sticking_or_falling() {
+        let mut world = World::new_hub();
+        let pid = world.add_player("ledge".into(), "Ledge".into(), RobeColor::Cobalt, WizardHat::PointedHood);
+
+        // Build a 1-tile-wide icy bridge at y=7 flanked on BOTH sides (y=6 and y=8) by Pit chasms!
+        for x in 10..=16u16 {
+            world.debug_set_tile(x, 6, TileKind::Pit);
+            world.debug_set_tile(x, 7, TileKind::Floor);
+            world.debug_set_tile(x, 8, TileKind::Pit);
+            world.debug_set_overlay(x, 7, TileOverlayKind::Ice, 99.0);
+        }
+        // Spawn a StoneBoulder slightly off-center near the south Pit lip (y = 7.62) and shove it West-Southwest!
+        let bid = world.debug_spawn_prop(PropKind::StoneBoulder, 14.5, 7.62);
+        world.debug_teleport_player(pid, 15.6, 7.5);
+        push_and_cast(&mut world, pid, &[Element::Shield], (-0.92, 0.38), CastMode::Forward);
+        for _ in 0..30 {
+            world.step(0.05);
+        }
+        let s = world.snapshot();
+        let b = s.props.iter().find(|p| p.id == bid).expect("boulder must still exist");
+        assert!(
+            b.x < 12.0,
+            "Boulder must glide smoothly west along the 1-tile pit ledge without getting stuck (got x={})",
+            b.x
+        );
+        assert!(
+            b.y >= 7.0 && b.y < 8.0,
+            "Boulder must stay safely on the y=7 ledge without falling into the Pit (got y={})",
+            b.y
+        );
+    }
 }

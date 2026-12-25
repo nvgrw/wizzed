@@ -259,7 +259,28 @@ impl World {
                         }
                     }
 
-                    let (moved, mut new_vel) = self.move_circle_against_world(pos, vel, radius, dt, false);
+                    let avoid_pits = matches!(kind, PropKind::StoneBoulder | PropKind::OilCask);
+                    // Depenetrate if a boulder/cask edge ever slightly touches a pit lip or wall corner
+                    // so pushing along a pit ledge ALWAYS glides smoothly instead of wedging!
+                    let mut start_pos = pos;
+                    if self.collides_solid_tile(start_pos, radius, avoid_pits) {
+                        'dep: for step in 1..=6 {
+                            let d = step as f32 * 0.06;
+                            for (dx, dy) in [
+                                (0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0),
+                                (-0.707, -0.707), (0.707, -0.707), (-0.707, 0.707), (0.707, 0.707),
+                            ] {
+                                let cand = start_pos + Vec2::new(dx * d, dy * d);
+                                if !self.collides_solid_tile(cand, radius, avoid_pits) {
+                                    start_pos = cand;
+                                    break 'dep;
+                                }
+                            }
+                        }
+                    }
+
+                    let (moved, mut new_vel) =
+                        self.move_circle_against_world(start_pos, vel, radius, dt, avoid_pits);
                     new_vel *= half_decay;
                     if new_vel.length_squared() < 0.01 {
                         new_vel = Vec2::ZERO;
@@ -492,11 +513,11 @@ impl World {
                         if ptile == TileKind::Pit {
                             // Shatter into pit so pedestal cleanly respawns it
                             prism_shatters.push((i, false, self.props[i].last_shover));
-                        } else if drift > 0.35 && self.props[i].vel.length() < 0.4 {
+                        } else if drift > 0.02 && self.props[i].vel.length() < 0.4 {
                             // Gently spring/snap back onto pedestal center once blast velocity settles
                             let pull_t = exp_lerp_factor(9.0, dt);
                             let next_p = ppos.lerp(ped_pos, pull_t);
-                            if next_p.distance(ped_pos) <= 0.06 {
+                            if next_p.distance(ped_pos) <= 0.04 {
                                 self.props[i].pos = ped_pos;
                                 self.props[i].vel = Vec2::ZERO;
                             } else {

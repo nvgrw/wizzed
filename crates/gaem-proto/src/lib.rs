@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod config;
 pub mod movement;
 
 /// Wire protocol version checked during WebSocket `Welcome` handshake so stale
@@ -219,29 +220,17 @@ impl RelicKind {
     ];
 
     pub fn name(self) -> &'static str {
-        match self {
-            RelicKind::SteamDetonator => "Kettle",
-            RelicKind::BoneSpark => "Cinder",
-            RelicKind::PrismSplit => "Tri-Lens",
-            RelicKind::FrostSkates => "Skates",
-            RelicKind::MoltenResonance => "Bellwax",
-            RelicKind::StaticChain => "Braid",
-            RelicKind::HeavyShove => "Knuckle",
-            RelicKind::CursedOvercharge => "Halo",
-        }
+        config::game_data()
+            .relic_meta(self)
+            .map(|r| r.name.as_str())
+            .unwrap_or("Relic")
     }
 
     pub fn description(self) -> &'static str {
-        match self {
-            RelicKind::SteamDetonator => "Melting Ice with Fire triggers a Steam blast.",
-            RelicKind::BoneSpark => "Cremating bones summons a friendly flaming skull.",
-            RelicKind::PrismSplit => "Glass Prisms split beams into 3-way fans.",
-            RelicKind::FrostSkates => "Faster Ice sliding & +50% Self-Freeze Bowling impact.",
-            RelicKind::MoltenResonance => "Molten Bells pull foes in and blast wider.",
-            RelicKind::StaticChain => "Shock arcs jump +2 extra Wet targets.",
-            RelicKind::HeavyShove => "Shield AoE shoves boulders & foes 60% harder.",
-            RelicKind::CursedOvercharge => "3-element spells +45% dmg; you take +20% dmg.",
-        }
+        config::game_data()
+            .relic_meta(self)
+            .map(|r| r.description.as_str())
+            .unwrap_or("")
     }
 }
 
@@ -378,21 +367,11 @@ impl BiomeKind {
     }
 
     pub fn display_name(self) -> &'static str {
-        match self {
-            Self::HighlandRuins => "Meadow",
-            Self::AutumnSanctuary => "The Glade",
-            Self::DesertOasis => "Dunes",
-            Self::FrostTundra => "Tundra",
-            Self::MidnightCrypt => "The Crypt",
-            Self::ObsidianCitadel => "Citadel",
-        }
+        config::game_data().biome(self).display_name.as_str()
     }
 
     pub fn is_outdoor(self) -> bool {
-        matches!(
-            self,
-            Self::HighlandRuins | Self::AutumnSanctuary | Self::DesertOasis | Self::FrostTundra
-        )
+        config::game_data().biome(self).is_outdoor
     }
 }
 

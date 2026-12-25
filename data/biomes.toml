@@ -1,0 +1,158 @@
+# Unified Biome Visual, Lighting, Palette, Hazard & Naming Definitions
+# Shared across gaem-proto, gaem-sim, and gaem-render (embedded defaults + optional GAEM_DATA_DIR override).
+
+[[biomes]]
+id = "HighlandRuins"
+display_name = "Meadow"
+is_outdoor = true
+ambient_light_prop = "None"
+preferred_hazards = ["WaterBasin", "BrazierHall", "FrostRink"]
+[biomes.lighting]
+sun_dir = [-0.42, 0.80, 0.44]
+sun_strength = 0.78
+sun_srgb = [0.98, 0.94, 0.84]
+mist_srgb = [0.42, 0.62, 0.78]
+ambient_base_srgb = [0.34, 0.39, 0.42]
+ambient_blend = 0.86
+[biomes.mesh]
+floor_primary = "FloorMeadow"
+floor_accent = "FloorMeadowFlower"
+wall_top = "OutdoorWallTop"
+wall_side = "OutdoorWallSide"
+floor_tint = [0.94, 0.96, 0.92]
+floor_edge_tint = [0.86, 0.94, 0.84]
+wall_tint = [0.90, 0.94, 0.88]
+water_bed = [0.22, 0.62, 0.82]
+curb_tint = [0.88, 0.92, 0.86]
+perimeter_wall_h = 0.68
+interior_wall_h = 0.86
+
+[[biomes]]
+id = "AutumnSanctuary"
+display_name = "The Glade"
+is_outdoor = true
+ambient_light_prop = "LanternPost"
+preferred_hazards = ["OilField", "BrazierHall", "WaterBasin"]
+[biomes.lighting]
+sun_dir = [0.54, 0.72, 0.46]
+sun_strength = 0.78
+sun_srgb = [0.98, 0.86, 0.66]
+mist_srgb = [0.54, 0.38, 0.28]
+ambient_base_srgb = [0.36, 0.32, 0.28]
+ambient_blend = 0.86
+[biomes.mesh]
+floor_primary = "FloorAutumn"
+floor_accent = "FloorAutumnLeaves"
+wall_top = "OutdoorWallTop"
+wall_side = "OutdoorWallSide"
+floor_tint = [0.95, 0.94, 0.90]
+floor_edge_tint = [0.96, 0.88, 0.80]
+wall_tint = [0.98, 0.86, 0.72]
+water_bed = [0.24, 0.66, 0.74]
+curb_tint = [0.96, 0.86, 0.74]
+perimeter_wall_h = 0.70
+interior_wall_h = 0.88
+
+[[biomes]]
+id = "DesertOasis"
+display_name = "Dunes"
+is_outdoor = true
+ambient_light_prop = "None"
+preferred_hazards = ["WaterBasin", "OilField", "BrazierHall"]
+[biomes.lighting]
+sun_dir = [0.44, 0.78, 0.42]
+sun_strength = 0.80
+sun_srgb = [0.98, 0.92, 0.78]
+mist_srgb = [0.56, 0.52, 0.44]
+ambient_base_srgb = [0.40, 0.36, 0.32]
+ambient_blend = 0.86
+[biomes.mesh]
+floor_primary = "FloorDesert"
+floor_accent = "FloorDesertDune"
+wall_top = "OutdoorWallTop"
+wall_side = "OutdoorWallSide"
+floor_tint = [0.96, 0.94, 0.90]
+floor_edge_tint = [0.98, 0.90, 0.80]
+wall_tint = [1.02, 0.88, 0.68]
+water_bed = [0.16, 0.74, 0.84]
+curb_tint = [1.00, 0.88, 0.72]
+perimeter_wall_h = 0.72
+interior_wall_h = 0.90
+
+[[biomes]]
+id = "FrostTundra"
+display_name = "Tundra"
+is_outdoor = true
+ambient_light_prop = "Campfire"
+preferred_hazards = ["FrostRink", "WaterBasin", "PitChasms"]
+[biomes.lighting]
+sun_dir = [-0.48, 0.76, 0.44]
+sun_strength = 0.78
+sun_srgb = [0.94, 0.98, 1.00]
+mist_srgb = [0.54, 0.68, 0.82]
+ambient_base_srgb = [0.38, 0.45, 0.54]
+ambient_blend = 0.86
+[biomes.mesh]
+floor_primary = "FloorTundra"
+floor_accent = "FloorTundraSnow"
+wall_top = "OutdoorWallTop"
+wall_side = "OutdoorWallSide"
+floor_tint = [0.94, 0.97, 1.00]
+floor_edge_tint = [0.88, 0.94, 1.00]
+wall_tint = [0.88, 0.94, 1.02]
+water_bed = [0.28, 0.70, 0.90]
+curb_tint = [0.88, 0.94, 1.00]
+perimeter_wall_h = 0.72
+interior_wall_h = 0.90
+
+[[biomes]]
+id = "MidnightCrypt"
+display_name = "The Crypt"
+is_outdoor = false
+ambient_light_prop = "Brazier"
+preferred_hazards = ["BoneYard", "OilField", "PitChasms"]
+[biomes.lighting]
+sun_dir = [-0.30, 0.88, 0.36]
+sun_strength = 0.14
+sun_srgb = [0.48, 0.52, 0.88]
+mist_srgb = [0.041, 0.028, 0.095]
+ambient_base_srgb = [0.19, 0.16, 0.32]
+ambient_blend = 0.0
+[biomes.mesh]
+floor_primary = "Floor0"
+floor_accent = "Floor1"
+wall_top = "WallTop"
+wall_side = "Wall"
+floor_tint = [1.0, 1.0, 1.0]
+floor_edge_tint = [1.0, 1.0, 1.0]
+wall_tint = [1.0, 1.0, 1.0]
+water_bed = [0.22, 0.34, 0.48]
+curb_tint = [1.0, 1.0, 1.0]
+perimeter_wall_h = 1.65
+interior_wall_h = 1.65
+
+[[biomes]]
+id = "ObsidianCitadel"
+display_name = "Citadel"
+is_outdoor = false
+ambient_light_prop = "Brazier"
+preferred_hazards = ["PitChasms", "BrazierHall", "FrostRink"]
+[biomes.lighting]
+sun_dir = [0.35, 0.82, -0.45]
+sun_strength = 0.24
+sun_srgb = [1.00, 0.46, 0.34]
+mist_srgb = [0.15, 0.048, 0.078]
+ambient_base_srgb = [0.27, 0.13, 0.22]
+ambient_blend = 0.65
+[biomes.mesh]
+floor_primary = "Floor0"
+floor_accent = "Floor1"
+wall_top = "WallTop"
+wall_side = "Wall"
+floor_tint = [0.70, 0.58, 0.76]
+floor_edge_tint = [0.92, 0.52, 0.56]
+wall_tint = [0.68, 0.58, 0.74]
+water_bed = [0.46, 0.22, 0.34]
+curb_tint = [0.84, 0.62, 0.72]
+perimeter_wall_h = 1.68
+interior_wall_h = 1.68

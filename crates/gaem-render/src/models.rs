@@ -1853,48 +1853,83 @@ pub fn build_rock_outcrop_mesh() -> CpuMesh {
     m
 }
 
-/// Sculpted 3D Creeping & Tethering Vine Cluster (`CharModel::VineCoil`):
-/// organic twisting braided vine tendrils with small triangular leaves (used for burnable ground
-/// vine fuses, prop-binding vine wraps, and taut vine tether cords!).
+/// Sculpted 3D Lush Briar Vine Cluster (`CharModel::VineCoil`):
+/// thick dark-woody braided arching vine tendrils, 10 sculpted broad leaves, and warm golden-rose
+/// briar buds so vines pop with unmistakable high-contrast silhouette even over sunlit Meadow grass!
 pub fn build_vine_coil_mesh() -> CpuMesh {
-    let mut m = CpuMesh::with_capacity(280, 420);
-    let stem_lo = [0.24, 0.52, 0.18, 0.0];
-    let stem_hi = [0.46, 0.84, 0.30, 0.0];
-    let leaf_hi = [0.62, 0.96, 0.38, 0.06];
+    let mut m = CpuMesh::with_capacity(560, 840);
+    let bark_lo = [0.10, 0.22, 0.08, 0.0];
+    let bark_hi = [0.22, 0.44, 0.14, 0.0];
+    let leaf_lo = [0.14, 0.42, 0.12, 0.0];
+    let leaf_hi = [0.42, 0.84, 0.24, 0.06];
+    let bud_lo = [0.84, 0.34, 0.20, 0.18];
+    let bud_hi = [1.0, 0.74, 0.26, 0.32];
 
-    // Two intertwined sinuous vine stalks hugging Y = 0.04..0.14
+    // 3 thick arching intertwined woody briar vines rising up off the ground (`Y = 0.05..0.28`)
     let pts_a = [
-        Vec3::new(-0.46, 0.05, -0.18),
-        Vec3::new(-0.14, 0.10, 0.16),
-        Vec3::new(0.18, 0.08, -0.14),
-        Vec3::new(0.46, 0.05, 0.14),
+        Vec3::new(-0.52, 0.06, -0.22),
+        Vec3::new(-0.18, 0.22, 0.18),
+        Vec3::new(0.18, 0.24, -0.16),
+        Vec3::new(0.52, 0.06, 0.20),
     ];
     for w in pts_a.windows(2) {
-        push_limb(&mut m, w[0], w[1], 0.048, 0.044, 5, stem_lo, stem_hi, true);
+        push_limb(&mut m, w[0], w[1], 0.072, 0.064, 6, bark_lo, bark_hi, true);
     }
     let pts_b = [
-        Vec3::new(-0.34, 0.06, 0.28),
-        Vec3::new(0.0, 0.12, -0.04),
-        Vec3::new(0.36, 0.06, -0.26),
+        Vec3::new(-0.42, 0.07, 0.30),
+        Vec3::new(-0.04, 0.26, -0.06),
+        Vec3::new(0.42, 0.07, -0.28),
     ];
     for w in pts_b.windows(2) {
-        push_limb(&mut m, w[0], w[1], 0.042, 0.038, 5, stem_lo, stem_hi, true);
+        push_limb(&mut m, w[0], w[1], 0.064, 0.056, 6, bark_lo, bark_hi, true);
     }
-    // 5 plump sculpted vine leaves sprouting along the tendrils
-    for &(lx, ly, lz, yaw) in &[
-        (-0.26_f32, 0.12_f32, 0.08_f32, 0.4_f32),
-        (0.04, 0.15, -0.02, -0.7),
-        (0.28, 0.11, -0.12, 0.9),
-        (-0.08, 0.11, -0.22, 1.5),
-        (0.16, 0.11, 0.22, -1.2),
+    let pts_c = [
+        Vec3::new(-0.24, 0.06, -0.38),
+        Vec3::new(0.06, 0.18, 0.06),
+        Vec3::new(0.28, 0.06, 0.36),
+    ];
+    for w in pts_c.windows(2) {
+        push_limb(&mut m, w[0], w[1], 0.056, 0.050, 5, bark_lo, bark_hi, true);
+    }
+
+    // 10 lush sculpted angled ivy/briar leaves fanning out along the arched tendrils
+    for &(lx, ly, lz, pitch, yaw) in &[
+        (-0.34_f32, 0.19_f32, 0.04_f32, 0.24_f32, 0.45_f32),
+        (-0.14, 0.27, 0.16, -0.22, -0.60),
+        (0.02, 0.29, -0.04, 0.20, 0.85),
+        (0.20, 0.27, -0.14, -0.24, -0.35),
+        (0.36, 0.18, 0.08, 0.22, 1.15),
+        (-0.22, 0.18, 0.24, 0.26, -1.25),
+        (0.14, 0.20, 0.22, -0.18, 0.55),
+        (-0.12, 0.17, -0.26, 0.24, 1.65),
+        (0.26, 0.17, -0.24, -0.20, -1.05),
+        (0.00, 0.22, 0.28, 0.28, -0.15),
     ] {
         push_angled_box(
             &mut m,
             Vec3::new(lx, ly, lz),
-            Vec3::new(0.11, 0.026, 0.065),
-            Vec3::new(0.18, yaw, 0.12),
+            Vec3::new(0.16, 0.036, 0.10),
+            Vec3::new(pitch, yaw, 0.14),
             leaf_hi,
-            stem_lo,
+            leaf_lo,
+        );
+    }
+
+    // 4 small warm golden-amber / rose briar buds tucked in the foliage for crisp visual pop
+    for &(bx, by, bz) in &[
+        (-0.16_f32, 0.29_f32, 0.06_f32),
+        (0.16, 0.30, -0.06),
+        (-0.04, 0.22, -0.20),
+        (0.10, 0.22, 0.20),
+    ] {
+        push_ellipsoid(
+            &mut m,
+            Vec3::new(bx, by, bz),
+            Vec3::new(0.058, 0.052, 0.058),
+            5,
+            4,
+            bud_hi,
+            bud_lo,
         );
     }
     m

@@ -1,0 +1,81 @@
+# Camp Hub Blueprint (28x20)
+# Legend:
+#   . = Floor   # = Wall   % = CrackedWall   ~ = Water   O = Pit
+#   _ = PressurePlate   @ = SummonCircle   ^ = PrismPedestal
+#   $ = RelicPedestal   & = CursedAltar    * = BeamSensor
+#   R = RockOutcrop     Y = InteriorTree
+
+id = "hub_camp"
+label = "Camp"
+biome = "HighlandRuins"
+biome_seed = 0x4D004C17
+width = 28
+height = 20
+room_rect = [1, 1, 26, 18]
+
+grid = """
+############################
+####...................#####
+##.........RR...#.........##
+##.........RR.............##
+#.............._...........#
+#..........................#
+#..........................#
+##........................##
+#.......Y..........Y.......#
+#............@@............#
+#............@@............#
+#.......Y..........Y.......#
+##........................##
+#..~~~~~...................#
+#..~~...~...........^......#
+#..~~~~~...................#
+##.~~~~~..................##
+##.........#....#.........##
+####...................#####
+############################
+"""
+
+spawn_points = [
+    [9.5, 9.5],
+    [9.5, 11.5],
+    [11.5, 13.5],
+    [16.5, 13.5],
+]
+
+[[props]]
+kind = "Campfire"
+x = 4.5
+y = 3.5
+
+[[props]]
+kind = "LanternPost"
+x = 16.5
+y = 15.5
+
+[[props]]
+kind = "StoneBoulder"
+x = 7.5
+y = 4.5
+pedestal_tile = [7, 4]
+
+[[props]]
+kind = "GlassPrism"
+x = 20.5
+y = 14.5
+pedestal_tile = [20, 14]
+
+[[props]]
+kind = "OilCask"
+x = 23.5
+y = 12.5
+
+[[props]]
+kind = "BonePile"
+x = 19.5
+y = 5.5
+
+[[enemies]]
+kind = "TrainingDummy"
+x = 22.5
+y = 6.5

@@ -135,6 +135,31 @@ async fn main() {
         .unwrap_or_else(|_| "gaem_server=info,tower_http=warn".into());
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
+    // Optional `--data-dir <path>` CLI flag or `GAEM_DATA_DIR` env var for live data/*.toml overrides
+    let mut cli_data_dir: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--data-dir" {
+            if let Some(p) = args.next() {
+                cli_data_dir = Some(PathBuf::from(p));
+            }
+        } else if let Some(rest) = arg.strip_prefix("--data-dir=") {
+            cli_data_dir = Some(PathBuf::from(rest));
+        }
+    }
+    let data_dir = cli_data_dir.or_else(|| {
+        std::env::var("GAEM_DATA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(dir) = data_dir {
+        match gaem_proto::config::init_from_dir(&dir) {
+            Ok(()) => info!("Loaded GAEM data overrides from {}", dir.display()),
+            Err(e) => panic!("Failed loading GAEM data from {}: {e}", dir.display()),
+        }
+    }
+
     let bind_addr = std::env::var("GAEM_BIND")
         .ok()
         .filter(|s| !s.trim().is_empty())

@@ -1,6 +1,5 @@
 /target
 /web/pkg
-/data
 *.db
 *.db-wal
 *.db-shm

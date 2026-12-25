@@ -1,0 +1,50 @@
+# Boss Sanctum Blueprint (18x12) — The Reliquary Lich Arena
+
+id = "boss_sanctum"
+label = "Lich's Keep"
+
+grid = """
+..................
+..~~~.............
+..~~~.............
+.....#......^.....
+..................
+..................
+..................
+..................
+.....#......^.....
+..~~~.............
+..~~~.............
+..................
+"""
+
+[[props]]
+kind = "GlassPrism"
+tile = [12, 3]
+pedestal = true
+
+[[props]]
+kind = "GlassPrism"
+tile = [12, 8]
+pedestal = true
+
+[[props]]
+kind = "StoneBoulder"
+tile = [5, 5]
+
+[[props]]
+kind = "StoneBoulder"
+tile = [12, 6]
+
+[[props]]
+kind = "OilCask"
+tile = [14, 3]
+
+[[props]]
+kind = "OilCask"
+tile = [14, 8]
+
+[[enemies]]
+kind = "ReliquaryLich"
+x = 9.0
+y = 6.0

@@ -99,7 +99,7 @@ fn seed_jitter(seed: u32, salt: u32) -> f32 {
 }
 
 /// Compute the directional sun/moon light, linear sky/mist clear color, and ambient base
-/// for `(biome, biome_seed)`.
+/// for `(biome, biome_seed)` directly from `data/biomes.toml` (with subtle per-floor seed warmth jitter).
 pub fn biome_visual_profile(biome: BiomeKind, biome_seed: u32) -> BiomeVisualProfile {
     let warm = seed_jitter(biome_seed, 1) * 0.045;
     let cool = seed_jitter(biome_seed, 2) * 0.035;
@@ -107,114 +107,51 @@ pub fn biome_visual_profile(biome: BiomeKind, biome_seed: u32) -> BiomeVisualPro
         [r.clamp(0.02, 1.0), g.clamp(0.02, 1.0), b.clamp(0.02, 1.0)]
     };
 
-    match biome {
-        BiomeKind::HighlandRuins => {
-            // "Sunlit Meadow": balanced, natural painterly daylight — crisp sky mist without neon clipping!
-            let dir = Vec3::new(-0.42 + warm * 0.6, 0.80, 0.44 + cool * 0.5).normalize();
-            let sun_srgb = clamp_rgb(0.98, 0.94 + warm * 0.25, 0.84 + cool * 0.25);
-            let mist_srgb = clamp_rgb(0.42 + warm * 0.10, 0.62 + cool * 0.08, 0.78);
-            BiomeVisualProfile {
-                sun_dir: dir.to_array(),
-                sun_strength: 0.78,
-                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
-                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
-                ambient_base_srgb: Vec3::new(
-                    (0.34 + warm * 0.25).clamp(0.24, 0.52),
-                    (0.39 + cool * 0.25).clamp(0.28, 0.56),
-                    0.42,
-                ),
-                ambient_blend: 0.86,
-                is_outdoor: true,
-            }
-        }
-        BiomeKind::AutumnSanctuary => {
-            // "Autumn Glade": calm golden-hour afternoon daylight, warm autumn-ochre mist!
-            let dir = Vec3::new(0.54 + warm * 0.5, 0.72, 0.46 - cool * 0.4).normalize();
-            let sun_srgb = clamp_rgb(0.98, 0.86 + warm * 0.25, 0.66 + cool * 0.25);
-            let mist_srgb = clamp_rgb(0.54 + warm * 0.08, 0.38 + cool * 0.06, 0.28);
-            BiomeVisualProfile {
-                sun_dir: dir.to_array(),
-                sun_strength: 0.78,
-                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
-                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
-                ambient_base_srgb: Vec3::new(
-                    (0.36 + warm * 0.20).clamp(0.26, 0.50),
-                    (0.32 + cool * 0.18).clamp(0.24, 0.46),
-                    0.28,
-                ),
-                ambient_blend: 0.86,
-                is_outdoor: true,
-            }
-        }
-        BiomeKind::DesertOasis => {
-            // "Sunlit Oasis": balanced desert daylight, warm turquoise-sand sky mist!
-            let dir = Vec3::new(0.44 + warm * 0.5, 0.78, 0.42 + cool * 0.4).normalize();
-            let sun_srgb = clamp_rgb(0.98, 0.92 + warm * 0.20, 0.78 + cool * 0.20);
-            let mist_srgb = clamp_rgb(0.56 + warm * 0.08, 0.52 + cool * 0.06, 0.44);
-            BiomeVisualProfile {
-                sun_dir: dir.to_array(),
-                sun_strength: 0.80,
-                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
-                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
-                ambient_base_srgb: Vec3::new(
-                    (0.40 + warm * 0.18).clamp(0.30, 0.54),
-                    (0.36 + cool * 0.18).clamp(0.26, 0.50),
-                    0.32,
-                ),
-                ambient_blend: 0.86,
-                is_outdoor: true,
-            }
-        }
-        BiomeKind::FrostTundra => {
-            // "Glacial Tundra": crisp alpine winter daylight, clear glacial-blue mist!
-            let dir = Vec3::new(-0.48 + warm * 0.4, 0.76, 0.44 + cool * 0.4).normalize();
-            let sun_srgb = clamp_rgb(0.94 + warm * 0.2, 0.98, 1.0);
-            let mist_srgb = clamp_rgb(0.54 + warm * 0.08, 0.68 + cool * 0.08, 0.82);
-            BiomeVisualProfile {
-                sun_dir: dir.to_array(),
-                sun_strength: 0.78,
-                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
-                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
-                ambient_base_srgb: Vec3::new(
-                    (0.38 + warm * 0.2).clamp(0.28, 0.54),
-                    (0.45 + cool * 0.2).clamp(0.34, 0.60),
-                    0.54,
-                ),
-                ambient_blend: 0.86,
-                is_outdoor: true,
-            }
-        }
-        BiomeKind::MidnightCrypt => {
-            let dir = Vec3::new(-0.30, 0.88, 0.36).normalize();
-            let sun_srgb = clamp_rgb(0.48, 0.52, 0.88);
-            BiomeVisualProfile {
-                sun_dir: dir.to_array(),
-                sun_strength: 0.14,
-                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
-                mist_color_linear: [0.0032, 0.0022, 0.0082],
-                ambient_base_srgb: Vec3::new(0.19, 0.16, 0.32),
-                ambient_blend: 0.0,
-                is_outdoor: false,
-            }
-        }
-        BiomeKind::ObsidianCitadel => {
-            let dir = Vec3::new(0.35 + warm * 0.4, 0.82, -0.45).normalize();
-            let sun_srgb = clamp_rgb(1.0, 0.46 + warm * 0.5, 0.34);
-            let mist_srgb = clamp_rgb(0.15 + warm * 0.08, 0.048, 0.078 + cool * 0.06);
-            BiomeVisualProfile {
-                sun_dir: dir.to_array(),
-                sun_strength: 0.24,
-                sun_color_linear: srgb_to_linear_rgb(sun_srgb),
-                mist_color_linear: srgb_to_linear_rgb(mist_srgb),
-                ambient_base_srgb: Vec3::new(
-                    (0.27 + warm * 0.4).clamp(0.16, 0.42),
-                    0.13,
-                    (0.22 + cool * 0.3).clamp(0.12, 0.36),
-                ),
-                ambient_blend: 0.65,
-                is_outdoor: false,
-            }
-        }
+    let cfg = gaem_proto::config::game_data().biome(biome);
+    let lc = &cfg.lighting;
+    let is_outdoor = cfg.is_outdoor;
+    let dir = Vec3::new(
+        lc.sun_dir[0] + if is_outdoor { warm * 0.5 } else { 0.0 },
+        lc.sun_dir[1],
+        lc.sun_dir[2] + if is_outdoor { cool * 0.4 } else { 0.0 },
+    )
+    .normalize_or_zero();
+    let sun_srgb = if is_outdoor {
+        clamp_rgb(
+            lc.sun_srgb[0],
+            lc.sun_srgb[1] + warm * 0.22,
+            lc.sun_srgb[2] + cool * 0.22,
+        )
+    } else {
+        clamp_rgb(lc.sun_srgb[0], lc.sun_srgb[1], lc.sun_srgb[2])
+    };
+    let mist_linear = if biome == BiomeKind::MidnightCrypt {
+        [0.0032, 0.0022, 0.0082]
+    } else {
+        srgb_to_linear_rgb(clamp_rgb(
+            lc.mist_srgb[0] + warm * 0.08,
+            lc.mist_srgb[1] + cool * 0.06,
+            lc.mist_srgb[2],
+        ))
+    };
+    let amb = if is_outdoor {
+        Vec3::new(
+            (lc.ambient_base_srgb[0] + warm * 0.20).clamp(0.20, 0.56),
+            (lc.ambient_base_srgb[1] + cool * 0.20).clamp(0.20, 0.60),
+            lc.ambient_base_srgb[2].clamp(0.20, 0.60),
+        )
+    } else {
+        Vec3::from_array(lc.ambient_base_srgb)
+    };
+
+    BiomeVisualProfile {
+        sun_dir: dir.to_array(),
+        sun_strength: lc.sun_strength,
+        sun_color_linear: srgb_to_linear_rgb(sun_srgb),
+        mist_color_linear: mist_linear,
+        ambient_base_srgb: amb,
+        ambient_blend: lc.ambient_blend,
+        is_outdoor,
     }
 }
 

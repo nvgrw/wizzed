@@ -1,13 +1,26 @@
 use gaem_proto::{CastMode, ChannelKind, Element};
 
-const FIRE_STEMS: [&str; 5] = ["SCROM", "SNARK", "BLISP", "TINDLE", "CHARP"];
-const ICE_STEMS: [&str; 5] = ["GLINT", "CHUND", "SLURB", "PLIM", "FROTH"];
-const SHOCK_STEMS: [&str; 5] = ["FLIM", "ZORP", "SKRIT", "TWIZ", "VOLK"];
-const SHIELD_STEMS: [&str; 5] = ["BUNDL", "CLUMP", "GRONK", "DORP", "BULF"];
+#[inline]
+fn stem_table(e: Element) -> &'static [String] {
+    let chants = &gaem_proto::config::game_data().balance.chants;
+    match e {
+        Element::Fire => &chants.fire_stems,
+        Element::Ice => &chants.ice_stems,
+        Element::Shock => &chants.shock_stems,
+        Element::Shield => &chants.shield_stems,
+    }
+}
 
-const FORWARD_SUFFIXES: [&str; 3] = ["ATE", "LE", "IFY"];
-const SELF_SUFFIXES: [&str; 2] = ["OID", "OSIS"];
-const AOE_SUFFIXES: [&str; 3] = ["AGE", "ITUDE", "ATION"];
+#[inline]
+fn suffix_for(mode: CastMode, hash: usize) -> &'static str {
+    let chants = &gaem_proto::config::game_data().balance.chants;
+    let list = match mode {
+        CastMode::Forward => &chants.forward_suffixes,
+        CastMode::SelfCast => &chants.self_suffixes,
+        CastMode::AoE => &chants.aoe_suffixes,
+    };
+    list[hash % list.len()].as_str()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NovaElement {
@@ -264,25 +277,6 @@ pub fn classify_spell(elements: &[Element], mode: CastMode) -> Option<SpellActio
     }
 }
 
-#[inline]
-fn stem_table(e: Element) -> &'static [&'static str; 5] {
-    match e {
-        Element::Fire => &FIRE_STEMS,
-        Element::Ice => &ICE_STEMS,
-        Element::Shock => &SHOCK_STEMS,
-        Element::Shield => &SHIELD_STEMS,
-    }
-}
-
-#[inline]
-fn suffix_for(mode: CastMode, hash: usize) -> &'static str {
-    match mode {
-        CastMode::Forward => FORWARD_SUFFIXES[hash % FORWARD_SUFFIXES.len()],
-        CastMode::SelfCast => SELF_SUFFIXES[hash % SELF_SUFFIXES.len()],
-        CastMode::AoE => AOE_SUFFIXES[hash % AOE_SUFFIXES.len()],
-    }
-}
-
 /// Deterministic Surreal Cursed Pseudo-English single-word compounding spell chant generator.
 ///
 /// Produces ONE uppercase pseudo-English word ending with `!` (no hyphens, no spaces),
@@ -344,8 +338,8 @@ pub fn generate_chant(elements: &[Element], mode: CastMode) -> String {
         for &(elem, c) in &counts {
             if c == 1 {
                 let tbl = stem_table(elem);
-                body.push_str(tbl[0]);
-                body.push_str(tbl[2]);
+                body.push_str(&tbl[0 % tbl.len()]);
+                body.push_str(&tbl[2 % tbl.len()]);
             }
         }
     } else if total == 2 {
@@ -354,8 +348,8 @@ pub fn generate_chant(elements: &[Element], mode: CastMode) -> String {
         for &(elem, c) in &counts {
             if c == 2 {
                 let tbl = stem_table(elem);
-                body.push_str(tbl[1]);
-                body.push_str(tbl[3]);
+                body.push_str(&tbl[1 % tbl.len()]);
+                body.push_str(&tbl[3 % tbl.len()]);
                 handled_double = true;
             }
         }
@@ -364,7 +358,7 @@ pub fn generate_chant(elements: &[Element], mode: CastMode) -> String {
             for &(elem, c) in &counts {
                 if c == 1 {
                     let tbl = stem_table(elem);
-                    body.push_str(tbl[0]);
+                    body.push_str(&tbl[0 % tbl.len()]);
                 }
             }
         }
@@ -374,9 +368,9 @@ pub fn generate_chant(elements: &[Element], mode: CastMode) -> String {
         for &(elem, c) in &counts {
             if c == 3 {
                 let tbl = stem_table(elem);
-                body.push_str(tbl[4]);
-                body.push_str(tbl[0]);
-                body.push_str(tbl[1]);
+                body.push_str(&tbl[4 % tbl.len()]);
+                body.push_str(&tbl[0 % tbl.len()]);
+                body.push_str(&tbl[1 % tbl.len()]);
                 handled_triple = true;
             }
         }
@@ -388,14 +382,14 @@ pub fn generate_chant(elements: &[Element], mode: CastMode) -> String {
                 for &(elem, c) in &counts {
                     if c == 2 {
                         let tbl = stem_table(elem);
-                        body.push_str(tbl[1]);
-                        body.push_str(tbl[2]);
+                        body.push_str(&tbl[1 % tbl.len()]);
+                        body.push_str(&tbl[2 % tbl.len()]);
                     }
                 }
                 for &(elem, c) in &counts {
                     if c == 1 {
                         let tbl = stem_table(elem);
-                        body.push_str(tbl[3]);
+                        body.push_str(&tbl[3 % tbl.len()]);
                     }
                 }
             } else {
@@ -403,7 +397,7 @@ pub fn generate_chant(elements: &[Element], mode: CastMode) -> String {
                 for &(elem, c) in &counts {
                     if c == 1 {
                         let tbl = stem_table(elem);
-                        body.push_str(tbl[2]);
+                        body.push_str(&tbl[2 % tbl.len()]);
                     }
                 }
             }

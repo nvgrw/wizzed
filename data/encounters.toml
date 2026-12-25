@@ -1,0 +1,21 @@
+# Procedural Encounter Wave Budgets, Enemy Costs & Hazard Affinities
+
+combat_1_base_budget = 6
+combat_2_base_budget = 8
+budget_per_floor = 2
+max_mobs_per_room = 7
+
+[enemy_costs]
+Skeleton = 1
+OilGoblin = 2
+FrostWraith = 2
+Necromancer = 3
+DreadKnight = 3
+
+[hazard_affinities]
+OilField = ["OilGoblin"]
+BoneYard = ["Necromancer"]
+FrostRink = ["FrostWraith"]
+WaterBasin = ["FrostWraith", "OilGoblin"]
+PitChasms = ["DreadKnight"]
+BrazierHall = ["DreadKnight"]

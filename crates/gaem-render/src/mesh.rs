@@ -141,97 +141,47 @@ fn tint_col(c: [f32; 4], m: [f32; 3]) -> [f32; 4] {
     ]
 }
 
+fn sprite_from_name(name: &str) -> SpriteId {
+    match name {
+        "FloorMeadow" => SpriteId::FloorMeadow,
+        "FloorMeadowFlower" => SpriteId::FloorMeadowFlower,
+        "FloorAutumn" => SpriteId::FloorAutumn,
+        "FloorAutumnLeaves" => SpriteId::FloorAutumnLeaves,
+        "FloorDesert" => SpriteId::FloorDesert,
+        "FloorDesertDune" => SpriteId::FloorDesertDune,
+        "FloorTundra" => SpriteId::FloorTundra,
+        "FloorTundraSnow" => SpriteId::FloorTundraSnow,
+        "OutdoorWallTop" => SpriteId::OutdoorWallTop,
+        "OutdoorWallSide" => SpriteId::OutdoorWallSide,
+        "WallTop" => SpriteId::WallTop,
+        "Wall" => SpriteId::Wall,
+        "Floor1" => SpriteId::Floor1,
+        "Floor2" => SpriteId::Floor2,
+        _ => SpriteId::Floor0,
+    }
+}
+
 fn biome_mesh_palette(biome: BiomeKind, biome_seed: u32) -> BiomeMeshPalette {
     let jitter = ((((biome_seed.wrapping_mul(2654435761)) >> 16) & 0xFF) as f32 / 255.0 - 0.5) * 0.06;
-    match biome {
-        BiomeKind::HighlandRuins => BiomeMeshPalette {
-            // "Sunlit Meadow": natural painterly meadow grass + wildflowers + warm limestone parapets
-            floor_primary: SpriteId::FloorMeadow,
-            floor_accent: SpriteId::FloorMeadowFlower,
-            wall_top_sp: SpriteId::OutdoorWallTop,
-            wall_side_sp: SpriteId::OutdoorWallSide,
-            floor_tint: [0.94 + jitter * 0.3, 0.96, 0.92],
-            floor_edge_tint: [0.86, 0.94, 0.84],
-            wall_tint: [0.90, 0.94, 0.88],
-            water_bed: [0.22, 0.62, 0.82],
-            curb_tint: [0.88, 0.92, 0.86],
-            perimeter_wall_h: 0.68,
-            interior_wall_h: 0.86,
-            outdoor: true,
-        },
-        BiomeKind::AutumnSanctuary => BiomeMeshPalette {
-            // "Autumn Glade": calm earthy autumn woodland grass + crimson maple leaves + warm sandstone parapets
-            floor_primary: SpriteId::FloorAutumn,
-            floor_accent: SpriteId::FloorAutumnLeaves,
-            wall_top_sp: SpriteId::OutdoorWallTop,
-            wall_side_sp: SpriteId::OutdoorWallSide,
-            floor_tint: [0.95 + jitter * 0.3, 0.94, 0.90],
-            floor_edge_tint: [0.96, 0.88, 0.80],
-            wall_tint: [0.98, 0.86, 0.72],
-            water_bed: [0.24, 0.66, 0.74],
-            curb_tint: [0.96, 0.86, 0.74],
-            perimeter_wall_h: 0.70,
-            interior_wall_h: 0.88,
-            outdoor: true,
-        },
-        BiomeKind::DesertOasis => BiomeMeshPalette {
-            // "Sunlit Oasis": natural warm wind-rippled sand + weathered sandstone + vivid cyan oasis pools
-            floor_primary: SpriteId::FloorDesert,
-            floor_accent: SpriteId::FloorDesertDune,
-            wall_top_sp: SpriteId::OutdoorWallTop,
-            wall_side_sp: SpriteId::OutdoorWallSide,
-            floor_tint: [0.96 + jitter * 0.3, 0.94, 0.90],
-            floor_edge_tint: [0.98, 0.90, 0.80],
-            wall_tint: [1.02, 0.88, 0.68],
-            water_bed: [0.16, 0.74, 0.84],
-            curb_tint: [1.00, 0.88, 0.72],
-            perimeter_wall_h: 0.72,
-            interior_wall_h: 0.90,
-            outdoor: true,
-        },
-        BiomeKind::FrostTundra => BiomeMeshPalette {
-            // "Glacial Tundra": balanced sunlit snowdrifts + frosted ice-slate + alpine snowy rock
-            floor_primary: SpriteId::FloorTundra,
-            floor_accent: SpriteId::FloorTundraSnow,
-            wall_top_sp: SpriteId::OutdoorWallTop,
-            wall_side_sp: SpriteId::OutdoorWallSide,
-            floor_tint: [0.94, 0.97, 1.00],
-            floor_edge_tint: [0.88, 0.94, 1.00],
-            wall_tint: [0.88, 0.94, 1.02],
-            water_bed: [0.28, 0.70, 0.90],
-            curb_tint: [0.88, 0.94, 1.00],
-            perimeter_wall_h: 0.72,
-            interior_wall_h: 0.90,
-            outdoor: true,
-        },
-        BiomeKind::MidnightCrypt => BiomeMeshPalette {
-            floor_primary: SpriteId::Floor0,
-            floor_accent: SpriteId::Floor1,
-            wall_top_sp: SpriteId::WallTop,
-            wall_side_sp: SpriteId::Wall,
-            floor_tint: [1.0, 1.0, 1.0],
-            floor_edge_tint: [1.0, 1.0, 1.0],
-            wall_tint: [1.0, 1.0, 1.0],
-            water_bed: [0.22, 0.34, 0.48],
-            curb_tint: [1.0, 1.0, 1.0],
-            perimeter_wall_h: WALL_HEIGHT,
-            interior_wall_h: WALL_HEIGHT,
-            outdoor: false,
-        },
-        BiomeKind::ObsidianCitadel => BiomeMeshPalette {
-            floor_primary: SpriteId::Floor0,
-            floor_accent: SpriteId::Floor1,
-            wall_top_sp: SpriteId::WallTop,
-            wall_side_sp: SpriteId::Wall,
-            floor_tint: [0.70 + jitter * 0.3, 0.58, 0.76],
-            floor_edge_tint: [0.92, 0.52, 0.56],
-            wall_tint: [0.68, 0.58, 0.74],
-            water_bed: [0.46, 0.22, 0.34],
-            curb_tint: [0.84, 0.62, 0.72],
-            perimeter_wall_h: 1.68,
-            interior_wall_h: 1.68,
-            outdoor: false,
-        },
+    let cfg = gaem_proto::config::game_data().biome(biome);
+    let m = &cfg.mesh;
+    let mut floor_tint = m.floor_tint;
+    if biome != BiomeKind::FrostTundra && biome != BiomeKind::MidnightCrypt {
+        floor_tint[0] += jitter * 0.3;
+    }
+    BiomeMeshPalette {
+        floor_primary: sprite_from_name(&m.floor_primary),
+        floor_accent: sprite_from_name(&m.floor_accent),
+        wall_top_sp: sprite_from_name(&m.wall_top),
+        wall_side_sp: sprite_from_name(&m.wall_side),
+        floor_tint,
+        floor_edge_tint: m.floor_edge_tint,
+        wall_tint: m.wall_tint,
+        water_bed: m.water_bed,
+        curb_tint: m.curb_tint,
+        perimeter_wall_h: m.perimeter_wall_h,
+        interior_wall_h: m.interior_wall_h,
+        outdoor: cfg.is_outdoor,
     }
 }
 

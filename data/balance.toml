@@ -1,0 +1,251 @@
+# Centralized GAEM Balance, Spell Chants & Loadout Metadata Config
+
+[player]
+max_hp = 100.0
+heal_cooldown = 4.5
+heal_self_hp = 38.0
+heal_ally_hp = 25.0
+heal_ally_radius = 2.6
+invuln_secs = 0.55
+
+[combat]
+enemy_melee_windup_secs = 0.38
+channel_max_secs = 2.8
+prism_respawn_secs = 2.5
+lich_vulnerable_secs = 8.0
+molten_bell_blast_damage = 78.0
+molten_bell_pulse_damage = 12.0
+oil_cask_blast_radius = 3.5
+oil_cask_blast_damage = 72.0
+oil_cask_fuse_secs = 0.12
+oil_cask_oil_zone_radius = 2.6
+brazier_boost_range = 1.2
+brazier_warmth_range = 1.8
+magma_mine_trigger_range = 1.2
+magma_mine_blast_radius = 2.8
+magma_mine_blast_damage = 54.0
+tesla_turret_range = 5.5
+tesla_turret_pulse_secs = 0.55
+tesla_turret_base_damage = 20.0
+singularity_implosion_damage = 68.0
+meteor_blast_radius = 3.8
+overlay_fire_enemy_dps = 14.0
+overlay_shock_enemy_dps = 32.0
+overlay_glass_enemy_dps = 16.0
+overlay_fire_player_dps = 10.0
+overlay_shock_player_dps = 20.0
+
+[chants]
+fire_stems = ["SCROM", "SNARK", "BLISP", "TINDLE", "CHARP"]
+ice_stems = ["GLINT", "CHUND", "SLURB", "PLIM", "FROTH"]
+shock_stems = ["FLIM", "ZORP", "SKRIT", "TWIZ", "VOLK"]
+shield_stems = ["BUNDL", "CLUMP", "GRONK", "DORP", "BULF"]
+forward_suffixes = ["ATE", "LE", "IFY"]
+self_suffixes = ["OID", "OSIS"]
+aoe_suffixes = ["AGE", "ITUDE", "ATION"]
+
+[enemies.Skeleton]
+base_hp = 45.0
+floor_hp_add = 0.0
+floor_hp_mult_step = 0.25
+party_hp_step = 0.45
+radius = 0.42
+ward_active = false
+boss_phase = 0
+move_speed = 3.10
+melee_damage = 12.0
+attack_cd = 1.05
+
+[enemies.Necromancer]
+base_hp = 60.0
+floor_hp_add = 0.0
+floor_hp_mult_step = 0.25
+party_hp_step = 0.45
+radius = 0.45
+ward_active = false
+boss_phase = 0
+move_speed = 2.10
+melee_damage = 0.0
+attack_cd = 2.0
+
+[enemies.OilGoblin]
+base_hp = 42.0
+floor_hp_add = 0.0
+floor_hp_mult_step = 0.25
+party_hp_step = 0.45
+radius = 0.40
+ward_active = false
+boss_phase = 0
+move_speed = 3.20
+melee_damage = 8.0
+attack_cd = 2.6
+
+[enemies.DreadKnight]
+base_hp = 115.0
+floor_hp_add = 0.0
+floor_hp_mult_step = 0.25
+party_hp_step = 0.45
+radius = 0.58
+ward_active = false
+boss_phase = 0
+move_speed = 2.20
+melee_damage = 20.0
+attack_cd = 1.45
+
+[enemies.FrostWraith]
+base_hp = 55.0
+floor_hp_add = 0.0
+floor_hp_mult_step = 0.25
+party_hp_step = 0.45
+radius = 0.44
+ward_active = false
+boss_phase = 0
+move_speed = 3.00
+melee_damage = 11.0
+attack_cd = 1.15
+
+[enemies.ReliquaryLich]
+base_hp = 450.0
+floor_hp_add = 120.0
+floor_hp_mult_step = 0.0
+party_hp_step = 0.55
+radius = 0.82
+ward_active = true
+boss_phase = 1
+move_speed = 2.00
+melee_damage = 15.0
+attack_cd = 2.2
+
+[enemies.TrainingDummy]
+base_hp = 500.0
+floor_hp_add = 0.0
+floor_hp_mult_step = 0.0
+party_hp_step = 0.0
+radius = 0.48
+ward_active = false
+boss_phase = 0
+move_speed = 0.0
+melee_damage = 0.0
+attack_cd = 0.0
+
+[enemies.FriendlySkull]
+base_hp = 30.0
+floor_hp_add = 0.0
+floor_hp_mult_step = 0.0
+party_hp_step = 0.0
+radius = 0.34
+ward_active = false
+boss_phase = 0
+move_speed = 4.80
+melee_damage = 35.0
+attack_cd = 0.0
+
+[props.StoneBoulder]
+radius = 0.42
+hp = 9999.0
+
+[props.OilCask]
+radius = 0.46
+hp = 25.0
+
+[props.GlassPrism]
+radius = 0.52
+hp = 35.0
+
+[props.BonePile]
+radius = 0.42
+hp = 20.0
+
+[props.ShieldMonolith]
+radius = 0.62
+hp = 70.0
+ttl = 14.0
+
+[props.MagmaMine]
+radius = 0.38
+hp = 45.0
+ttl = 16.0
+
+[props.TeslaTurret]
+radius = 0.44
+hp = 65.0
+ttl = 6.5
+
+[props.ShieldDome]
+radius = 1.35
+hp = 90.0
+ttl = 12.0
+
+[props.MoltenBell]
+radius = 1.40
+hp = 120.0
+ttl = 2.2
+
+[props.IceWall]
+radius = 0.72
+hp = 45.0
+ttl = 12.0
+
+[props.Brazier]
+radius = 0.30
+hp = 9999.0
+
+[props.Campfire]
+radius = 0.38
+hp = 9999.0
+
+[props.LanternPost]
+radius = 0.28
+hp = 9999.0
+
+[props.ConduitGrate]
+radius = 0.42
+hp = 9999.0
+
+[props.RelicPickup]
+radius = 0.48
+hp = 9999.0
+
+[props.CursedAltarProp]
+radius = 0.65
+hp = 9999.0
+
+[[relics]]
+id = "SteamDetonator"
+name = "Kettle"
+description = "Melting Ice with Fire triggers a Steam blast."
+
+[[relics]]
+id = "BoneSpark"
+name = "Cinder"
+description = "Cremating bones summons a friendly flaming skull."
+
+[[relics]]
+id = "PrismSplit"
+name = "Tri-Lens"
+description = "Glass Prisms split beams into 3-way fans."
+
+[[relics]]
+id = "FrostSkates"
+name = "Skates"
+description = "Faster Ice sliding & +50% Self-Freeze Bowling impact."
+
+[[relics]]
+id = "MoltenResonance"
+name = "Bellwax"
+description = "Molten Bells pull foes in and blast wider."
+
+[[relics]]
+id = "StaticChain"
+name = "Braid"
+description = "Shock arcs jump +2 extra Wet targets."
+
+[[relics]]
+id = "HeavyShove"
+name = "Knuckle"
+description = "Shield AoE shoves boulders & foes 60% harder."
+
+[[relics]]
+id = "CursedOvercharge"
+name = "Halo"
+description = "3-element spells +45% dmg; you take +20% dmg."

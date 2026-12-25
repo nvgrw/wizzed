@@ -2,6 +2,7 @@ FROM gaem-toolchain:latest AS builder
 
 WORKDIR /workspace/gaem
 COPY Cargo.toml Cargo.lock ./
+COPY data ./data
 COPY crates ./crates
 COPY web ./web
 
@@ -43,6 +44,7 @@ WORKDIR /app
 
 COPY --from=builder /tmp/gaem-server /app/gaem-server
 COPY --from=builder /workspace/gaem/web /app/web
+COPY --from=builder /workspace/gaem/data /app/data
 
 ENV GAEM_BIND=0.0.0.0:8080 \
     GAEM_STATIC_DIR=/app/web \
