@@ -3,7 +3,9 @@ use gaem_proto::{
 };
 use glam::Vec2;
 
+use super::combat::DamageSpec;
 use super::physics::exp_lerp_factor;
+use super::tables::enemy_stats;
 use super::{
     DamageKind, Projectile, World, DREAD_KNIGHT_TURN_RATE, FLOW_CARDINAL_COST, FLOW_DIAG_COST,
     FLOW_HAZARD_PENALTY, FLOW_RECOMPUTE_SECS, FLOW_UNREACHABLE, PLAYER_RADIUS,
@@ -260,14 +262,16 @@ impl World {
                 let att = self.enemies[i].last_attacker;
                 self.damage_enemy(
                     i,
-                    9.0 * dt,
-                    DamageKind::Fire,
-                    pos,
-                    att,
-                    false,
-                    false,
-                    false,
-                    true,
+                    DamageSpec {
+                        amount: 9.0 * dt,
+                        kind: DamageKind::Fire,
+                        source_pos: pos,
+                        attacker: att,
+                        ignores_armor: false,
+                        breaks_boss_ward: false,
+                        heavy: false,
+                        is_dot: true,
+                    },
                 );
                 if self.enemies[i].hp <= 0.0 {
                     continue;
@@ -311,14 +315,16 @@ impl World {
                         self.enemies[i].hp = 0.0;
                         self.damage_enemy(
                             tidx,
-                            35.0,
-                            DamageKind::Fire,
-                            np,
-                            None,
-                            false,
-                            false,
-                            true,
-                            false,
+                            DamageSpec {
+                                amount: enemy_stats(EnemyKind::FriendlySkull).melee_damage,
+                                kind: DamageKind::Fire,
+                                source_pos: np,
+                                attacker: None,
+                                ignores_armor: false,
+                                breaks_boss_ward: false,
+                                heavy: true,
+                                is_dot: false,
+                            },
                         );
                         self.paint_overlay_circle(np, 1.3, TileOverlayKind::Fire, 4.0, None);
                     }
@@ -382,40 +388,41 @@ impl World {
                 self.enemies[i].facing = dir;
             }
 
+            let estats = enemy_stats(kind);
             match kind {
                 EnemyKind::Skeleton => {
                     let steer = self.sample_flow_dir(pos, target_pos, false);
-                    let desired = steer * (2.65 * speed_mult);
+                    let desired = steer * (estats.move_speed * speed_mult);
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(6.0, dt));
                     if dist <= self.enemies[i].radius + PLAYER_RADIUS + 0.35 && self.enemies[i].attack_cd <= 0.0 {
-                        self.enemies[i].attack_cd = 1.05;
-                        self.damage_player(target_pid, 12.0, DamageKind::Physical, None, false);
+                        self.enemies[i].attack_cd = estats.attack_cd;
+                        self.damage_player(target_pid, estats.melee_damage, DamageKind::Physical, None, false);
                     }
                 }
 
                 EnemyKind::DreadKnight => {
                     let steer = self.sample_flow_dir(pos, target_pos, false);
-                    let desired = steer * (1.85 * speed_mult);
+                    let desired = steer * (estats.move_speed * speed_mult);
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(4.5, dt));
                     if dist <= self.enemies[i].radius + PLAYER_RADIUS + 0.45 && self.enemies[i].attack_cd <= 0.0 {
-                        self.enemies[i].attack_cd = 1.45;
-                        self.damage_player(target_pid, 20.0, DamageKind::Physical, None, false);
+                        self.enemies[i].attack_cd = estats.attack_cd;
+                        self.damage_player(target_pid, estats.melee_damage, DamageKind::Physical, None, false);
                     }
                 }
 
                 EnemyKind::FrostWraith => {
                     let steer = self.sample_flow_dir(pos, target_pos, true);
-                    let desired = steer * 2.55;
+                    let desired = steer * estats.move_speed;
                     self.enemies[i].vel = self.enemies[i]
                         .vel
                         .lerp(desired, exp_lerp_factor(5.5, dt));
                     if dist <= self.enemies[i].radius + PLAYER_RADIUS + 0.35 && self.enemies[i].attack_cd <= 0.0 {
-                        self.enemies[i].attack_cd = 1.15;
-                        self.damage_player(target_pid, 11.0, DamageKind::Ice, None, false);
+                        self.enemies[i].attack_cd = estats.attack_cd;
+                        self.damage_player(target_pid, estats.melee_damage, DamageKind::Ice, None, false);
                         if let Some(p) = self.players.iter_mut().find(|p| p.id == target_pid) {
                             p.status_frozen = p.status_frozen.max(1.8);
                         }
@@ -431,7 +438,7 @@ impl World {
                     };
                     let perp = Vec2::new(-dir.y, dir.x) * strafe_sign;
                     let desired = if !has_los || dist > 8.5 {
-                        self.sample_flow_dir(pos, target_pos, false) * (2.8 * speed_mult)
+                        self.sample_flow_dir(pos, target_pos, false) * (estats.move_speed * speed_mult)
                     } else if dist < 3.5 {
                         // Backpedal + strafe when rushed
                         let retreat = (-dir * 0.85 + perp * 0.55).normalize_or_zero();
@@ -446,7 +453,7 @@ impl World {
                         .vel
                         .lerp(desired, exp_lerp_factor(6.0, dt));
                     if dist <= 9.0 && self.enemies[i].attack_cd <= 0.0 && has_los {
-                        self.enemies[i].attack_cd = 2.6;
+                        self.enemies[i].attack_cd = estats.attack_cd;
                         let pid = self.alloc_entity_id();
                         self.projectiles.push(Projectile {
                             id: pid,
@@ -455,7 +462,7 @@ impl World {
                             vel: dir * 6.8,
                             radius: 0.28,
                             ttl: (dist / 6.8).clamp(0.3, 1.4),
-                            damage: 8.0,
+                            damage: estats.melee_damage,
                             power: 1,
                             owner: None,
                             from_enemy: true,

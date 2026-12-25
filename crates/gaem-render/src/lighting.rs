@@ -214,26 +214,42 @@ impl LightingState {
                     }
                 }
                 PropKind::ShieldMonolith => {
-                    if prop.heat > 0.5 {
-                        let pulse = 0.9 + 0.15 * (t * 10.0 + prop.id as f32).sin();
-                        push_light(
-                            prop.x,
-                            0.75,
-                            prop.y,
-                            5.8 * pulse,
-                            1.38,
-                            [1.0, 0.42, 0.12],
-                            false,
-                            -7.0,
-                        );
-                    } else if prop.charge > 0.5 {
-                        push_light(prop.x, 1.15, prop.y, 7.4, 1.42, [0.44, 0.94, 1.0], false, -8.0);
-                    }
+                    push_light(prop.x, 0.95, prop.y, 4.4, 0.72, [0.76, 0.44, 1.0], false, -2.0);
+                }
+                PropKind::MagmaMine => {
+                    let pulse = 0.9 + 0.15 * (t * 10.0 + prop.id as f32).sin();
+                    push_light(
+                        prop.x,
+                        0.65,
+                        prop.y,
+                        5.8 * pulse,
+                        1.38,
+                        [1.0, 0.42, 0.12],
+                        false,
+                        -7.0,
+                    );
+                }
+                PropKind::TeslaTurret => {
+                    let pulse = 0.92 + 0.12 * (t * 14.0 + prop.id as f32).sin();
+                    push_light(
+                        prop.x,
+                        1.05,
+                        prop.y,
+                        7.4 * pulse,
+                        1.42,
+                        [0.44, 0.94, 1.0],
+                        false,
+                        -8.0,
+                    );
                 }
                 PropKind::RelicPickup => {
                     push_light(prop.x, 0.85, prop.y, 5.8, 1.24, [1.0, 0.84, 0.34], false, -6.0);
                 }
-                _ => {}
+                PropKind::StoneBoulder
+                | PropKind::OilCask
+                | PropKind::BonePile
+                | PropKind::IceWall
+                | PropKind::CursedAltarProp => {}
             }
         }
 

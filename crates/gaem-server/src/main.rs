@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use gaem_proto::{
     AccountProfile, ClientMsg, CompactWorldSnapshot, LeaderboardEntry, PlayerId, PlayerInput,
-    RelicKind, RobeColor, ServerMsg, SimEvent, WizardHat,
+    RelicKind, RobeColor, ServerMsg, SimEvent, WizardHat, PROTOCOL_VERSION,
 };
 use gaem_sim::World;
 use serde::Deserialize;
@@ -572,6 +572,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, profile: AccountProfile) 
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let welcome = ServerMsg::Welcome {
+        protocol_version: PROTOCOL_VERSION,
         player_id,
         account: profile,
         friendly_fire: ack.friendly_fire,

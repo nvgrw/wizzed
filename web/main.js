@@ -67,10 +67,15 @@ let resetTouchSticksFn = null;
 
 // Audio state
 let audioCtx = null;
+let audioWorkletNode = null;
+let audioWorkletWasmReady = false;
+let audioWasInterrupted = false;
 let audioInitPending = false;
 let audioReady = false;
 let muted = false;
 let bgmEnabled = true;
+let lastBgmCmd = null;
+let reloadTriggered = false;
 
 let myProfile = { display_name: "Wizard", robe: "Crimson", hat: "PointedHood" };
 let myPlayerId = null;
@@ -211,60 +216,151 @@ function loadMetadataFromWasm() {
   }
 }
 
+function configureIosAudioSession() {
+  if ("audioSession" in navigator) {
+    try {
+      navigator.audioSession.type = "playback";
+    } catch (_) {}
+  }
+}
+
+function sendAudioGains() {
+  const bgmOn = bgmEnabled ? 1 : 0;
+  const sfxOn = muted ? 0 : 1;
+  if (audioWorkletNode && audioWorkletWasmReady) {
+    audioWorkletNode.port.postMessage({ type: "gains", bgmOn, sfxOn });
+  }
+  if (client) {
+    if (typeof client.set_bgm_enabled === "function") client.set_bgm_enabled(bgmEnabled);
+    if (typeof client.set_sfx_enabled === "function") {
+      client.set_sfx_enabled(!muted);
+    } else if (typeof client.set_muted === "function") {
+      client.set_muted(muted);
+    }
+  }
+}
+
+function pumpAudioCommands() {
+  if (!client || typeof client.drain_audio_commands !== "function") return;
+  const cmds = client.drain_audio_commands();
+  if (!cmds || cmds.length === 0) return;
+
+  // Remember latest BGM mode/intensity so unlocking audio after boot starts the right track immediately
+  for (let i = 0; i + 4 < cmds.length; i += 5) {
+    if (cmds[i] === 2) {
+      lastBgmCmd = new Int32Array([2, cmds[i + 1], cmds[i + 2], 0, 0]);
+    }
+  }
+
+  if (audioWorkletNode && audioWorkletWasmReady) {
+    audioWorkletNode.port.postMessage({ type: "cmds", cmds }, [cmds.buffer]);
+  }
+}
+
+function renderFallbackAudio(out) {
+  if (!client || document.hidden) {
+    out.fill(0);
+    return;
+  }
+  if (typeof client.render_audio_samples === "function") {
+    client.render_audio_samples(out);
+  } else if (typeof client.render_audio === "function") {
+    client.render_audio(out);
+  } else {
+    out.fill(0);
+  }
+}
+
+function attachFallbackScriptProcessor() {
+  if (!audioCtx || audioReady) return;
+  const node = audioCtx.createScriptProcessor(2048, 0, 1);
+  node.onaudioprocess = (ev) => {
+    const out = ev.outputBuffer.getChannelData(0);
+    renderFallbackAudio(out);
+  };
+  node.connect(audioCtx.destination);
+  audioReady = true;
+}
+
 async function setupAudioGraph() {
   if (!audioCtx || audioReady || audioInitPending) return;
   audioInitPending = true;
   try {
-    if (audioCtx.sampleRate && client) {
+    configureIosAudioSession();
+    if (audioCtx.sampleRate && client && typeof client.set_sample_rate === "function") {
       client.set_sample_rate(audioCtx.sampleRate);
     }
 
+    audioCtx.onstatechange = () => {
+      if (!audioCtx) return;
+      if (audioCtx.state === "interrupted" || audioCtx.state === "suspended") {
+        audioWasInterrupted = true;
+      } else if (audioCtx.state === "running" && audioWasInterrupted) {
+        audioWasInterrupted = false;
+        if (audioWorkletNode && audioWorkletWasmReady) {
+          audioWorkletNode.port.postMessage({ type: "reset" });
+        }
+      }
+    };
+
     if (audioCtx.audioWorklet && window.isSecureContext) {
       try {
-        await audioCtx.audioWorklet.addModule(`./audio-worklet.js?v=${ASSET_VER}`);
-        const workletNode = new AudioWorkletNode(audioCtx, "gaem-pcm-processor", {
+        const wasmUrl = new URL(`./pkg/gaem_audio_worklet.wasm?v=${ASSET_VER}`, import.meta.url);
+        const [wasmRes] = await Promise.all([
+          fetch(wasmUrl),
+          audioCtx.audioWorklet.addModule(`./audio-worklet.js?v=${ASSET_VER}`),
+        ]);
+        if (!wasmRes.ok) {
+          throw new Error(`HTTP ${wasmRes.status} fetching gaem_audio_worklet.wasm`);
+        }
+        const wasmBytes = await wasmRes.arrayBuffer();
+        const wasmModule = await WebAssembly.compile(wasmBytes);
+
+        const workletNode = new AudioWorkletNode(audioCtx, "gaem-audio-processor", {
           numberOfInputs: 0,
           numberOfOutputs: 1,
-          outputChannelCount: [1],
+          outputChannelCount: [2],
         });
-        const fillAndPost = (buf) => {
-          if (client && !document.hidden) {
-            client.render_audio(buf);
-          } else {
-            buf.fill(0);
-          }
-          workletNode.port.postMessage(buf, [buf.buffer]);
-        };
+
         workletNode.port.onmessage = (ev) => {
-          const recycled = ev.data;
-          if (recycled instanceof Float32Array) {
-            fillAndPost(recycled);
+          const msg = ev.data;
+          if (msg && msg.type === "error") {
+            console.warn("WASM AudioWorklet init error, falling back:", msg.error);
+            audioWorkletWasmReady = false;
+            try {
+              workletNode.disconnect();
+            } catch {}
+            audioWorkletNode = null;
+            audioReady = false;
+            attachFallbackScriptProcessor();
           }
         };
+
         workletNode.connect(audioCtx.destination);
-        // Prime 3 zero-GC buffers (~64ms ring at 48kHz)
-        for (let i = 0; i < 3; i++) {
-          fillAndPost(new Float32Array(1024));
+        audioWorkletNode = workletNode;
+        audioWorkletWasmReady = true;
+        workletNode.port.postMessage({
+          type: "init",
+          module: wasmModule,
+          sampleRate: audioCtx.sampleRate || 48000,
+          bgmOn: bgmEnabled ? 1 : 0,
+          sfxOn: muted ? 0 : 1,
+        });
+
+        if (lastBgmCmd) {
+          const replay = new Int32Array(lastBgmCmd);
+          workletNode.port.postMessage({ type: "cmds", cmds: replay }, [replay.buffer]);
         }
+        pumpAudioCommands();
         audioReady = true;
         return;
       } catch (workletErr) {
-        console.warn("AudioWorklet unavailable, using ScriptProcessor fallback:", workletErr);
+        console.warn("Stereo WASM AudioWorklet unavailable, using fallback:", workletErr);
       }
     }
 
-    // Fallback for non-HTTPS local LAN testing
-    const node = audioCtx.createScriptProcessor(2048, 0, 1);
-    node.onaudioprocess = (ev) => {
-      const out = ev.outputBuffer.getChannelData(0);
-      if (client && !document.hidden) {
-        client.render_audio(out);
-      } else {
-        out.fill(0);
-      }
-    };
-    node.connect(audioCtx.destination);
-    audioReady = true;
+    // Fallback for non-HTTPS local LAN testing or failed worklet WASM fetch
+    attachFallbackScriptProcessor();
   } catch (e) {
     console.warn("Audio init skipped:", e);
   } finally {
@@ -275,6 +371,7 @@ async function setupAudioGraph() {
 function unlockAudio() {
   if (!client) return;
   try {
+    configureIosAudioSession();
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     if (!audioCtx) {
@@ -282,7 +379,16 @@ function unlockAudio() {
       setupAudioGraph();
     }
     if (audioCtx.state !== "running") {
-      audioCtx.resume().catch(() => {});
+      const wasInt = audioWasInterrupted || audioCtx.state === "interrupted";
+      audioCtx
+        .resume()
+        .then(() => {
+          if (wasInt && audioWorkletNode && audioWorkletWasmReady) {
+            audioWasInterrupted = false;
+            audioWorkletNode.port.postMessage({ type: "reset" });
+          }
+        })
+        .catch(() => {});
     }
   } catch (e) {
     console.warn("Audio resume skipped:", e);
@@ -972,7 +1078,7 @@ function buildHubUI() {
     e.currentTarget.blur();
     unlockAudio();
     muted = !muted;
-    if (client) client.set_muted(muted);
+    sendAudioGains();
     e.currentTarget.textContent = muted ? "SFX OFF" : "SFX ON";
   };
 
@@ -980,7 +1086,7 @@ function buildHubUI() {
     e.currentTarget.blur();
     unlockAudio();
     bgmEnabled = !bgmEnabled;
-    if (client) client.set_bgm_enabled(bgmEnabled);
+    sendAudioGains();
     e.currentTarget.textContent = bgmEnabled ? "BGM ON" : "BGM OFF";
   };
 
@@ -1386,6 +1492,23 @@ function connectWebSocket() {
     if (!client) return;
     try {
       const hudJson = client.on_server_message(ev.data);
+      if (!reloadTriggered && typeof client.needs_reload === "function" && client.needs_reload()) {
+        reloadTriggered = true;
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        showToast("New version deployed — reloading…");
+        if (!firstSnapshotReceived && bootLoader) {
+          setBootProgress(100, "New version deployed — reloading…");
+        }
+        try {
+          if (ws) ws.close(1000, "client_reload");
+        } catch {}
+        setTimeout(() => location.reload(), 600);
+        return;
+      }
+      pumpAudioCommands();
       if (hudJson) updateHud(JSON.parse(hudJson));
     } catch (err) {
       console.error("Message error:", err);
@@ -1397,6 +1520,7 @@ function connectWebSocket() {
       clearInterval(livenessTimer);
       livenessTimer = null;
     }
+    if (reloadTriggered) return;
     if (ev && (ev.code === 4001 || ev.reason === "session_replaced")) {
       sessionReplaced = true;
       connToast.classList.add("clickable");
@@ -1662,6 +1786,7 @@ async function main() {
     syncLocalMotion();
     flushInput(false);
     if (client) client.frame(dt);
+    pumpAudioCommands();
 
     fpsFrames += 1;
     if (now - fpsStart >= 1000) {
@@ -1681,8 +1806,14 @@ async function main() {
       }
       clearHeldDesktopInputs();
       if (resetTouchSticksFn) resetTouchSticksFn();
-      if (audioCtx && audioCtx.state === "running") {
-        audioCtx.suspend().catch(() => {});
+      if (audioCtx) {
+        audioWasInterrupted = true;
+        if (audioWorkletNode && audioWorkletWasmReady) {
+          audioWorkletNode.port.postMessage({ type: "reset" });
+        }
+        if (audioCtx.state === "running") {
+          audioCtx.suspend().catch(() => {});
+        }
       }
     } else {
       lastDrawTs = 0;
@@ -1690,7 +1821,15 @@ async function main() {
       fpsStart = performance.now();
       scheduleResize();
       if (audioCtx && audioCtx.state !== "running") {
-        audioCtx.resume().catch(() => {});
+        audioCtx
+          .resume()
+          .then(() => {
+            if (audioWorkletNode && audioWorkletWasmReady) {
+              audioWasInterrupted = false;
+              audioWorkletNode.port.postMessage({ type: "reset" });
+            }
+          })
+          .catch(() => {});
       }
       if (rafId === null) {
         rafId = requestAnimationFrame(loop);

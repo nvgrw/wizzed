@@ -9,6 +9,7 @@ mod physics;
 mod projectiles;
 mod props;
 mod snapshot;
+mod tables;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,22 +24,13 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::dungeon::DungeonMap;
 
-const PLAYER_RADIUS: f32 = 0.36;
-const PLAYER_MOVE_SPEED: f32 = 5.4;
-const PLAYER_MAX_HP: f32 = 100.0;
-const CHANNEL_MAX_SECS: f32 = 2.8;
-const PRISM_RESPAWN_SECS: f32 = 2.5;
-const LICH_VULNERABLE_SECS: f32 = 8.0;
-const MAX_ACTIONS_PER_TICK: usize = 8;
-const MAX_LICH_BONE_PILES: usize = 10;
-const DOT_HIT_SFX_COOLDOWN: f32 = 0.18;
-const STEAM_DETONATOR_COOLDOWN: f32 = 0.25;
-const FLOW_UNREACHABLE: u16 = u16::MAX;
-const FLOW_CARDINAL_COST: u16 = 10;
-const FLOW_DIAG_COST: u16 = 14;
-const FLOW_HAZARD_PENALTY: u16 = 40;
-const FLOW_RECOMPUTE_SECS: f32 = 0.20;
-const DREAD_KNIGHT_TURN_RATE: f32 = 2.4;
+use gaem_proto::movement::PLAYER_RADIUS;
+use tables::{
+    CHANNEL_MAX_SECS, DOT_HIT_SFX_COOLDOWN, DREAD_KNIGHT_TURN_RATE, FLOW_CARDINAL_COST,
+    FLOW_DIAG_COST, FLOW_HAZARD_PENALTY, FLOW_RECOMPUTE_SECS, FLOW_UNREACHABLE,
+    LICH_VULNERABLE_SECS, MAX_ACTIONS_PER_TICK, MAX_LICH_BONE_PILES, PLAYER_MAX_HP,
+    PRISM_RESPAWN_SECS, STEAM_DETONATOR_COOLDOWN,
+};
 
 const FF_EPITAPHS: [&str; 6] = [
     "Vaporized in the name of teamwork.",

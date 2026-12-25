@@ -1291,7 +1291,7 @@ mod tests {
         }
         assert!(saw_cluster, "FF Cluster Ember Mortar must split into 4 fiery sub-munitions");
 
-        // 2. S+F drops 3 Magma Landmines that detonate on enemy proximity
+        // 2. S+F drops 3 Magma Landmines (dedicated PropKind::MagmaMine) that detonate on enemy proximity
         let mut w_mine = World::new_hub();
         let pm = w_mine.add_player("m".into(), "Miner".into(), RobeColor::Ochre, WizardHat::TinBucket);
         w_mine.debug_teleport_player(pm, 11.0, 7.0);
@@ -1301,9 +1301,9 @@ mod tests {
         let mine_count = sm0
             .props
             .iter()
-            .filter(|p| p.kind == PropKind::ShieldMonolith && p.heat > 0.5)
+            .filter(|p| p.kind == PropKind::MagmaMine)
             .count();
-        assert_eq!(mine_count, 3, "S+F must drop 3 Magma Landmines");
+        assert_eq!(mine_count, 3, "S+F must drop 3 MagmaMine props");
         let _skel = w_mine.debug_spawn_enemy(EnemyKind::Skeleton, 12.8, 7.0);
         let mut mine_blasted = false;
         for _ in 0..10 {
@@ -2093,9 +2093,13 @@ mod tests {
         let mines0: Vec<_> = s0
             .props
             .iter()
-            .filter(|p| p.kind == PropKind::ShieldMonolith && p.heat > 0.5)
+            .filter(|p| p.kind == PropKind::MagmaMine)
             .collect();
-        assert_eq!(mines0.len(), 3, "S+F must spawn 3 Magma Mines");
+        assert_eq!(mines0.len(), 3, "S+F must spawn 3 PropKind::MagmaMine");
+        assert!(
+            !s0.props.iter().any(|p| p.kind == PropKind::ShieldMonolith),
+            "S+F must NOT overload PropKind::ShieldMonolith"
+        );
         let m0 = (mines0[0].x, mines0[0].y);
 
         // Spawn a DreadKnight right beside mine 0 so proximity triggers it
@@ -2130,7 +2134,7 @@ mod tests {
         let remaining_mines = s1
             .props
             .iter()
-            .filter(|p| p.kind == PropKind::ShieldMonolith && p.heat > 0.5)
+            .filter(|p| p.kind == PropKind::MagmaMine)
             .count();
         assert!(remaining_mines < 3, "Detonated Magma Mine must be consumed");
 
@@ -2145,8 +2149,8 @@ mod tests {
         let target_mine = sf0
             .props
             .iter()
-            .find(|p| p.kind == PropKind::ShieldMonolith && p.heat > 0.5)
-            .expect("S+F must spawn Magma Mines");
+            .find(|p| p.kind == PropKind::MagmaMine)
+            .expect("S+F must spawn PropKind::MagmaMine");
         let (mx, my) = (target_mine.x, target_mine.y);
         w_fire.debug_teleport_player(p2, mx - 2.2, my);
         push_and_cast(&mut w_fire, p2, &[Element::Fire], (1.0, 0.0), CastMode::Forward);
@@ -2175,15 +2179,19 @@ mod tests {
         let e1 = world.debug_spawn_enemy(EnemyKind::DreadKnight, 14.5, 8.5);
         let e2 = world.debug_spawn_enemy(EnemyKind::DreadKnight, 17.2, 8.5);
 
-        // Cast S+Z Forward -> spawns Tesla Storm Turret (charge > 0.5)
+        // Cast S+Z Forward -> spawns dedicated PropKind::TeslaTurret
         push_and_cast(&mut world, pid, &[Element::Shield, Element::Shock], (1.0, 0.0), CastMode::Forward);
         world.step(0.05);
         let s0 = world.snapshot();
         let turret0 = s0
             .props
             .iter()
-            .find(|p| p.kind == PropKind::ShieldMonolith && p.charge > 0.5)
-            .expect("S+Z Forward must spawn a charged Tesla Storm Turret");
+            .find(|p| p.kind == PropKind::TeslaTurret)
+            .expect("S+Z Forward must spawn PropKind::TeslaTurret");
+        assert!(
+            !s0.props.iter().any(|p| p.kind == PropKind::ShieldMonolith),
+            "S+Z Forward must NOT overload PropKind::ShieldMonolith"
+        );
         let turret_id = turret0.id;
         let angle0 = turret0.angle;
 

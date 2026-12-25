@@ -5,6 +5,11 @@ use glam::Vec2;
 
 use crate::dungeon::PuzzleTriggerKind;
 
+use super::combat::{AoeBurstSpec, DamageSpec};
+use super::tables::{
+    OVERLAY_FIRE_ENEMY_DPS, OVERLAY_FIRE_PLAYER_DPS, OVERLAY_GLASS_ENEMY_DPS,
+    OVERLAY_SHOCK_ENEMY_DPS, OVERLAY_SHOCK_PLAYER_DPS,
+};
 use super::{DamageKind, World, STEAM_DETONATOR_COOLDOWN};
 
 impl World {
@@ -93,7 +98,16 @@ impl World {
                     false
                 };
                 if trigger_detonator {
-                    self.apply_aoe_burst(tile_pos, 2.5, 28.0, DamageKind::Steam, owner, 5.0, false);
+                    self.apply_aoe_burst(AoeBurstSpec {
+                        center: tile_pos,
+                        radius: 2.5,
+                        damage: 28.0,
+                        kind: DamageKind::Steam,
+                        owner,
+                        knockback: 5.0,
+                        ignores_armor: false,
+                        breaks_boss_ward: false,
+                    });
                     self.pending_events.push(SimEvent::Explosion {
                         x: tile_pos.x,
                         y: tile_pos.y,
@@ -253,14 +267,16 @@ impl World {
                     self.enemies[eidx].status_burn = self.enemies[eidx].status_burn.max(2.0);
                     self.damage_enemy(
                         eidx,
-                        14.0 * dt,
-                        DamageKind::Fire,
-                        pos,
-                        None,
-                        false,
-                        false,
-                        false,
-                        true,
+                        DamageSpec {
+                            amount: OVERLAY_FIRE_ENEMY_DPS * dt,
+                            kind: DamageKind::Fire,
+                            source_pos: pos,
+                            attacker: None,
+                            ignores_armor: false,
+                            breaks_boss_ward: false,
+                            heavy: false,
+                            is_dot: true,
+                        },
                     );
                 }
                 TileOverlayKind::Steam => {
@@ -269,14 +285,16 @@ impl World {
                 TileOverlayKind::Electrified => {
                     self.damage_enemy(
                         eidx,
-                        32.0 * dt,
-                        DamageKind::Shock,
-                        pos,
-                        None,
-                        false,
-                        false,
-                        false,
-                        true,
+                        DamageSpec {
+                            amount: OVERLAY_SHOCK_ENEMY_DPS * dt,
+                            kind: DamageKind::Shock,
+                            source_pos: pos,
+                            attacker: None,
+                            ignores_armor: false,
+                            breaks_boss_ward: false,
+                            heavy: false,
+                            is_dot: true,
+                        },
                     );
                 }
                 TileOverlayKind::GlassShards => {
@@ -285,14 +303,16 @@ impl World {
                     {
                         self.damage_enemy(
                             eidx,
-                            16.0 * dt,
-                            DamageKind::Physical,
-                            pos,
-                            None,
-                            false,
-                            false,
-                            false,
-                            true,
+                            DamageSpec {
+                                amount: OVERLAY_GLASS_ENEMY_DPS * dt,
+                                kind: DamageKind::Physical,
+                                source_pos: pos,
+                                attacker: None,
+                                ignores_armor: false,
+                                breaks_boss_ward: false,
+                                heavy: false,
+                                is_dot: true,
+                            },
                         );
                     }
                 }
@@ -320,14 +340,14 @@ impl World {
                         && self.players[pidx].flame_grace_timer <= 0.0
                     {
                         self.players[pidx].status_burn = self.players[pidx].status_burn.max(1.5);
-                        self.damage_player(pid, 10.0 * dt, DamageKind::Fire, None, true);
+                        self.damage_player(pid, OVERLAY_FIRE_PLAYER_DPS * dt, DamageKind::Fire, None, true);
                     }
                 }
                 TileOverlayKind::Steam => {
                     self.players[pidx].status_wet = self.players[pidx].status_wet.max(4.5);
                 }
                 TileOverlayKind::Electrified => {
-                    self.damage_player(pid, 20.0 * dt, DamageKind::Shock, None, true);
+                    self.damage_player(pid, OVERLAY_SHOCK_PLAYER_DPS * dt, DamageKind::Shock, None, true);
                 }
                 _ => {}
             }

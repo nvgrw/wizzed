@@ -810,13 +810,13 @@ impl ParticleSystem {
                         });
                     }
                 }
-                PropKind::ShieldMonolith => {
-                    if prop.heat > 0.5 && self.rng.f32() < 0.55 {
-                        // Heated Magma Landmine spitting fiery sparks!
+                PropKind::MagmaMine => {
+                    if self.rng.f32() < 0.55 {
+                        // Dedicated MagmaMine spitting fiery volcanic sparks!
                         self.spawn_with(|rng| Particle {
                             pos: Vec3::new(
                                 prop.x + rng.range(-0.26, 0.26),
-                                rng.range(0.25, 0.65),
+                                rng.range(0.22, 0.55),
                                 prop.y + rng.range(-0.26, 0.26),
                             ),
                             vel: Vec3::new(rng.range(-0.7, 0.7), rng.range(1.1, 2.2), rng.range(-0.7, 0.7)),
@@ -831,13 +831,16 @@ impl ParticleSystem {
                             emissive: true,
                             bounce: false,
                         });
-                    } else if prop.charge > 0.5 && self.rng.f32() < 0.55 {
-                        // Tesla Storm Turret crackling sparks!
+                    }
+                }
+                PropKind::TeslaTurret => {
+                    if self.rng.f32() < 0.60 {
+                        // Dedicated TeslaTurret crackling electric arcs!
                         self.spawn_with(|rng| Particle {
                             pos: Vec3::new(
-                                prop.x + rng.range(-0.32, 0.32),
-                                rng.range(0.45, 1.25),
-                                prop.y + rng.range(-0.32, 0.32),
+                                prop.x + rng.range(-0.30, 0.30),
+                                rng.range(0.55, 1.15),
+                                prop.y + rng.range(-0.30, 0.30),
                             ),
                             vel: Vec3::new(rng.range(-1.8, 1.8), rng.range(-0.8, 1.6), rng.range(-1.8, 1.8)),
                             drag: 4.2,
@@ -875,7 +878,12 @@ impl ParticleSystem {
                         });
                     }
                 }
-                _ => {}
+                PropKind::OilCask
+                | PropKind::BonePile
+                | PropKind::ShieldMonolith
+                | PropKind::IceWall
+                | PropKind::RelicPickup
+                | PropKind::CursedAltarProp => {}
             }
         }
 

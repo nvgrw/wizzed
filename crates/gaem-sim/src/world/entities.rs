@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use crate::dungeon::{build_hub_map, generate_procedural_floor};
 
+use super::tables::{enemy_stats, prop_stats};
 use super::{
     fresh_entropy_seed, Enemy, Player, Prop, StatDelta, World, MAX_ACTIONS_PER_TICK,
     PLAYER_MAX_HP, PLAYER_RADIUS,
@@ -184,11 +185,7 @@ impl World {
 
     pub(super) fn party_hp_mult(kind: EnemyKind, party_size: usize) -> f32 {
         let extra = party_size.saturating_sub(1) as f32;
-        match kind {
-            EnemyKind::ReliquaryLich => 1.0 + extra * 0.55,
-            EnemyKind::TrainingDummy | EnemyKind::FriendlySkull => 1.0,
-            _ => 1.0 + extra * 0.45,
-        }
+        1.0 + extra * enemy_stats(kind).party_hp_step
     }
 
     pub(super) fn make_enemy(
@@ -199,23 +196,14 @@ impl World {
         floor: u8,
         party_size: usize,
     ) -> Enemy {
-        let scale = 1.0 + (floor.saturating_sub(1) as f32) * 0.25;
+        let stats = enemy_stats(kind);
+        let floor_extra = floor.saturating_sub(1) as f32;
+        let floor_mult = 1.0 + floor_extra * stats.floor_hp_mult_step;
         let p_mult = Self::party_hp_mult(kind, party_size);
-        let (hp, radius, ward_active, boss_phase) = match kind {
-            EnemyKind::Skeleton => (45.0 * scale * p_mult, 0.42, false, 0),
-            EnemyKind::Necromancer => (60.0 * scale * p_mult, 0.45, false, 0),
-            EnemyKind::OilGoblin => (42.0 * scale * p_mult, 0.40, false, 0),
-            EnemyKind::DreadKnight => (115.0 * scale * p_mult, 0.58, false, 0),
-            EnemyKind::FrostWraith => (55.0 * scale * p_mult, 0.44, false, 0),
-            EnemyKind::ReliquaryLich => (
-                (450.0 + (floor.saturating_sub(1) as f32) * 120.0) * p_mult,
-                0.82,
-                true,
-                1,
-            ),
-            EnemyKind::TrainingDummy => (500.0, 0.48, false, 0),
-            EnemyKind::FriendlySkull => (30.0, 0.34, false, 0),
-        };
+        let hp = (stats.base_hp + floor_extra * stats.floor_hp_add) * floor_mult * p_mult;
+        let radius = stats.radius;
+        let ward_active = stats.ward_active;
+        let boss_phase = stats.boss_phase;
         Enemy {
             id,
             kind,
@@ -256,19 +244,8 @@ impl World {
         relic_kind: Option<RelicKind>,
         pedestal_tile: Option<(u16, u16)>,
     ) -> Prop {
-        let (radius, hp, ttl) = match kind {
-            PropKind::StoneBoulder => (0.52, 9999.0, None),
-            PropKind::OilCask => (0.46, 25.0, None),
-            PropKind::GlassPrism => (0.52, 35.0, None),
-            PropKind::BonePile => (0.42, 20.0, None),
-            PropKind::ShieldMonolith => (0.62, 70.0, Some(14.0)),
-            PropKind::ShieldDome => (1.35, 90.0, Some(12.0)),
-            PropKind::MoltenBell => (1.40, 120.0, Some(2.2)),
-            PropKind::IceWall => (0.72, 45.0, Some(12.0)),
-            PropKind::Torch => (0.26, 9999.0, None),
-            PropKind::RelicPickup => (0.48, 9999.0, None),
-            PropKind::CursedAltarProp => (0.65, 9999.0, None),
-        };
+        let stats = prop_stats(kind);
+        let (radius, hp, ttl) = (stats.radius, stats.hp, stats.ttl);
         Prop {
             id,
             kind,

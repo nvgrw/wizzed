@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+pub mod movement;
+
+/// Wire protocol version checked during WebSocket `Welcome` handshake so stale
+/// browser tabs detect breaking protocol deployments and cleanly auto-reload.
+pub const PROTOCOL_VERSION: u32 = 2;
+
 pub type PlayerId = u32;
 pub type EntityId = u32;
 
@@ -668,6 +674,8 @@ pub enum PropKind {
     Torch = 8,
     RelicPickup = 9,
     CursedAltarProp = 10,
+    MagmaMine = 11,
+    TeslaTurret = 12,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1037,6 +1045,8 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMsg {
     Welcome {
+        #[serde(default)]
+        protocol_version: u32,
         player_id: PlayerId,
         account: AccountProfile,
         friendly_fire: bool,
@@ -1149,5 +1159,39 @@ mod tests {
         assert_eq!(dst.map.tiles[0], TileKind::Wall);
         assert_eq!(dst.map.overlays[1], TileOverlayKind::None);
         assert_eq!(dst.map.overlays[2], TileOverlayKind::Oil);
+    }
+
+    #[test]
+    fn welcome_protocol_version_roundtrip_and_legacy_default() {
+        let msg = ServerMsg::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            player_id: 1,
+            account: AccountProfile {
+                account_id: "dev:test".into(),
+                display_name: "Test".into(),
+                robe: RobeColor::Crimson,
+                hat: WizardHat::PointedHood,
+                stats: PlayerStats::default(),
+            },
+            friendly_fire: true,
+        };
+        let encoded = serde_json::to_string(&msg).unwrap();
+        let decoded: ServerMsg = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            ServerMsg::Welcome {
+                protocol_version, ..
+            } => assert_eq!(protocol_version, PROTOCOL_VERSION),
+            _ => panic!("expected Welcome"),
+        }
+
+        // Legacy Welcome JSON without protocol_version field parses cleanly with 0.
+        let legacy = r#"{"Welcome":{"player_id":1,"account":{"account_id":"dev:old","display_name":"Old","robe":"Crimson","hat":"PointedHood","stats":{"best_floor":0,"fastest_lich_secs":null,"total_kills":0,"friendly_fire_kills":0,"runs_played":0,"runs_won":0}},"friendly_fire":false}}"#;
+        let parsed: ServerMsg = serde_json::from_str(legacy).unwrap();
+        match parsed {
+            ServerMsg::Welcome {
+                protocol_version, ..
+            } => assert_eq!(protocol_version, 0),
+            _ => panic!("expected Welcome"),
+        }
     }
 }

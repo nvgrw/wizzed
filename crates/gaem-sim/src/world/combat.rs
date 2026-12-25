@@ -8,23 +8,65 @@ use super::{
     DamageKind, World, DOT_HIT_SFX_COOLDOWN, ENEMY_EPITAPHS, FF_EPITAPHS, LICH_VULNERABLE_SECS,
 };
 
+/// Named specification for damage dealt to an enemy, eliminating positional boolean traps.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DamageSpec {
+    pub amount: f32,
+    pub kind: DamageKind,
+    pub source_pos: Vec2,
+    pub attacker: Option<PlayerId>,
+    pub ignores_armor: bool,
+    pub breaks_boss_ward: bool,
+    pub heavy: bool,
+    pub is_dot: bool,
+}
+
+impl DamageSpec {
+    pub(super) fn new(
+        amount: f32,
+        kind: DamageKind,
+        source_pos: Vec2,
+        attacker: Option<PlayerId>,
+    ) -> Self {
+        Self {
+            amount,
+            kind,
+            source_pos,
+            attacker,
+            ignores_armor: false,
+            breaks_boss_ward: false,
+            heavy: false,
+            is_dot: false,
+        }
+    }
+}
+
+/// Named specification for radial AoE bursts, separating armor-piercing from boss-ward shattering.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AoeBurstSpec {
+    pub center: Vec2,
+    pub radius: f32,
+    pub damage: f32,
+    pub kind: DamageKind,
+    pub owner: Option<PlayerId>,
+    pub knockback: f32,
+    pub ignores_armor: bool,
+    pub breaks_boss_ward: bool,
+}
+
 impl World {
     // -------------------------------------------------------------------------
     // Damage, Puzzle Doors, Cracked Walls & Collision Helpers
     // -------------------------------------------------------------------------
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn damage_enemy(
-        &mut self,
-        eidx: usize,
-        mut amount: f32,
-        kind: DamageKind,
-        source_pos: Vec2,
-        attacker: Option<PlayerId>,
-        ignores_armor: bool,
-        breaks_boss_ward: bool,
-        heavy: bool,
-        is_dot: bool,
-    ) {
+    pub(super) fn damage_enemy(&mut self, eidx: usize, spec: DamageSpec) {
+        let mut amount = spec.amount;
+        let kind = spec.kind;
+        let source_pos = spec.source_pos;
+        let attacker = spec.attacker;
+        let ignores_armor = spec.ignores_armor;
+        let breaks_boss_ward = spec.breaks_boss_ward;
+        let heavy = spec.heavy;
+        let is_dot = spec.is_dot;
         if eidx >= self.enemies.len() || self.enemies[eidx].hp <= 0.0 {
             return;
         }
@@ -214,7 +256,16 @@ impl World {
             self.players[pidx].status_burn = 0.0;
             self.players[pidx].status_frozen = 0.0;
             let pos = self.players[pidx].pos;
-            self.apply_aoe_burst(pos, 3.8, 30.0, DamageKind::Fire, Some(victim_id), 9.0, false);
+            self.apply_aoe_burst(AoeBurstSpec {
+                center: pos,
+                radius: 3.8,
+                damage: 30.0,
+                kind: DamageKind::Fire,
+                owner: Some(victim_id),
+                knockback: 9.0,
+                ignores_armor: false,
+                breaks_boss_ward: false,
+            });
             self.pending_events.push(SimEvent::PlayerRevived {
                 player_id: victim_id,
             });
@@ -257,17 +308,17 @@ impl World {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_aoe_burst(
-        &mut self,
-        center: Vec2,
-        radius: f32,
-        damage: f32,
-        kind: DamageKind,
-        owner: Option<PlayerId>,
-        knockback: f32,
-        breaks_boss_ward: bool,
-    ) {
+    pub(super) fn apply_aoe_burst(&mut self, spec: AoeBurstSpec) {
+        let AoeBurstSpec {
+            center,
+            radius,
+            damage,
+            kind,
+            owner,
+            knockback,
+            ignores_armor,
+            breaks_boss_ward,
+        } = spec;
         let mut hits = Vec::new();
         for (eidx, e) in self.enemies.iter_mut().enumerate() {
             if e.hp <= 0.0 || e.kind == EnemyKind::FriendlySkull {
@@ -298,18 +349,20 @@ impl World {
         for eidx in hits {
             self.damage_enemy(
                 eidx,
-                damage,
-                kind,
-                center,
-                owner,
-                breaks_boss_ward,
-                breaks_boss_ward,
-                damage >= 45.0,
-                false,
+                DamageSpec {
+                    amount: damage,
+                    kind,
+                    source_pos: center,
+                    attacker: owner,
+                    ignores_armor,
+                    breaks_boss_ward,
+                    heavy: damage >= 45.0,
+                    is_dot: false,
+                },
             );
         }
 
-        // Affect props in AoE (OilCasks, BonePiles, GlassPrisms, IceWalls, ShieldDomes, Magma Mines)
+        // Affect props in AoE (exhaustive treatment of every PropKind)
         let mut casks = Vec::new();
         let mut bones = Vec::new();
         let mut mines = Vec::new();
@@ -324,31 +377,51 @@ impl World {
             }
             let dist = prop.pos.distance(center);
             if dist <= radius + prop.radius {
-                match (prop.kind, kind) {
-                    (PropKind::OilCask, DamageKind::Fire) => casks.push(i),
-                    (PropKind::BonePile, DamageKind::Fire) => bones.push(i),
-                    (PropKind::ShieldMonolith, DamageKind::Fire | DamageKind::Shock)
-                        if prop.heat > 0.5 =>
-                    {
-                        mines.push(i);
-                    }
-                    (PropKind::ShieldDome, DamageKind::Fire) => {
-                        prop.heat += 0.65;
-                        if prop.heat >= 1.0 {
-                            domes.push(i);
+                match prop.kind {
+                    PropKind::OilCask => {
+                        if kind == DamageKind::Fire {
+                            casks.push(i);
                         }
                     }
-                    (PropKind::GlassPrism, DamageKind::Fire) => {
-                        prop.heat = (prop.heat + 0.9).min(2.0);
+                    PropKind::BonePile => {
+                        if kind == DamageKind::Fire {
+                            bones.push(i);
+                        }
                     }
-                    (PropKind::GlassPrism, DamageKind::Ice) if prop.heat >= 0.45 => {
-                        prisms_thermal.push(i);
+                    PropKind::MagmaMine => {
+                        if matches!(kind, DamageKind::Fire | DamageKind::Shock) {
+                            mines.push(i);
+                        }
                     }
-                    (PropKind::GlassPrism, _) if damage >= 50.0 => {
-                        prisms_kinetic.push(i);
+                    PropKind::ShieldDome => {
+                        if kind == DamageKind::Fire {
+                            prop.heat += 0.65;
+                            if prop.heat >= 1.0 {
+                                domes.push(i);
+                            }
+                        }
                     }
-                    (PropKind::IceWall, DamageKind::Shock) => ice_walls.push(i),
-                    _ => {}
+                    PropKind::GlassPrism => {
+                        if kind == DamageKind::Fire {
+                            prop.heat = (prop.heat + 0.9).min(2.0);
+                        } else if kind == DamageKind::Ice && prop.heat >= 0.45 {
+                            prisms_thermal.push(i);
+                        } else if damage >= 50.0 {
+                            prisms_kinetic.push(i);
+                        }
+                    }
+                    PropKind::IceWall => {
+                        if kind == DamageKind::Shock {
+                            ice_walls.push(i);
+                        }
+                    }
+                    PropKind::StoneBoulder
+                    | PropKind::ShieldMonolith
+                    | PropKind::TeslaTurret
+                    | PropKind::MoltenBell
+                    | PropKind::Torch
+                    | PropKind::RelicPickup
+                    | PropKind::CursedAltarProp => {}
                 }
             }
         }

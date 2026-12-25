@@ -6,7 +6,13 @@ use glam::Vec2;
 
 use crate::dungeon::PuzzleTriggerKind;
 
+use super::combat::{AoeBurstSpec, DamageSpec};
 use super::physics::{dist_sq_point_to_segment, exp_lerp_factor};
+use super::tables::{
+    MAGMA_MINE_BLAST_DAMAGE, MAGMA_MINE_BLAST_RADIUS, MAGMA_MINE_TRIGGER_RANGE,
+    MOLTEN_BELL_BLAST_DAMAGE, MOLTEN_BELL_PULSE_DAMAGE, OIL_CASK_BLAST_DAMAGE,
+    OIL_CASK_BLAST_RADIUS, TESLA_TURRET_BASE_DAMAGE, TESLA_TURRET_PULSE_SECS, TESLA_TURRET_RANGE,
+};
 use super::{DamageKind, Projectile, World, PRISM_RESPAWN_SECS};
 
 impl World {
@@ -80,30 +86,39 @@ impl World {
                     if self.props[i].pulse_timer <= 0.0 {
                         self.props[i].pulse_timer = 0.5;
                         let bpos = self.props[i].pos;
-                        self.apply_aoe_burst(bpos, 2.8, 12.0, DamageKind::Fire, owner, 1.5, false);
+                        self.apply_aoe_burst(AoeBurstSpec {
+                            center: bpos,
+                            radius: 2.8,
+                            damage: MOLTEN_BELL_PULSE_DAMAGE,
+                            kind: DamageKind::Fire,
+                            owner,
+                            knockback: 1.5,
+                            ignores_armor: false,
+                            breaks_boss_ward: false,
+                        });
                     }
                 }
-                PropKind::ShieldMonolith if self.props[i].heat > 0.5 => {
+                PropKind::MagmaMine => {
                     // Magma Landmine: detonates violently when any enemy steps within 1.2 tiles!
                     let pos = self.props[i].pos;
                     let owner = self.props[i].owner;
                     let triggered = self.enemies.iter().any(|e| {
                         e.hp > 0.0
                             && e.kind != EnemyKind::FriendlySkull
-                            && e.pos.distance(pos) <= 1.2 + e.radius * 0.5
+                            && e.pos.distance(pos) <= MAGMA_MINE_TRIGGER_RANGE + e.radius * 0.5
                     });
                     if triggered {
                         mine_detonations.push((i, owner));
                         continue;
                     }
                 }
-                PropKind::ShieldMonolith | PropKind::ShieldDome if self.props[i].charge > 0.5 => {
+                PropKind::TeslaTurret => {
                     // Tesla Storm Turret: automatically zaps nearest enemy within 5.5 tiles every 0.55s
                     // with a visible crackling lightning arc (and chains to Wet/Steam foes)!
                     self.props[i].angle = (self.props[i].angle + dt * 2.4) % std::f32::consts::TAU;
                     self.props[i].pulse_timer -= dt;
                     if self.props[i].pulse_timer <= 0.0 {
-                        self.props[i].pulse_timer = 0.55;
+                        self.props[i].pulse_timer = TESLA_TURRET_PULSE_SECS;
                         let pos = self.props[i].pos;
                         let owner = self.props[i].owner;
                         let charge = self.props[i].charge;
@@ -114,7 +129,7 @@ impl World {
                             .filter(|(_, e)| {
                                 e.hp > 0.0
                                     && e.kind != EnemyKind::FriendlySkull
-                                    && e.pos.distance(pos) <= 5.5
+                                    && e.pos.distance(pos) <= TESLA_TURRET_RANGE
                             })
                             .min_by(|(_, a), (_, b)| {
                                 a.pos
@@ -136,17 +151,10 @@ impl World {
                                 },
                                 0.16,
                             ));
-                            let dmg = 20.0 + charge * 5.0;
+                            let dmg = TESLA_TURRET_BASE_DAMAGE + charge * 5.0;
                             self.damage_enemy(
                                 eidx,
-                                dmg,
-                                DamageKind::Shock,
-                                pos,
-                                owner,
-                                false,
-                                false,
-                                false,
-                                false,
+                                DamageSpec::new(dmg, DamageKind::Shock, pos, owner),
                             );
                             if self.enemies[eidx].status_wet > 0.0 {
                                 let extra = owner
@@ -248,7 +256,7 @@ impl World {
                             if dist_sq_point_to_segment(self.props[j].pos, pos, bpos) < min_d * min_d {
                                 let diff = bpos - self.props[j].pos;
                                 match self.props[j].kind {
-                                    PropKind::ShieldMonolith => {
+                                    PropKind::ShieldMonolith | PropKind::TeslaTurret => {
                                         let n = diff.normalize_or_zero();
                                         let v = self.props[i].vel;
                                         if v.dot(n) < 0.0 {
@@ -256,13 +264,26 @@ impl World {
                                             self.props[i].pos = self.props[j].pos + n * (min_d + 0.05);
                                         }
                                     }
+                                    PropKind::MagmaMine if speed > 3.0 => {
+                                        mine_detonations.push((j, shover));
+                                    }
                                     PropKind::GlassPrism if speed > 4.5 => {
                                         prism_shatters.push((j, false, shover));
                                     }
                                     PropKind::OilCask if speed > 4.2 => {
                                         cask_detonations.push(j);
                                     }
-                                    _ => {}
+                                    PropKind::StoneBoulder
+                                    | PropKind::MagmaMine
+                                    | PropKind::GlassPrism
+                                    | PropKind::OilCask
+                                    | PropKind::BonePile
+                                    | PropKind::ShieldDome
+                                    | PropKind::MoltenBell
+                                    | PropKind::IceWall
+                                    | PropKind::Torch
+                                    | PropKind::RelicPickup
+                                    | PropKind::CursedAltarProp => {}
                                 }
                             }
                         }
@@ -292,14 +313,16 @@ impl World {
                             }
                             self.damage_enemy(
                                 eidx,
-                                dmg,
-                                DamageKind::Physical,
-                                pos,
-                                shover,
-                                true, // ignores DreadKnight armor
-                                true, // breaks Reliquary Lich ward!
-                                true,
-                                false,
+                                DamageSpec {
+                                    amount: dmg,
+                                    kind: DamageKind::Physical,
+                                    source_pos: pos,
+                                    attacker: shover,
+                                    ignores_armor: true, // ignores DreadKnight armor
+                                    breaks_boss_ward: true, // breaks Reliquary Lich ward!
+                                    heavy: true,
+                                    is_dot: false,
+                                },
                             );
                             self.pending_events.push(SimEvent::BoulderCrush {
                                 x: epos.x,
@@ -511,7 +534,16 @@ impl World {
             .map(|p| p.has_relic(RelicKind::MoltenResonance))
             .unwrap_or(false);
         let radius = if resonance { 5.5 } else { 4.2 };
-        self.apply_aoe_burst(pos, radius, 78.0, DamageKind::Fire, owner, 9.0, true);
+        self.apply_aoe_burst(AoeBurstSpec {
+            center: pos,
+            radius,
+            damage: MOLTEN_BELL_BLAST_DAMAGE,
+            kind: DamageKind::Fire,
+            owner,
+            knockback: 9.0,
+            ignores_armor: true,
+            breaks_boss_ward: true,
+        });
         self.paint_overlay_circle(pos, radius * 0.75, TileOverlayKind::Fire, 6.0, owner);
         self.break_cracked_walls_in_radius(pos, radius);
         self.pending_events.push(SimEvent::Explosion {
@@ -530,8 +562,17 @@ impl World {
         }
         self.props[prop_idx].active = false;
         let pos = self.props[prop_idx].pos;
-        let radius = 3.5;
-        self.apply_aoe_burst(pos, radius, 58.0, DamageKind::Fire, attacker, 8.0, true);
+        let radius = OIL_CASK_BLAST_RADIUS;
+        self.apply_aoe_burst(AoeBurstSpec {
+            center: pos,
+            radius,
+            damage: OIL_CASK_BLAST_DAMAGE,
+            kind: DamageKind::Fire,
+            owner: attacker,
+            knockback: 8.0,
+            ignores_armor: true,
+            breaks_boss_ward: true,
+        });
         self.paint_overlay_circle(pos, radius * 0.85, TileOverlayKind::Fire, 6.5, attacker);
         self.break_cracked_walls_in_radius(pos, radius);
         self.pending_events.push(SimEvent::Explosion {
@@ -550,8 +591,17 @@ impl World {
         self.props[prop_idx].active = false;
         let pos = self.props[prop_idx].pos;
         let owner = attacker.or(self.props[prop_idx].owner);
-        let radius = 2.8;
-        self.apply_aoe_burst(pos, radius, 54.0, DamageKind::Fire, owner, 7.5, false);
+        let radius = MAGMA_MINE_BLAST_RADIUS;
+        self.apply_aoe_burst(AoeBurstSpec {
+            center: pos,
+            radius,
+            damage: MAGMA_MINE_BLAST_DAMAGE,
+            kind: DamageKind::Fire,
+            owner,
+            knockback: 7.5,
+            ignores_armor: false,
+            breaks_boss_ward: false,
+        });
         self.paint_overlay_circle(pos, radius * 0.8, TileOverlayKind::Fire, 5.5, owner);
         self.pending_events.push(SimEvent::Explosion {
             x: pos.x,
@@ -675,7 +725,19 @@ impl World {
                     heavy: true,
                 });
             } else {
-                self.damage_enemy(eidx, 50.0, DamageKind::Fire, pos, owner, true, false, true, false);
+                self.damage_enemy(
+                    eidx,
+                    DamageSpec {
+                        amount: 50.0,
+                        kind: DamageKind::Fire,
+                        source_pos: pos,
+                        attacker: owner,
+                        ignores_armor: true,
+                        breaks_boss_ward: false,
+                        heavy: true,
+                        is_dot: false,
+                    },
+                );
             }
             self.spawn_floating_text(npos, "RITUAL SABOTAGE!", [255, 110, 48], 1.35);
             self.hitstop_secs = self.hitstop_secs.max(0.05);

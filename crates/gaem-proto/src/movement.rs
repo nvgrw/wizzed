@@ -1,0 +1,564 @@
+//! Shared deterministic player movement and collision physics.
+//!
+//! Pure Rust with zero RNG/platform dependencies so both authoritative `gaem-sim`
+//! (20Hz) and client-side prediction in `gaem-web` (60/120Hz WASM) execute the
+//! exact same movement constants, acceleration curves, and collision resolution.
+
+use crate::{PropKind, TileKind, TileMapSnapshot, TileOverlayKind};
+
+pub const PLAYER_RADIUS: f32 = 0.36;
+pub const PLAYER_MAX_SPEED: f32 = 5.4;
+pub const PLAYER_ACCEL: f32 = 18.0;
+pub const PLAYER_ACCEL_ICE: f32 = 4.2;
+
+pub const CHANNEL_SPEED_MULT: f32 = 0.55;
+pub const FROZEN_SPEED_MULT: f32 = 0.45;
+pub const OIL_SPEED_MULT: f32 = 0.82;
+pub const ICE_SKATES_SPEED_MULT: f32 = 1.35;
+pub const SPEED_BOOST_MULT: f32 = 1.45;
+
+pub const SELF_FREEZE_DAMPING_STONE: f32 = 1.5;
+pub const SELF_FREEZE_DAMPING_ICE: f32 = 0.15;
+pub const SELF_FREEZE_DAMPING_ICE_SKATES: f32 = 0.10;
+pub const SELF_FREEZE_NUDGE_STONE: f32 = 1.4;
+pub const SELF_FREEZE_NUDGE_ICE: f32 = 2.5;
+
+pub const WALL_BOUNCE_RESTITUTION: f32 = 0.35;
+const MAX_MOTION_SUBSTEP_SECS: f32 = 1.0 / 60.0;
+
+/// Framerate-independent exponential lerp factor `1 - exp(-rate * dt)`.
+#[inline]
+pub fn exp_lerp_factor(rate: f32, dt: f32) -> f32 {
+    if dt <= 0.0 || rate <= 0.0 {
+        0.0
+    } else {
+        1.0 - (-rate * dt).exp()
+    }
+}
+
+/// Returns true for props that physically block player/enemy movement circles.
+#[inline]
+pub fn is_solid_prop(kind: PropKind) -> bool {
+    matches!(
+        kind,
+        PropKind::StoneBoulder
+            | PropKind::OilCask
+            | PropKind::GlassPrism
+            | PropKind::ShieldMonolith
+            | PropKind::MagmaMine
+            | PropKind::TeslaTurret
+            | PropKind::IceWall
+            | PropKind::Torch
+            | PropKind::CursedAltarProp
+    )
+}
+
+/// Lightweight read-only tile/overlay accessor shared between `gaem-sim` and `gaem-web`.
+pub trait TileQuery {
+    fn tile_at(&self, tx: i32, ty: i32) -> TileKind;
+    fn overlay_at(&self, tx: i32, ty: i32) -> TileOverlayKind;
+}
+
+impl TileQuery for TileMapSnapshot {
+    #[inline]
+    fn tile_at(&self, tx: i32, ty: i32) -> TileKind {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        if tx < 0 || ty < 0 || tx >= w || ty >= h {
+            return TileKind::Void;
+        }
+        self.tiles
+            .get((ty * w + tx) as usize)
+            .copied()
+            .unwrap_or(TileKind::Void)
+    }
+
+    #[inline]
+    fn overlay_at(&self, tx: i32, ty: i32) -> TileOverlayKind {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        if tx < 0 || ty < 0 || tx >= w || ty >= h {
+            return TileOverlayKind::None;
+        }
+        self.overlays
+            .get((ty * w + tx) as usize)
+            .copied()
+            .unwrap_or(TileOverlayKind::None)
+    }
+}
+
+/// Per-step player input and status modifiers for [`step_player_motion`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerMotionParams {
+    pub move_x: f32,
+    pub move_y: f32,
+    pub channeling: bool,
+    pub status_frozen: bool,
+    pub self_frozen: bool,
+    pub has_frost_skates: bool,
+    pub speed_boost: bool,
+}
+
+/// Position and velocity state stepped by [`step_player_motion`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlayerMotionState {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+}
+
+/// Check if a circle `(x, y, radius)` overlaps any solid tile (and optionally `TileKind::Pit`).
+#[inline]
+pub fn collides_solid_tile<Q: TileQuery>(
+    x: f32,
+    y: f32,
+    radius: f32,
+    avoid_pits: bool,
+    query: &Q,
+) -> bool {
+    let min_x = (x - radius).floor() as i32;
+    let max_x = (x + radius).floor() as i32;
+    let min_y = (y - radius).floor() as i32;
+    let max_y = (y + radius).floor() as i32;
+
+    for ty in min_y..=max_y {
+        for tx in min_x..=max_x {
+            let tile = query.tile_at(tx, ty);
+            if tile.is_solid() || (avoid_pits && tile == TileKind::Pit) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Clamp a 2D move vector to unit length without altering analog magnitudes `<= 1.0`.
+#[inline]
+pub fn clamp_move_dir(move_x: f32, move_y: f32) -> (f32, f32) {
+    let mx = if move_x.is_finite() { move_x } else { 0.0 };
+    let my = if move_y.is_finite() { move_y } else { 0.0 };
+    let len_sq = mx * mx + my * my;
+    if len_sq > 1.0 {
+        let inv = len_sq.sqrt().recip();
+        (mx * inv, my * inv)
+    } else {
+        (mx, my)
+    }
+}
+
+/// Compute effective max walking speed for the given status and floor overlay.
+#[inline]
+pub fn effective_walk_speed(params: &PlayerMotionParams, overlay: TileOverlayKind) -> f32 {
+    let mut speed = PLAYER_MAX_SPEED;
+    if params.channeling {
+        speed *= CHANNEL_SPEED_MULT;
+    }
+    if params.status_frozen {
+        speed *= FROZEN_SPEED_MULT;
+    }
+    if overlay == TileOverlayKind::Oil {
+        speed *= OIL_SPEED_MULT;
+    }
+    if overlay == TileOverlayKind::Ice && params.has_frost_skates {
+        speed *= ICE_SKATES_SPEED_MULT;
+    }
+    if params.speed_boost {
+        speed *= SPEED_BOOST_MULT;
+    }
+    speed
+}
+
+/// Single substep circle-vs-tile collision with flush wall clamping.
+pub fn move_circle_against_tiles_single_step<Q: TileQuery>(
+    mut x: f32,
+    mut y: f32,
+    mut vx: f32,
+    mut vy: f32,
+    radius: f32,
+    sub_dt: f32,
+    avoid_pits: bool,
+    query: &Q,
+) -> (f32, f32, f32, f32) {
+    if vx.abs() > 1e-6 {
+        let cand_x = x + vx * sub_dt;
+        if !collides_solid_tile(cand_x, y, radius, avoid_pits, query) {
+            x = cand_x;
+        } else {
+            let flush_x = if vx > 0.0 {
+                let wall_x = (cand_x + radius).floor();
+                (wall_x - radius - 1e-4).max(x)
+            } else {
+                let wall_x = (cand_x - radius).floor() + 1.0;
+                (wall_x + radius + 1e-4).min(x)
+            };
+            if !collides_solid_tile(flush_x, y, radius, avoid_pits, query) {
+                x = flush_x;
+            }
+            vx = -vx * WALL_BOUNCE_RESTITUTION;
+        }
+    }
+
+    if vy.abs() > 1e-6 {
+        let cand_y = y + vy * sub_dt;
+        if !collides_solid_tile(x, cand_y, radius, avoid_pits, query) {
+            y = cand_y;
+        } else {
+            let flush_y = if vy > 0.0 {
+                let wall_y = (cand_y + radius).floor();
+                (wall_y - radius - 1e-4).max(y)
+            } else {
+                let wall_y = (cand_y - radius).floor() + 1.0;
+                (wall_y + radius + 1e-4).min(y)
+            };
+            if !collides_solid_tile(x, flush_y, radius, avoid_pits, query) {
+                y = flush_y;
+            }
+            vy = -vy * WALL_BOUNCE_RESTITUTION;
+        }
+    }
+
+    (x, y, vx, vy)
+}
+
+/// Resolve a circle `(x, y, radius)` against a slice of solid prop circles `[(px, py, pradius)]`,
+/// guarding against squeezing into solid tiles/pits.
+pub fn resolve_circle_against_props<Q: TileQuery>(
+    mut x: f32,
+    mut y: f32,
+    mut vx: f32,
+    mut vy: f32,
+    radius: f32,
+    avoid_pits: bool,
+    bounce_off_props: bool,
+    query: &Q,
+    solid_props: &[(f32, f32, f32)],
+) -> (f32, f32, f32, f32) {
+    if solid_props.is_empty() {
+        return (x, y, vx, vy);
+    }
+
+    for _ in 0..2 {
+        let mut any_hit = false;
+        for &(px, py, pr) in solid_props {
+            let min_d = radius + pr;
+            let dx = x - px;
+            let dy = y - py;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq < min_d * min_d {
+                any_hit = true;
+                let (nx, ny) = if dist_sq > 1e-8 {
+                    let inv = dist_sq.sqrt().recip();
+                    (dx * inv, dy * inv)
+                } else {
+                    let vlen_sq = vx * vx + vy * vy;
+                    if vlen_sq > 1e-6 {
+                        let inv = vlen_sq.sqrt().recip();
+                        (-vx * inv, -vy * inv)
+                    } else {
+                        (1.0, 0.0)
+                    }
+                };
+
+                let cand_x = px + nx * (min_d + 1e-4);
+                let cand_y = py + ny * (min_d + 1e-4);
+                if !collides_solid_tile(cand_x, cand_y, radius, avoid_pits, query) {
+                    x = cand_x;
+                    y = cand_y;
+                } else {
+                    if !collides_solid_tile(cand_x, y, radius, avoid_pits, query) {
+                        x = cand_x;
+                    }
+                    if !collides_solid_tile(x, cand_y, radius, avoid_pits, query) {
+                        y = cand_y;
+                    }
+                }
+
+                let vn = vx * nx + vy * ny;
+                if vn < 0.0 {
+                    if bounce_off_props {
+                        vx -= 1.55 * vn * nx;
+                        vy -= 1.55 * vn * ny;
+                    } else {
+                        vx -= vn * nx;
+                        vy -= vn * ny;
+                    }
+                }
+            }
+        }
+        if !any_hit {
+            break;
+        }
+    }
+
+    (x, y, vx, vy)
+}
+
+/// Substepped circle movement against both solid tiles and solid prop circles.
+#[allow(clippy::too_many_arguments)]
+pub fn move_circle_against_tiles_and_props<Q: TileQuery>(
+    mut x: f32,
+    mut y: f32,
+    mut vx: f32,
+    mut vy: f32,
+    radius: f32,
+    dt: f32,
+    avoid_pits: bool,
+    bounce_off_props: bool,
+    query: &Q,
+    solid_props: &[(f32, f32, f32)],
+) -> (f32, f32, f32, f32) {
+    if dt <= 0.0 {
+        return resolve_circle_against_props(
+            x,
+            y,
+            vx,
+            vy,
+            radius,
+            avoid_pits,
+            bounce_off_props,
+            query,
+            solid_props,
+        );
+    }
+
+    let max_disp = vx.abs().max(vy.abs()) * dt;
+    let substeps = ((max_disp / (radius * 0.45).max(0.1)).ceil() as usize).clamp(1, 16);
+    let sub_dt = dt / substeps as f32;
+
+    for _ in 0..substeps {
+        (x, y, vx, vy) =
+            move_circle_against_tiles_single_step(x, y, vx, vy, radius, sub_dt, avoid_pits, query);
+        (x, y, vx, vy) = resolve_circle_against_props(
+            x,
+            y,
+            vx,
+            vy,
+            radius,
+            avoid_pits,
+            bounce_off_props,
+            query,
+            solid_props,
+        );
+    }
+
+    (x, y, vx, vy)
+}
+
+/// Advance player position and velocity by `dt` seconds using the canonical GAEM movement model.
+///
+/// Substeps automatically at `<= 1/60s` with midpoint integration so 20Hz (`gaem-sim`),
+/// 60Hz, and 120Hz (`gaem-web`) produce tightly matching trajectories on stone, ice,
+/// and wall slides.
+pub fn step_player_motion<Q: TileQuery>(
+    mut state: PlayerMotionState,
+    params: &PlayerMotionParams,
+    dt: f32,
+    query: &Q,
+    solid_props: &[(f32, f32, f32)],
+) -> PlayerMotionState {
+    if dt <= 0.0 {
+        return state;
+    }
+
+    let steps = ((dt / MAX_MOTION_SUBSTEP_SECS).ceil() as usize).clamp(1, 16);
+    let sub_dt = dt / steps as f32;
+    let (mx, my) = clamp_move_dir(params.move_x, params.move_y);
+
+    for _ in 0..steps {
+        let overlay = query.overlay_at(state.x.floor() as i32, state.y.floor() as i32);
+        let on_ice = overlay == TileOverlayKind::Ice;
+
+        if params.self_frozen {
+            let damping = if on_ice {
+                if params.has_frost_skates {
+                    SELF_FREEZE_DAMPING_ICE_SKATES
+                } else {
+                    SELF_FREEZE_DAMPING_ICE
+                }
+            } else {
+                SELF_FREEZE_DAMPING_STONE
+            };
+            let half_decay = (-0.5 * damping * sub_dt).exp();
+            state.vx *= half_decay;
+            state.vy *= half_decay;
+            let nudge = if on_ice {
+                SELF_FREEZE_NUDGE_ICE
+            } else {
+                SELF_FREEZE_NUDGE_STONE
+            };
+            state.vx += mx * nudge * sub_dt;
+            state.vy += my * nudge * sub_dt;
+
+            let (nx, ny, nvx, nvy) = move_circle_against_tiles_and_props(
+                state.x,
+                state.y,
+                state.vx,
+                state.vy,
+                PLAYER_RADIUS,
+                sub_dt,
+                true,
+                true,
+                query,
+                solid_props,
+            );
+            state.x = nx;
+            state.y = ny;
+            state.vx = nvx * half_decay;
+            state.vy = nvy * half_decay;
+        } else {
+            let max_speed = effective_walk_speed(params, overlay);
+            let accel = if on_ice {
+                PLAYER_ACCEL_ICE
+            } else {
+                PLAYER_ACCEL
+            };
+            let k = exp_lerp_factor(accel, sub_dt);
+            let prev_vx = state.vx;
+            let prev_vy = state.vy;
+            let next_vx = prev_vx + (mx * max_speed - prev_vx) * k;
+            let next_vy = prev_vy + (my * max_speed - prev_vy) * k;
+
+            // Midpoint velocity integration ensures 20Hz / 60Hz / 120Hz positional parity during ramps.
+            let mid_vx = 0.5 * (prev_vx + next_vx);
+            let mid_vy = 0.5 * (prev_vy + next_vy);
+
+            let (nx, ny, post_vx, post_vy) = move_circle_against_tiles_and_props(
+                state.x,
+                state.y,
+                mid_vx,
+                mid_vy,
+                PLAYER_RADIUS,
+                sub_dt,
+                true,
+                false,
+                query,
+                solid_props,
+            );
+            state.x = nx;
+            state.y = ny;
+            // Preserve wall/prop collision velocity damping while keeping ramped target velocity on free axes.
+            state.vx = if (post_vx - mid_vx).abs() > 1e-4 {
+                post_vx
+            } else {
+                next_vx
+            };
+            state.vy = if (post_vy - mid_vy).abs() > 1e-4 {
+                post_vy
+            } else {
+                next_vy
+            };
+        }
+    }
+
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_box_room(width: u16, height: u16, overlay: TileOverlayKind) -> TileMapSnapshot {
+        let total = (width as usize) * (height as usize);
+        let mut tiles = vec![TileKind::Floor; total];
+        for x in 0..width as usize {
+            tiles[x] = TileKind::Wall;
+            tiles[(height as usize - 1) * width as usize + x] = TileKind::Wall;
+        }
+        for y in 0..height as usize {
+            tiles[y * width as usize] = TileKind::Wall;
+            tiles[y * width as usize + (width as usize - 1)] = TileKind::Wall;
+        }
+        TileMapSnapshot {
+            width,
+            height,
+            tiles_rev: 1,
+            tiles,
+            overlays: vec![overlay; total],
+            rooms: vec![],
+            active_room_id: 0,
+        }
+    }
+
+    fn simulate_1s(
+        map: &TileMapSnapshot,
+        start: PlayerMotionState,
+        params: &PlayerMotionParams,
+        hz: usize,
+        props: &[(f32, f32, f32)],
+    ) -> PlayerMotionState {
+        let dt = 1.0 / hz as f32;
+        let mut st = start;
+        for _ in 0..hz {
+            st = step_player_motion(st, params, dt, map, props);
+        }
+        st
+    }
+
+    #[test]
+    fn motion_parity_across_120hz_60hz_and_20hz_stone_ice_and_wall_slide() {
+        let start = PlayerMotionState {
+            x: 2.5,
+            y: 2.5,
+            vx: 0.0,
+            vy: 0.0,
+        };
+
+        // 1. Open stone walk for 1.0s
+        let stone_map = make_box_room(16, 16, TileOverlayKind::None);
+        let walk_diag = PlayerMotionParams {
+            move_x: 0.8,
+            move_y: 0.6,
+            ..Default::default()
+        };
+        let s120 = simulate_1s(&stone_map, start, &walk_diag, 120, &[]);
+        let s60 = simulate_1s(&stone_map, start, &walk_diag, 60, &[]);
+        let s20 = simulate_1s(&stone_map, start, &walk_diag, 20, &[]);
+        assert!((s120.x - s60.x).abs() < 0.01 && (s120.y - s60.y).abs() < 0.01);
+        assert!((s60.x - s20.x).abs() < 0.01 && (s60.y - s20.y).abs() < 0.01);
+
+        // 2. Ice walk for 1.0s (slow 4.2 accel ramp)
+        let ice_map = make_box_room(16, 16, TileOverlayKind::Ice);
+        let i120 = simulate_1s(&ice_map, start, &walk_diag, 120, &[]);
+        let i60 = simulate_1s(&ice_map, start, &walk_diag, 60, &[]);
+        let i20 = simulate_1s(&ice_map, start, &walk_diag, 20, &[]);
+        assert!((i120.x - i60.x).abs() < 0.01 && (i120.y - i60.y).abs() < 0.01);
+        assert!((i60.x - i20.x).abs() < 0.01 && (i60.y - i20.y).abs() < 0.01);
+
+        // 3. Diagonal slide along the north wall (y = 1.0 wall edge -> flush at y ~= 1.36)
+        let wall_start = PlayerMotionState {
+            x: 2.0,
+            y: 1.5,
+            vx: 0.0,
+            vy: 0.0,
+        };
+        let wall_slide = PlayerMotionParams {
+            move_x: 0.85,
+            move_y: -0.52,
+            ..Default::default()
+        };
+        let w120 = simulate_1s(&stone_map, wall_start, &wall_slide, 120, &[]);
+        let w60 = simulate_1s(&stone_map, wall_start, &wall_slide, 60, &[]);
+        let w20 = simulate_1s(&stone_map, wall_start, &wall_slide, 20, &[]);
+        assert!(
+            (w120.x - w60.x).abs() < 0.03 && (w120.y - w60.y).abs() < 0.02,
+            "120Hz vs 60Hz wall slide mismatch: {w120:?} vs {w60:?}"
+        );
+        assert!(
+            (w60.x - w20.x).abs() < 0.03 && (w60.y - w20.y).abs() < 0.02,
+            "60Hz vs 20Hz wall slide mismatch: {w60:?} vs {w20:?}"
+        );
+        assert!(w20.y >= 1.0 + PLAYER_RADIUS - 1e-3);
+
+        // 4. Prop pushout keeps circle outside solid prop radius
+        let props = [(4.0, 2.5, 0.52)];
+        let walk_right = PlayerMotionParams {
+            move_x: 1.0,
+            move_y: 0.0,
+            ..Default::default()
+        };
+        let p20 = simulate_1s(&stone_map, start, &walk_right, 20, &props);
+        let dist = ((p20.x - 4.0).powi(2) + (p20.y - 2.5).powi(2)).sqrt();
+        assert!(dist >= PLAYER_RADIUS + 0.52 - 1e-3);
+    }
+}

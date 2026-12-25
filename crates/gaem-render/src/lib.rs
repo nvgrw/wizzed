@@ -495,6 +495,8 @@ impl Renderer {
             CharMeshBatch::new(&device, "gaem-char-wizard-boot", &models::build_wizard_boot_mesh(), 16),
             CharMeshBatch::new(&device, "gaem-char-wizard-staff", &models::build_wizard_staff_mesh(), 8),
             CharMeshBatch::new(&device, "gaem-char-mob-leg", &models::build_mob_leg_mesh(), 96),
+            CharMeshBatch::new(&device, "gaem-char-magma-mine", &models::build_magma_mine_mesh(), 24),
+            CharMeshBatch::new(&device, "gaem-char-tesla-turret", &models::build_tesla_turret_mesh(), 16),
         ];
 
         let dungeon_vb = DynamicBuffer::new(
@@ -1559,6 +1561,8 @@ mod tests {
             ("wizard_boot", models::build_wizard_boot_mesh()),
             ("wizard_staff", models::build_wizard_staff_mesh()),
             ("mob_leg", models::build_mob_leg_mesh()),
+            ("magma_mine", models::build_magma_mine_mesh()),
+            ("tesla_turret", models::build_tesla_turret_mesh()),
         ];
         for (name, m) in char_meshes {
             models::assert_mesh_valid(name, &m);
@@ -1830,6 +1834,57 @@ mod tests {
                     owner: None,
                     relic_kind: None,
                 },
+                PropSnapshot {
+                    id: 22,
+                    kind: PropKind::MagmaMine,
+                    x: 4.5,
+                    y: 5.5,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.35,
+                    hp: 20.0,
+                    max_hp: 20.0,
+                    charge: 0.0,
+                    heat: 1.0,
+                    angle: 0.0,
+                    active: true,
+                    owner: Some(1),
+                    relic_kind: None,
+                },
+                PropSnapshot {
+                    id: 23,
+                    kind: PropKind::TeslaTurret,
+                    x: 7.5,
+                    y: 5.5,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.4,
+                    hp: 40.0,
+                    max_hp: 40.0,
+                    charge: 1.0,
+                    heat: 0.0,
+                    angle: 0.5,
+                    active: true,
+                    owner: Some(1),
+                    relic_kind: None,
+                },
+                PropSnapshot {
+                    id: 24,
+                    kind: PropKind::ShieldMonolith,
+                    x: 5.5,
+                    y: 7.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.45,
+                    hp: 60.0,
+                    max_hp: 60.0,
+                    charge: 0.0,
+                    heat: 0.0,
+                    angle: 0.0,
+                    active: true,
+                    owner: Some(1),
+                    relic_kind: None,
+                },
             ],
             projectiles: vec![],
             beams: vec![],
@@ -1854,12 +1909,38 @@ mod tests {
         assert_eq!(fl.water_tiles.len(), 1);
         assert_eq!(fl.water_tiles[0].state[3], 0.0);
 
-        // Articulated 3D wizard (robe + 2 boots + staff) & skeleton (body + 2 legs) emitted!
+        // Articulated 3D wizard (robe + 2 boots + staff), skeleton (body + 2 legs), and dedicated MagmaMine / TeslaTurret / ShieldMonolith!
         assert_eq!(fl.char_insts[CharModel::WizardRobe as usize].len(), 1);
         assert_eq!(fl.char_insts[CharModel::WizardBoot as usize].len(), 2);
         assert_eq!(fl.char_insts[CharModel::WizardStaff as usize].len(), 1);
         assert_eq!(fl.char_insts[CharModel::Skeleton as usize].len(), 1);
         assert_eq!(fl.char_insts[CharModel::MobLeg as usize].len(), 2);
+        assert_eq!(fl.char_insts[CharModel::MagmaMine as usize].len(), 1);
+        assert_eq!(fl.char_insts[CharModel::TeslaTurret as usize].len(), 1);
+        assert_eq!(fl.pillar_opaque_insts.len(), 1); // pure ShieldMonolith only!
+
+        // Lighting emits point lights for MagmaMine, TeslaTurret & ShieldMonolith
+        let mut lighting = crate::lighting::LightingState::new();
+        let (scene_uni, _) = lighting.build_scene_uniforms(
+            &snap,
+            cam.cam_pos,
+            cam.cam_fwd,
+            cam.focus_xz,
+            cam.snapped_main_vp,
+            cam.snapped_refl_vp,
+            0.0,
+            1.0,
+            1.0,
+            1.5,
+            0.016,
+        );
+        assert!(scene_uni.counts_flags[0] as usize >= 3);
+
+        // Corner minimap renders discovered-room tactical pips for MagmaMine (orange) & TeslaTurret (cyan)
+        let mut hud_out = Vec::new();
+        crate::hud::push_corner_minimap(&mut hud_out, &snap, [0.0; 4], 1280, 720, 412.0, 232.0, 1.5);
+        assert!(hud_out.iter().any(|h| h.tint == [1.0, 0.48, 0.16, 0.96]));
+        assert!(hud_out.iter().any(|h| h.tint == [0.42, 0.95, 1.0, 0.96]));
 
         // Translucent prisms sorted strictly back-to-front (farther z=3.5 drawn BEFORE nearer z=8.5!)
         assert_eq!(fl.prism_insts.len(), 2);

@@ -1056,6 +1056,214 @@ pub fn build_friendly_skull_mesh() -> CpuMesh {
     m
 }
 
+/// Dedicated 3D Volcanic Obsidian Magma Landmine (`PropKind::MagmaMine`):
+/// heavy beveled basalt-iron pressure casing, 6 radial blast fins, and a blazing molten core!
+pub fn build_magma_mine_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    let iron_lo = [0.18, 0.12, 0.15, -0.45];
+    let iron_hi = [0.34, 0.22, 0.22, -0.68];
+    let lava_lo = [1.0, 0.40, 0.08, 0.92];
+    let lava_hi = [1.0, 0.92, 0.38, 0.98];
+
+    // Heavy octagonal beveled volcanic-iron casing planted solidly on Y = 0.0
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.0,
+        0.13,
+        0.40,
+        0.40,
+        0.34,
+        0.34,
+        8,
+        iron_lo,
+        iron_hi,
+        true,
+        true,
+        0.08,
+    );
+    // Recessed collar ring cradling the molten core
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.12,
+        0.22,
+        0.31,
+        0.31,
+        0.25,
+        0.25,
+        8,
+        iron_hi,
+        iron_lo,
+        false,
+        true,
+        0.06,
+    );
+    // Blazing molten magma cauldron dome (high emissive triggers HDR Kawase bloom)
+    push_ellipsoid(
+        &mut m,
+        Vec3::new(0.0, 0.21, 0.0),
+        Vec3::new(0.22, 0.13, 0.22),
+        8,
+        5,
+        lava_hi,
+        lava_lo,
+    );
+    // Central glowing pressure-fuse crystal spire
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.28,
+        0.46,
+        0.085,
+        0.085,
+        0.015,
+        0.015,
+        6,
+        lava_lo,
+        lava_hi,
+        false,
+        true,
+        0.0,
+    );
+    // 6 radial obsidian-iron blast spikes around the mine perimeter
+    for i in 0..6 {
+        let ang = (i as f32 / 6.0) * TAU;
+        let dx = ang.cos();
+        let dz = ang.sin();
+        push_limb(
+            &mut m,
+            Vec3::new(dx * 0.28, 0.11, dz * 0.28),
+            Vec3::new(dx * 0.48, 0.24, dz * 0.48),
+            0.055,
+            0.014,
+            4,
+            iron_hi,
+            lava_lo,
+            true,
+        );
+    }
+    m
+}
+
+/// Dedicated 3D Arcane Copper-and-Iron Tesla Storm Turret (`PropKind::TeslaTurret`):
+/// hexagonal iron tripod pedestal, stacked brass induction rings, 4 lightning prongs,
+/// and a blazing electric cyan-gold plasma crown!
+pub fn build_tesla_turret_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(380, 560);
+    let steel_lo = [0.18, 0.22, 0.32, -0.55];
+    let steel_hi = [0.36, 0.44, 0.58, -0.80];
+    let brass_lo = [0.68, 0.48, 0.16, -0.70];
+    let brass_hi = [0.98, 0.80, 0.36, -0.90];
+    let arc_cyan = [0.42, 0.96, 1.0, 0.98];
+    let arc_gold = [1.0, 0.98, 0.56, 0.98];
+
+    // Heavy hexagonal iron base pedestal on Y = 0.0
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.0,
+        0.16,
+        0.34,
+        0.34,
+        0.24,
+        0.24,
+        6,
+        steel_lo,
+        steel_hi,
+        true,
+        true,
+        0.08,
+    );
+    // 3 splayed iron stabilizer struts gripping the stone floor
+    for i in 0..3 {
+        let ang = (i as f32 / 3.0) * TAU + 0.5;
+        let dx = ang.cos();
+        let dz = ang.sin();
+        push_limb(
+            &mut m,
+            Vec3::new(dx * 0.16, 0.22, dz * 0.16),
+            Vec3::new(dx * 0.42, 0.02, dz * 0.42),
+            0.055,
+            0.040,
+            5,
+            steel_hi,
+            steel_lo,
+            true,
+        );
+    }
+    // Slender central copper-wound induction core
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.14,
+        0.84,
+        0.115,
+        0.115,
+        0.085,
+        0.085,
+        8,
+        steel_lo,
+        brass_lo,
+        false,
+        true,
+        0.05,
+    );
+    // 3 stacked metallic brass induction rings
+    for &(y0, r) in &[(0.30_f32, 0.23_f32), (0.48, 0.20), (0.66, 0.17)] {
+        push_frustum(
+            &mut m,
+            0.0,
+            0.0,
+            y0,
+            y0 + 0.06,
+            r,
+            r,
+            r * 0.94,
+            r * 0.94,
+            8,
+            brass_lo,
+            brass_hi,
+            true,
+            true,
+            0.04,
+        );
+    }
+    // 4 curved lightning-rod emitter prongs around the upper collar
+    for i in 0..4 {
+        let ang = (i as f32 / 4.0) * TAU + 0.785;
+        let dx = ang.cos();
+        let dz = ang.sin();
+        push_limb(
+            &mut m,
+            Vec3::new(dx * 0.11, 0.72, dz * 0.11),
+            Vec3::new(dx * 0.24, 1.00, dz * 0.24),
+            0.032,
+            0.012,
+            4,
+            brass_hi,
+            arc_cyan,
+            true,
+        );
+    }
+    // Blazing cyan-gold plasma crown orb (`Y = 0.96`)
+    push_ellipsoid(
+        &mut m,
+        Vec3::new(0.0, 0.96, 0.0),
+        Vec3::new(0.15, 0.15, 0.15),
+        8,
+        5,
+        arc_gold,
+        arc_cyan,
+    );
+    m
+}
+
 /// Validate that a `CpuMesh` is non-empty, triangle-aligned, has valid index bounds,
 /// unit-length normals, and outward CCW winding (`CullMode::Back`-safe!).
 #[cfg(test)]

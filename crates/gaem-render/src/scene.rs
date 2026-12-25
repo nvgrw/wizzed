@@ -51,7 +51,9 @@ impl Default for FrameLists {
 
 impl FrameLists {
     pub fn new() -> Self {
-        let char_caps = [8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96];
+        let char_caps: [usize; CHAR_MODEL_COUNT] = [
+            8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96, 24, 16,
+        ];
         let char_insts = std::array::from_fn(|i| Vec::with_capacity(char_caps[i]));
         Self {
             boulder_insts: Vec::with_capacity(32),
@@ -965,101 +967,114 @@ impl FrameLists {
                 ));
             }
             PropKind::ShieldMonolith => {
-                if prop.heat > 0.5 {
-                    let pulse = 0.82 + 0.18 * (t * 10.0 + prop.id as f32).sin();
-                    self.bb_blend.push(make_shadow(prop.x, prop.y, 0.82, 0.68, 0.82));
-                    self.bb_blend.push(make_flat_xz(
-                        prop.x,
-                        0.036,
-                        prop.y,
-                        2.35,
-                        2.35,
-                        t * 1.8,
-                        SpriteId::RingCircle,
-                        [1.0, 0.36, 0.12, 0.76 * pulse],
-                        true,
-                    ));
-                    self.pillar_opaque_insts.push(PropInstance {
-                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
-                        rot_emissive: [0.0, (prop.id as f32) * 0.7 + t * 0.8, 0.0, 0.95],
-                        tint: [1.0, 0.38, 0.12, 1.0],
-                        scale_xyz: [0.90, 0.62 * (0.94 + 0.08 * pulse), 0.90, 0.0],
-                    });
-                    self.glow_insts.push(make_glow_torch(
-                        prop.x,
-                        0.55,
-                        prop.y,
-                        2.1 * pulse,
-                        [1.0, 0.44, 0.12, 0.62 * pulse],
-                    ));
-                    self.glow_insts.push(make_glow_pool(
-                        prop.x,
-                        0.038,
-                        prop.y,
-                        2.6,
-                        [1.0, 0.36, 0.10, 0.32 * pulse],
-                        0.8,
-                    ));
-                } else if prop.charge > 0.5 {
-                    let bob = 0.28 + 0.10 * (t * 4.8 + prop.id as f32).sin();
-                    let pulse = 0.84 + 0.16 * (t * 14.0).sin();
-                    self.bb_blend.push(make_shadow(prop.x, prop.y, 0.84, 0.68, 0.74));
-                    self.bb_blend.push(make_flat_xz(
-                        prop.x,
-                        0.038,
-                        prop.y,
-                        1.75,
-                        1.75,
-                        -t * 2.4,
-                        SpriteId::RingCircle,
-                        [0.44, 0.94, 1.0, 0.82 * pulse],
-                        true,
-                    ));
-                    self.pillar_opaque_insts.push(PropInstance {
-                        pos_scale: [prop.x, bob, prop.y, 0.92],
-                        rot_emissive: [0.0, t * 3.8 + prop.id as f32, 0.0, 0.96],
-                        tint: [0.46, 0.94, 1.0, 1.0],
-                        scale_xyz: [0.85, 0.95, 0.85, 0.0],
-                    });
-                    self.bb_blend.push(make_upright(
-                        prop.x,
-                        bob + 1.05,
-                        prop.y,
-                        0.64 * pulse,
-                        0.64 * pulse,
-                        SpriteId::SparkStar,
-                        [1.0, 0.96, 0.42, 0.96],
-                        true,
-                        true,
-                        0.04,
-                    ));
-                    self.glow_insts.push(make_glow_halo(
-                        prop.x,
-                        bob + 0.88,
-                        prop.y,
-                        2.35,
-                        [0.44, 0.94, 1.0, 0.58 * pulse],
-                        0.85,
-                        0.55,
-                    ));
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.94, 0.84, 0.80));
+                self.pillar_opaque_insts.push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [0.0, (prop.id as f32) * 0.5, 0.0, 0.45],
+                    tint: [0.76, 0.46, 1.0, 1.0],
+                    scale_xyz: [1.0, 1.05, 1.0, 0.0],
+                });
+                self.glow_insts.push(make_glow_halo(
+                    prop.x,
+                    0.95,
+                    prop.y,
+                    1.65,
+                    [0.78, 0.42, 1.0, 0.28],
+                    0.45,
+                    0.3,
+                ));
+            }
+            PropKind::MagmaMine => {
+                let pulse = 0.82 + 0.18 * (t * 10.0 + prop.id as f32).sin();
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.92, 0.78, 0.84));
+                self.bb_blend.push(make_flat_xz(
+                    prop.x,
+                    0.036,
+                    prop.y,
+                    2.35,
+                    2.35,
+                    t * 1.8,
+                    SpriteId::RingCircle,
+                    [1.0, 0.36, 0.12, 0.78 * pulse],
+                    true,
+                ));
+                self.char_insts[CharModel::MagmaMine as usize].push(PropInstance {
+                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                    rot_emissive: [0.0, (prop.id as f32) * 0.7 + t * 0.9, 0.0, 0.86],
+                    tint: [1.0, 0.96, 0.92, 1.0],
+                    scale_xyz: [1.04 * (0.96 + 0.06 * pulse), 1.0 + 0.10 * pulse, 1.04 * (0.96 + 0.06 * pulse), 0.0],
+                });
+                self.glow_insts.push(make_glow_torch(
+                    prop.x,
+                    0.42,
+                    prop.y,
+                    2.15 * pulse,
+                    [1.0, 0.44, 0.12, 0.64 * pulse],
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    prop.x,
+                    0.038,
+                    prop.y,
+                    2.65,
+                    [1.0, 0.36, 0.10, 0.34 * pulse],
+                    0.8,
+                ));
+            }
+            PropKind::TeslaTurret => {
+                let bob = 0.04 + 0.04 * (t * 5.2 + prop.id as f32).sin();
+                let pulse = 0.84 + 0.16 * (t * 14.0 + prop.id as f32).sin();
+                let yaw = if prop.angle.abs() > 1e-4 {
+                    prop.angle
                 } else {
-                    self.bb_blend.push(make_shadow(prop.x, prop.y, 0.94, 0.84, 0.80));
-                    self.pillar_opaque_insts.push(PropInstance {
-                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
-                        rot_emissive: [0.0, (prop.id as f32) * 0.5, 0.0, 0.45],
-                        tint: [0.76, 0.46, 1.0, 1.0],
-                        scale_xyz: [1.0, 1.05, 1.0, 0.0],
-                    });
-                    self.glow_insts.push(make_glow_halo(
-                        prop.x,
-                        0.95,
-                        prop.y,
-                        1.65,
-                        [0.78, 0.42, 1.0, 0.28],
-                        0.45,
-                        0.3,
-                    ));
-                }
+                    t * 2.8 + prop.id as f32
+                };
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.88, 0.74, 0.78));
+                self.bb_blend.push(make_flat_xz(
+                    prop.x,
+                    0.038,
+                    prop.y,
+                    1.85,
+                    1.85,
+                    -t * 2.4,
+                    SpriteId::RingCircle,
+                    [0.44, 0.94, 1.0, 0.84 * pulse],
+                    true,
+                ));
+                self.char_insts[CharModel::TeslaTurret as usize].push(PropInstance {
+                    pos_scale: [prop.x, bob, prop.y, 1.0],
+                    rot_emissive: [0.0, yaw, 0.0, 0.88],
+                    tint: [0.96, 0.99, 1.0, 1.0],
+                    scale_xyz: [1.0, 1.02 + 0.04 * pulse, 1.0, 0.0],
+                });
+                self.bb_blend.push(make_upright(
+                    prop.x,
+                    bob + 1.02,
+                    prop.y,
+                    0.66 * pulse,
+                    0.66 * pulse,
+                    SpriteId::SparkStar,
+                    [1.0, 0.96, 0.42, 0.96],
+                    true,
+                    true,
+                    0.04,
+                ));
+                self.glow_insts.push(make_glow_halo(
+                    prop.x,
+                    bob + 0.96,
+                    prop.y,
+                    2.45,
+                    [0.44, 0.94, 1.0, 0.62 * pulse],
+                    0.88,
+                    0.56,
+                ));
+                self.glow_insts.push(make_glow_pool(
+                    prop.x,
+                    0.036,
+                    prop.y,
+                    2.4,
+                    [0.36, 0.88, 1.0, 0.28 * pulse],
+                    0.7,
+                ));
             }
             PropKind::IceWall => {
                 self.bb_blend.push(make_shadow(prop.x, prop.y, 0.94, 0.82, 0.68));

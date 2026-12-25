@@ -8,10 +8,10 @@ use crate::spells::{
     channel_kind_for_forward, classify_spell, generate_chant, NovaElement, SpellAction,
 };
 
-use super::physics::{dist_sq_point_to_segment, exp_lerp_factor, rotate_vec2};
-use super::{
-    DamageKind, Projectile, World, CHANNEL_MAX_SECS, PLAYER_MOVE_SPEED, PLAYER_RADIUS,
-};
+use super::combat::{AoeBurstSpec, DamageSpec};
+use super::physics::{dist_sq_point_to_segment, rotate_vec2};
+use super::tables::FIREBALL_TIERS;
+use super::{DamageKind, Projectile, World, CHANNEL_MAX_SECS, PLAYER_RADIUS};
 
 impl World {
     // -------------------------------------------------------------------------
@@ -116,84 +116,24 @@ impl World {
                 continue;
             }
 
-            // Re-find index (players vec doesn't shrink during cast, safe)
-            let p_pos = self.players[pidx].pos;
-            let on_ice = self.map.overlay(p_pos.x.floor() as i32, p_pos.y.floor() as i32)
-                == TileOverlayKind::Ice;
-            let on_oil = self.map.overlay(p_pos.x.floor() as i32, p_pos.y.floor() as i32)
-                == TileOverlayKind::Oil;
-            let has_skates = self.players[pidx].has_relic(RelicKind::FrostSkates);
-
-            // Movement & framerate-independent friction physics
-            let mut self_freeze_half_decay: Option<f32> = None;
-            {
-                let p = &mut self.players[pidx];
-                let mut move_dir = Vec2::new(p.input.move_x, p.input.move_y);
-                if move_dir.length_squared() > 1.0 {
-                    move_dir = move_dir.normalize();
-                }
-
-                if p.self_frozen > 0.0 {
-                    // Sliding ice block! Strang-split exponential damping for 20Hz/60Hz parity.
-                    let damping = if on_ice {
-                        if has_skates { 0.10 } else { 0.15 }
-                    } else {
-                        1.5
-                    };
-                    let half_decay = (-0.5 * damping * dt).exp();
-                    p.vel *= half_decay;
-                    // Gentle nudge control while sliding
-                    p.vel += move_dir * (if on_ice { 2.5 } else { 1.4 }) * dt;
-                    self_freeze_half_decay = Some(half_decay);
-                } else {
-                    let mut max_speed = PLAYER_MOVE_SPEED;
-                    if p.channeling.is_some() {
-                        max_speed *= 0.55;
-                    }
-                    if p.status_frozen > 0.0 {
-                        max_speed *= 0.45;
-                    }
-                    if on_oil {
-                        max_speed *= 0.82;
-                    }
-                    if on_ice && has_skates {
-                        max_speed *= 1.35;
-                    }
-                    if p.speed_boost_timer > 0.0 {
-                        max_speed *= 1.45;
-                    }
-
-                    let target_vel = move_dir * max_speed;
-                    let accel = if on_ice { 4.2 } else { 18.0 };
-                    p.vel = p.vel.lerp(target_vel, exp_lerp_factor(accel, dt));
-                    if move_dir.length_squared() > 0.01 {
-                        p.anim_time = (p.anim_time + dt * 7.0).rem_euclid(4096.0);
-                    }
-                }
-            }
-
-            // Integrate position with substepped tile & solid-prop collision
-            let vel = self.players[pidx].vel;
+            // Step player motion through shared `gaem_proto::movement::step_player_motion`
             let cur_pos = self.players[pidx].pos;
-            let is_self_frozen = self.players[pidx].self_frozen > 0.0;
-            let (new_pos, mut new_vel) = self.move_entity_against_world_and_props(
-                cur_pos,
-                vel,
-                PLAYER_RADIUS,
-                dt,
-                true,
-                is_self_frozen,
-                Some(pid),
-            );
-            if let Some(half_decay) = self_freeze_half_decay {
-                new_vel *= half_decay;
+            let pre_vel = self.players[pidx].vel;
+            let move_sq = {
+                let p = &self.players[pidx];
+                p.input.move_x * p.input.move_x + p.input.move_y * p.input.move_y
+            };
+            if self.players[pidx].self_frozen <= 0.0 && move_sq > 0.01 {
+                self.players[pidx].anim_time =
+                    (self.players[pidx].anim_time + dt * 7.0).rem_euclid(4096.0);
             }
+            let (new_pos, new_vel) = self.step_player_physics(pidx, dt);
             self.players[pidx].pos = new_pos;
             self.players[pidx].vel = new_vel;
 
             // Self-Freeze Bowling smash through enemies (swept segment test for 20Hz parity)!
-            if self.players[pidx].self_frozen > 0.0 && vel.length() > 2.4 {
-                self.check_self_freeze_bowling(pidx, cur_pos, new_pos, vel);
+            if self.players[pidx].self_frozen > 0.0 && pre_vel.length() > 2.4 {
+                self.check_self_freeze_bowling(pidx, cur_pos, new_pos, pre_vel);
             }
         }
     }
@@ -345,14 +285,16 @@ impl World {
             self.enemies[eidx].last_attacker = Some(pid);
             self.damage_enemy(
                 eidx,
-                dmg,
-                DamageKind::Physical,
-                seg_start,
-                Some(pid),
-                true,  // smashes right through DreadKnight armor!
-                false,
-                true,
-                false,
+                DamageSpec {
+                    amount: dmg,
+                    kind: DamageKind::Physical,
+                    source_pos: seg_start,
+                    attacker: Some(pid),
+                    ignores_armor: true, // smashes right through DreadKnight armor!
+                    breaks_boss_ward: false,
+                    heavy: true,
+                    is_dot: false,
+                },
             );
             self.pending_events.push(SimEvent::SelfFreezeBowl {
                 x: epos.x,
@@ -490,11 +432,9 @@ impl World {
             SpellAction::Fireball { power } => {
                 // F = snappy Fireball; FF = Cluster Ember Mortar (splits into 4 fiery sub-munitions);
                 // FFF = Hellfire Wave (blazing trail, huge blast, shatters CrackedWalls!).
-                let (speed, radius, damage) = match power {
-                    1 => (11.5, 0.34, 38.0 * dmg_mult),
-                    2 => (9.8, 0.44, 48.0 * dmg_mult),
-                    _ => (12.2, 0.54, 68.0 * dmg_mult),
-                };
+                let (speed, radius, base_dmg) =
+                    FIREBALL_TIERS[(power.saturating_sub(1) as usize).min(FIREBALL_TIERS.len() - 1)];
+                let damage = base_dmg * dmg_mult;
                 let id = self.alloc_entity_id();
                 self.projectiles.push(Projectile {
                     id,
@@ -551,15 +491,16 @@ impl World {
                             break;
                         }
                         self.paint_overlay_circle(pt, 1.55, TileOverlayKind::Ice, 14.0, Some(pid));
-                        self.apply_aoe_burst(
-                            pt,
-                            1.9,
-                            34.0 * dmg_mult,
-                            DamageKind::Ice,
-                            Some(pid),
-                            6.5,
-                            false,
-                        );
+                        self.apply_aoe_burst(AoeBurstSpec {
+                            center: pt,
+                            radius: 1.9,
+                            damage: 34.0 * dmg_mult,
+                            kind: DamageKind::Ice,
+                            owner: Some(pid),
+                            knockback: 6.5,
+                            ignores_armor: false,
+                            breaks_boss_ward: false,
+                        });
                         self.pending_events.push(SimEvent::Explosion {
                             x: pt.x,
                             y: pt.y,
@@ -678,14 +619,12 @@ impl World {
                 for eidx in push_hits {
                     self.damage_enemy(
                         eidx,
-                        (10.0 + power as f32 * 4.0) * dmg_mult,
-                        DamageKind::Physical,
-                        p_pos,
-                        Some(pid),
-                        false,
-                        false,
-                        false,
-                        false,
+                        DamageSpec::new(
+                            (10.0 + power as f32 * 4.0) * dmg_mult,
+                            DamageKind::Physical,
+                            p_pos,
+                            Some(pid),
+                        ),
                     );
                 }
 
@@ -728,15 +667,13 @@ impl World {
                         let id = self.alloc_entity_id();
                         let mut prop = Self::make_prop(
                             id,
-                            PropKind::ShieldMonolith,
+                            PropKind::MagmaMine,
                             spawn_pos,
                             Some(pid),
                             None,
                             None,
                         );
-                        prop.radius = 0.38;
                         prop.heat = 1.5 + power as f32 * 0.15;
-                        prop.ttl = Some(16.0);
                         prop.pulse_timer = 0.2;
                         self.props.push(prop);
                     }
@@ -769,15 +706,13 @@ impl World {
                     let id = self.alloc_entity_id();
                     let mut prop = Self::make_prop(
                         id,
-                        PropKind::ShieldMonolith,
+                        PropKind::TeslaTurret,
                         spawn_pos,
                         Some(pid),
                         None,
                         None,
                     );
-                    prop.radius = 0.44;
                     prop.charge = 1.5 + power as f32 * 0.3;
-                    prop.ttl = Some(6.5);
                     prop.pulse_timer = 0.25;
                     self.props.push(prop);
                 }
@@ -847,15 +782,16 @@ impl World {
             SpellAction::ShockJolt { power, bonus } => {
                 self.players[pidx].speed_boost_timer = 1.6 + power as f32 * 0.4;
                 self.players[pidx].vel += aim * 7.5;
-                self.apply_aoe_burst(
-                    p_pos,
-                    2.2,
-                    18.0 * power as f32 * dmg_mult,
-                    DamageKind::Shock,
-                    Some(pid),
-                    4.0,
-                    false,
-                );
+                self.apply_aoe_burst(AoeBurstSpec {
+                    center: p_pos,
+                    radius: 2.2,
+                    damage: 18.0 * power as f32 * dmg_mult,
+                    kind: DamageKind::Shock,
+                    owner: Some(pid),
+                    knockback: 4.0,
+                    ignores_armor: false,
+                    breaks_boss_ward: false,
+                });
                 if bonus == Some(Element::Fire) {
                     self.paint_overlay_circle(p_pos, 1.5, TileOverlayKind::Fire, 4.0, Some(pid));
                 } else if bonus == Some(Element::Ice) {
@@ -906,7 +842,15 @@ impl World {
                                     prop.heat = (prop.heat + 0.8).min(2.0);
                                 }
                             }
-                            _ => {}
+                            PropKind::ShieldMonolith
+                            | PropKind::MagmaMine
+                            | PropKind::TeslaTurret
+                            | PropKind::ShieldDome
+                            | PropKind::MoltenBell
+                            | PropKind::IceWall
+                            | PropKind::Torch
+                            | PropKind::RelicPickup
+                            | PropKind::CursedAltarProp => {}
                         }
                     }
                 }
@@ -957,14 +901,12 @@ impl World {
                 for eidx in shove_hits {
                     self.damage_enemy(
                         eidx,
-                        (12.0 + power as f32 * 5.0) * dmg_mult,
-                        kind,
-                        p_pos,
-                        Some(pid),
-                        false,
-                        false,
-                        false,
-                        false,
+                        DamageSpec::new(
+                            (12.0 + power as f32 * 5.0) * dmg_mult,
+                            kind,
+                            p_pos,
+                            Some(pid),
+                        ),
                     );
                 }
                 if let Some(b) = bonus {
@@ -1000,9 +942,27 @@ impl World {
                     NovaElement::Shock => (DamageKind::Shock, Element::Shock, TileOverlayKind::Electrified, 1.4),
                     NovaElement::Steam => (DamageKind::Steam, Element::Ice, TileOverlayKind::Steam, 6.5),
                 };
-                self.apply_aoe_burst(p_pos, radius, base_dmg, dkind, Some(pid), 5.5, false);
+                self.apply_aoe_burst(AoeBurstSpec {
+                    center: p_pos,
+                    radius,
+                    damage: base_dmg,
+                    kind: dkind,
+                    owner: Some(pid),
+                    knockback: 5.5,
+                    ignores_armor: false,
+                    breaks_boss_ward: false,
+                });
                 if secondary_shock {
-                    self.apply_aoe_burst(p_pos, radius + 0.5, 14.0 * dmg_mult, DamageKind::Shock, Some(pid), 2.0, false);
+                    self.apply_aoe_burst(AoeBurstSpec {
+                        center: p_pos,
+                        radius: radius + 0.5,
+                        damage: 14.0 * dmg_mult,
+                        kind: DamageKind::Shock,
+                        owner: Some(pid),
+                        knockback: 2.0,
+                        ignores_armor: false,
+                        breaks_boss_ward: false,
+                    });
                 }
                 self.paint_overlay_circle(p_pos, radius * 0.85, ov, ttl, Some(pid));
                 self.pending_events.push(SimEvent::Explosion {

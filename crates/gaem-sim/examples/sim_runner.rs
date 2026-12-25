@@ -349,6 +349,7 @@ fn main() {
     let explosions = all_events.iter().filter(|e| matches!(e, SimEvent::Explosion { .. })).count();
     let victories = all_events.iter().filter(|e| matches!(e, SimEvent::RunVictory { .. })).count();
 
+    let deltas = world.drain_stat_deltas();
     println!("Phase: {:?}", final_snap.phase);
     println!(
         "Summary: {} events | {} spell casts | {} gates unlocked | {} explosions | {} boss ward breaks | {} victories",
@@ -359,5 +360,39 @@ fn main() {
         ward_breaks,
         victories
     );
-    println!("Stat deltas: {:?}", world.drain_stat_deltas());
+    println!("Stat deltas: {:?}", deltas);
+
+    // Explicit end-to-end assertions so `sim_runner` acts as a real regression gate!
+    match final_snap.phase {
+        GamePhase::Victory {
+            floor, clear_secs, ..
+        } => {
+            assert_eq!(floor, 1, "Expected Victory on Floor 1");
+            assert!(
+                clear_secs > 0.5 && clear_secs < 120.0,
+                "Clear time out of sane bounds: {}s",
+                clear_secs
+            );
+        }
+        other => panic!("Expected GamePhase::Victory, got {:?}", other),
+    }
+    assert!(
+        doors_opened >= 2,
+        "Expected >= 2 puzzle gates unlocked, got {}",
+        doors_opened
+    );
+    assert!(
+        ward_breaks >= 1,
+        "Expected >= 1 Reliquary Lich ward break, got {}",
+        ward_breaks
+    );
+    assert!(victories >= 1, "Expected >= 1 RunVictory event");
+    assert!(spell_casts > 0, "Expected > 0 spell casts");
+    assert!(explosions > 0, "Expected > 0 explosions");
+    assert!(
+        deltas
+            .iter()
+            .any(|d| d.run_won && d.lich_clear_secs.is_some()),
+        "Expected StatDelta recording run_won and lich_clear_secs"
+    );
 }

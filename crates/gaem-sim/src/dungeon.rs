@@ -177,6 +177,18 @@ impl DungeonMap {
     }
 }
 
+impl gaem_proto::movement::TileQuery for DungeonMap {
+    #[inline]
+    fn tile_at(&self, tx: i32, ty: i32) -> TileKind {
+        self.tile(tx, ty)
+    }
+
+    #[inline]
+    fn overlay_at(&self, tx: i32, ty: i32) -> TileOverlayKind {
+        self.overlay(tx, ty)
+    }
+}
+
 /// Builds the cozy 28x20 Midnight Crypt Campfire Hub where wizards test every
 /// alchemy interaction and stand on the SummonCircle to launch a run.
 pub fn build_hub_map() -> DungeonMap {

@@ -3,7 +3,9 @@ use gaem_proto::{
 };
 use glam::Vec2;
 
+use super::combat::{AoeBurstSpec, DamageSpec};
 use super::physics::{exp_lerp_factor, projectile_damage_kind, segment_circle_hit_t};
+use super::tables::METEOR_BLAST_RADIUS;
 use super::{DamageKind, Projectile, World, PLAYER_RADIUS};
 
 impl World {
@@ -227,7 +229,16 @@ impl World {
                     } else {
                         (1.65, 3.2)
                     };
-                    self.apply_aoe_burst(pos, r, proj.damage * 0.65, DamageKind::Fire, proj.owner, kb, false);
+                    self.apply_aoe_burst(AoeBurstSpec {
+                        center: pos,
+                        radius: r,
+                        damage: proj.damage * 0.65,
+                        kind: DamageKind::Fire,
+                        owner: proj.owner,
+                        knockback: kb,
+                        ignores_armor: false,
+                        breaks_boss_ward: false,
+                    });
                     self.paint_overlay_circle(pos, r * 0.85, TileOverlayKind::Fire, 5.5, proj.owner);
                     if proj.power >= 3 {
                         self.break_cracked_walls_in_radius(pos, r);
@@ -262,7 +273,16 @@ impl World {
                 }
                 ProjectileKind::SteamOrb => {
                     let r = 2.4 + proj.power as f32 * 0.35;
-                    self.apply_aoe_burst(pos, r, proj.damage, DamageKind::Steam, proj.owner, 5.5, false);
+                    self.apply_aoe_burst(AoeBurstSpec {
+                        center: pos,
+                        radius: r,
+                        damage: proj.damage,
+                        kind: DamageKind::Steam,
+                        owner: proj.owner,
+                        knockback: 5.5,
+                        ignores_armor: false,
+                        breaks_boss_ward: false,
+                    });
                     self.paint_overlay_circle(pos, r, TileOverlayKind::Steam, 7.5, proj.owner);
                     // Push light movable props back with pressurized steam jet!
                     for prop in &mut self.props {
@@ -281,8 +301,17 @@ impl World {
                     self.paint_overlay_circle(pos, 1.8, TileOverlayKind::Oil, 22.0, None);
                 }
                 ProjectileKind::MeteorShadow => {
-                    let r = 3.8;
-                    self.apply_aoe_burst(pos, r, proj.damage, DamageKind::Fire, proj.owner, 10.5, true);
+                    let r = METEOR_BLAST_RADIUS;
+                    self.apply_aoe_burst(AoeBurstSpec {
+                        center: pos,
+                        radius: r,
+                        damage: proj.damage,
+                        kind: DamageKind::Fire,
+                        owner: proj.owner,
+                        knockback: 10.5,
+                        ignores_armor: true,
+                        breaks_boss_ward: true,
+                    });
                     self.paint_overlay_circle(pos, r * 0.85, TileOverlayKind::Fire, 6.5, proj.owner);
                     self.break_cracked_walls_in_radius(pos, r);
                     self.pending_events.push(SimEvent::Explosion {
@@ -320,7 +349,7 @@ impl World {
                     }
                 }
             }
-            PropKind::ShieldMonolith if self.props[prop_idx].heat > 0.5 => {
+            PropKind::MagmaMine => {
                 if matches!(proj.kind, ProjectileKind::Fireball | ProjectileKind::StormShard) {
                     self.detonate_magma_mine(prop_idx, proj.owner);
                 }
@@ -354,7 +383,13 @@ impl World {
                     }
                 }
             }
-            _ => {}
+            PropKind::StoneBoulder
+            | PropKind::ShieldMonolith
+            | PropKind::TeslaTurret
+            | PropKind::MoltenBell
+            | PropKind::Torch
+            | PropKind::RelicPickup
+            | PropKind::CursedAltarProp => {}
         }
     }
 
@@ -373,14 +408,16 @@ impl World {
         }
         self.damage_enemy(
             eidx,
-            proj.damage,
-            dkind,
-            proj.pos - proj.vel.normalize_or_zero(),
-            proj.owner,
-            false,
-            false,
-            proj.power >= 3,
-            false,
+            DamageSpec {
+                amount: proj.damage,
+                kind: dkind,
+                source_pos: proj.pos - proj.vel.normalize_or_zero(),
+                attacker: proj.owner,
+                ignores_armor: false,
+                breaks_boss_ward: false,
+                heavy: proj.power >= 3,
+                is_dot: false,
+            },
         );
     }
 

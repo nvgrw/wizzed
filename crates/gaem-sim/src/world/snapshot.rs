@@ -213,6 +213,8 @@ impl World {
                     PropKind::GlassPrism => 'P',
                     PropKind::BonePile => 'b',
                     PropKind::ShieldMonolith | PropKind::ShieldDome => 'S',
+                    PropKind::MagmaMine => 'm',
+                    PropKind::TeslaTurret => 'T',
                     PropKind::MoltenBell => 'M',
                     PropKind::IceWall => 'I',
                     PropKind::Torch => 't',

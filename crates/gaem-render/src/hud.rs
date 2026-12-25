@@ -5,7 +5,7 @@
 use crate::atlas::{font_glyph_uv, SpriteId};
 use crate::camera::CameraState;
 use crate::pipelines::HudInstance;
-use gaem_proto::{Element, EnemyKind, PlayerId, RoomInfo, RoomKind, WorldSnapshot};
+use gaem_proto::{Element, EnemyKind, PlayerId, PropKind, RoomInfo, RoomKind, WorldSnapshot};
 use glam::{Vec2, Vec3};
 
 /// Fog-of-War predicate: ONLY `discovered == true` rooms appear on the corner minimap
@@ -479,6 +479,45 @@ pub fn push_corner_minimap(
                 [1.0; 4],
             ));
         }
+    }
+
+    // Tactical minimap pips for player-deployed MagmaMines & TeslaTurrets inside discovered rooms only
+    for prop in &snap.props {
+        let pip_col = match prop.kind {
+            PropKind::MagmaMine => Some([1.0, 0.48, 0.16, 0.96]),
+            PropKind::TeslaTurret => Some([0.42, 0.95, 1.0, 0.96]),
+            PropKind::StoneBoulder
+            | PropKind::OilCask
+            | PropKind::GlassPrism
+            | PropKind::BonePile
+            | PropKind::ShieldMonolith
+            | PropKind::ShieldDome
+            | PropKind::MoltenBell
+            | PropKind::IceWall
+            | PropKind::Torch
+            | PropKind::RelicPickup
+            | PropKind::CursedAltarProp => None,
+        };
+        let Some(col) = pip_col else {
+            continue;
+        };
+        let in_discovered = snap.map.rooms.iter().any(|r| {
+            minimap_room_visible(r)
+                && prop.x >= r.x as f32
+                && prop.x <= (r.x + r.w) as f32
+                && prop.y >= r.y as f32
+                && prop.y <= (r.y + r.h) as f32
+        });
+        if !in_discovered {
+            continue;
+        }
+        let mx = (ox + (prop.x - view_min_x) * scale)
+            .round()
+            .clamp(px + 1.0, px + panel_w - 2.5);
+        let my = (oy + (prop.y - view_min_y) * scale)
+            .round()
+            .clamp(py + 1.0, py + panel_h - 2.5);
+        out.push(make_hud(mx, my, 1.5, 1.5, SpriteId::WhitePixel, col));
     }
 
     for p in &snap.players {

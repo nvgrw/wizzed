@@ -1,9 +1,108 @@
-use gaem_proto::{PlayerId, ProjectileKind, PropKind, TileKind, TileOverlayKind};
+use gaem_proto::movement::{
+    self, PlayerMotionParams, PlayerMotionState,
+};
+use gaem_proto::{PlayerId, ProjectileKind, PropKind, RelicKind, TileOverlayKind};
 use glam::Vec2;
 
 use super::{DamageKind, World, PLAYER_RADIUS};
 
 impl World {
+    /// Steps a player's velocity and position using the shared `gaem_proto::movement`
+    /// solver (identical to `gaem-web` client prediction) and imparts tactile walk-bump
+    /// nudges to adjacent movable props.
+    pub(super) fn step_player_physics(&mut self, pidx: usize, dt: f32) -> (Vec2, Vec2) {
+        let pid = self.players[pidx].id;
+        let prev_pos = self.players[pidx].pos;
+        let prev_vel = self.players[pidx].vel;
+        let params = PlayerMotionParams {
+            move_x: self.players[pidx].input.move_x,
+            move_y: self.players[pidx].input.move_y,
+            channeling: self.players[pidx].channeling.is_some(),
+            status_frozen: self.players[pidx].status_frozen > 0.0,
+            self_frozen: self.players[pidx].self_frozen > 0.0,
+            has_frost_skates: self.players[pidx].has_relic(RelicKind::FrostSkates),
+            speed_boost: self.players[pidx].speed_boost_timer > 0.0,
+        };
+        let state = PlayerMotionState {
+            x: prev_pos.x,
+            y: prev_pos.y,
+            vx: prev_vel.x,
+            vy: prev_vel.y,
+        };
+
+        let solid_props: Vec<(f32, f32, f32)> = self
+            .props
+            .iter()
+            .filter(|prop| prop.active && is_solid_prop(prop.kind))
+            .map(|prop| (prop.pos.x, prop.pos.y, prop.radius))
+            .collect();
+
+        let next = movement::step_player_motion(state, &params, dt, &self.map, &solid_props);
+        let new_pos = Vec2::new(next.x, next.y);
+        let new_vel = Vec2::new(next.vx, next.vy);
+
+        // Gentle tactile walk-bump nudge when pushing into movable props
+        let (mx, my) = movement::clamp_move_dir(params.move_x, params.move_y);
+        let push_vel = if params.self_frozen {
+            prev_vel
+        } else {
+            Vec2::new(mx, my) * movement::PLAYER_MAX_SPEED
+        };
+        if push_vel.length_squared() > 0.04 {
+            for prop in &mut self.props {
+                if !prop.active {
+                    continue;
+                }
+                let nudge_strength = match prop.kind {
+                    PropKind::StoneBoulder => {
+                        let on_ice = self.map.overlay(
+                            prop.pos.x.floor() as i32,
+                            prop.pos.y.floor() as i32,
+                        ) == TileOverlayKind::Ice;
+                        if on_ice { 2.2 } else { 0.35 }
+                    }
+                    PropKind::OilCask => 1.6,
+                    // Keep pedestal-bound puzzle prisms anchored against walking bumps!
+                    PropKind::GlassPrism if prop.pedestal_tile.is_some() => 0.0,
+                    PropKind::GlassPrism => 0.9,
+                    PropKind::BonePile
+                    | PropKind::ShieldMonolith
+                    | PropKind::MagmaMine
+                    | PropKind::TeslaTurret
+                    | PropKind::ShieldDome
+                    | PropKind::MoltenBell
+                    | PropKind::IceWall
+                    | PropKind::Torch
+                    | PropKind::RelicPickup
+                    | PropKind::CursedAltarProp => 0.0,
+                };
+                if nudge_strength <= 0.0 {
+                    continue;
+                }
+                let contact_d = PLAYER_RADIUS + prop.radius + 0.06;
+                let diff = new_pos - prop.pos;
+                let dist_sq = diff.length_squared();
+                if dist_sq < contact_d * contact_d && dist_sq > 1e-8 {
+                    let n = diff / dist_sq.sqrt();
+                    let vn = push_vel.dot(n);
+                    if vn < 0.0 {
+                        let push_speed = (-vn).min(6.5);
+                        prop.vel += (-n) * push_speed * (nudge_strength * dt);
+                        let on_ice = self.map.overlay(
+                            prop.pos.x.floor() as i32,
+                            prop.pos.y.floor() as i32,
+                        ) == TileOverlayKind::Ice;
+                        if prop.kind != PropKind::StoneBoulder || on_ice {
+                            prop.last_shover = Some(pid);
+                        }
+                    }
+                }
+            }
+        }
+
+        (new_pos, new_vel)
+    }
+
     pub(super) fn is_prop_corner_wedged(&self, pos: Vec2, radius: f32) -> bool {
         // A wizard (diameter 2 * PLAYER_RADIUS = 0.72) cannot fit behind a prop closer than
         // radius + 2 * PLAYER_RADIUS + margin to a solid wall on two orthogonal sides.
@@ -225,23 +324,9 @@ impl World {
     }
 
     pub(super) fn collides_solid_tile(&self, pos: Vec2, radius: f32, avoid_pits: bool) -> bool {
-        let min_x = (pos.x - radius).floor() as i32;
-        let max_x = (pos.x + radius).floor() as i32;
-        let min_y = (pos.y - radius).floor() as i32;
-        let max_y = (pos.y + radius).floor() as i32;
-        for ty in min_y..=max_y {
-            for tx in min_x..=max_x {
-                let tile = self.map.tile(tx, ty);
-                if tile.is_solid() || (avoid_pits && tile == TileKind::Pit) {
-                    return true;
-                }
-            }
-        }
-        false
+        movement::collides_solid_tile(pos.x, pos.y, radius, avoid_pits, &self.map)
     }
-
 }
-
 
 #[inline]
 pub(super) fn rotate_vec2(v: Vec2, radians: f32) -> Vec2 {
@@ -251,22 +336,13 @@ pub(super) fn rotate_vec2(v: Vec2, radians: f32) -> Vec2 {
 
 #[inline]
 pub(super) fn is_solid_prop(kind: PropKind) -> bool {
-    matches!(
-        kind,
-        PropKind::StoneBoulder
-            | PropKind::OilCask
-            | PropKind::GlassPrism
-            | PropKind::ShieldMonolith
-            | PropKind::IceWall
-            | PropKind::Torch
-            | PropKind::CursedAltarProp
-    )
+    movement::is_solid_prop(kind)
 }
 
 /// Framerate-independent exponential lerp factor equivalent to continuous rate `rate`.
 #[inline]
 pub(super) fn exp_lerp_factor(rate: f32, dt: f32) -> f32 {
-    (1.0 - (-rate * dt).exp()).clamp(0.0, 1.0)
+    movement::exp_lerp_factor(rate, dt)
 }
 
 /// Minimum squared distance from point `p` to closed line segment `a..=b`.

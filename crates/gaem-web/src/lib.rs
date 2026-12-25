@@ -1,19 +1,19 @@
 use std::collections::VecDeque;
 
-use gaem_audio::AudioEngine;
+use gaem_audio::{event_to_sfx, spatial_pan, AudioEngine, BgmMode};
+use gaem_proto::movement::{
+    collides_solid_tile, is_solid_prop, move_circle_against_tiles_and_props,
+    resolve_circle_against_props, step_player_motion, PlayerMotionParams, PlayerMotionState,
+    PLAYER_RADIUS,
+};
 use gaem_proto::{
-    ChannelKind, Element, EnemyKind, EntityId, GamePhase, PlayerId, PropKind, PropSnapshot,
-    RelicKind, RobeColor, RoomKind, ServerMsg, TileKind, TileMapSnapshot, TileOverlayKind,
-    WorldSnapshot,
+    ChannelKind, Element, EnemyKind, EntityId, GamePhase, PlayerId, PropKind, RelicKind, RobeColor,
+    RoomKind, ServerMsg, TileKind, TileMapSnapshot, WorldSnapshot, PROTOCOL_VERSION,
 };
 use gaem_render::{ActiveBackend, Renderer};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-const PLAYER_MOVE_SPEED: f32 = 5.4;
-const PLAYER_RADIUS: f32 = 0.36;
-const PLAYER_ACCEL_GROUND: f32 = 18.0;
-const PLAYER_ACCEL_ICE: f32 = 4.2;
 const SERVER_TICK_SECS: f32 = 0.05;
 const INTERP_DELAY_SECS: f32 = 0.085;
 const MAX_EXTRAP_SECS: f32 = 0.06;
@@ -195,10 +195,14 @@ pub struct GaemWebClient {
     audio: AudioEngine,
     sample_rate: f32,
     muted: bool,
+    sfx_enabled: bool,
     bgm_enabled: bool,
-    last_in_combat: bool,
-    last_is_boss: bool,
-    last_channel: Option<ChannelKind>,
+    fallback_audio_active: bool,
+    reload_needed: bool,
+    pending_audio_cmds: Vec<i32>,
+    last_bgm_cmd: Option<(u32, u32)>,
+    last_beam_cmd: Option<(bool, u32, i32)>,
+    solid_prop_circles: Vec<(f32, f32, f32)>,
     cached_tiles: Vec<TileKind>,
     latest_snap: Option<WorldSnapshot>,
     local_player_id: Option<PlayerId>,
@@ -250,10 +254,14 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> GaemWebClient {
         audio,
         sample_rate: sr,
         muted: false,
+        sfx_enabled: true,
         bgm_enabled: true,
-        last_in_combat: false,
-        last_is_boss: false,
-        last_channel: None,
+        fallback_audio_active: false,
+        reload_needed: false,
+        pending_audio_cmds: Vec::with_capacity(64),
+        last_bgm_cmd: None,
+        last_beam_cmd: None,
+        solid_prop_circles: Vec::with_capacity(32),
         cached_tiles: Vec::new(),
         latest_snap: None,
         local_player_id: None,
@@ -424,12 +432,22 @@ impl GaemWebClient {
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        self.audio.set_muted(muted);
+        self.sfx_enabled = !muted;
+        self.audio.set_sfx_enabled(self.sfx_enabled);
+        self.audio.set_muted(!self.bgm_enabled && !self.sfx_enabled);
+    }
+
+    pub fn set_sfx_enabled(&mut self, enabled: bool) {
+        self.sfx_enabled = enabled;
+        self.muted = !enabled;
+        self.audio.set_sfx_enabled(enabled);
+        self.audio.set_muted(!self.bgm_enabled && !self.sfx_enabled);
     }
 
     pub fn set_bgm_enabled(&mut self, enabled: bool) {
         self.bgm_enabled = enabled;
         self.audio.set_bgm_enabled(enabled);
+        self.audio.set_muted(!self.bgm_enabled && !self.sfx_enabled);
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
@@ -438,12 +456,21 @@ impl GaemWebClient {
             return;
         }
         self.sample_rate = sr;
-        self.audio = AudioEngine::new(sr);
-        self.audio.set_muted(self.muted);
-        self.audio.set_bgm_enabled(self.bgm_enabled);
-        self.audio
-            .set_in_combat(self.last_in_combat, self.last_is_boss);
-        self.audio.set_channel_sound(self.last_channel);
+        self.audio.set_sample_rate(sr);
+    }
+
+    /// Returns true when the server's `Welcome.protocol_version` differs from this
+    /// WASM client's `PROTOCOL_VERSION`, prompting `web/main.js` to reload cleanly.
+    pub fn needs_reload(&self) -> bool {
+        self.reload_needed
+    }
+
+    /// Drain queued stride-5 audio commands (`[kind, a, b, c, d, ...]`) for transfer
+    /// to the dedicated-thread stereo `AudioWorkletProcessor`.
+    pub fn drain_audio_commands(&mut self) -> js_sys::Int32Array {
+        let arr = js_sys::Int32Array::from(self.pending_audio_cmds.as_slice());
+        self.pending_audio_cmds.clear();
+        arr
     }
 
     /// Feed a serialized `ServerMsg` JSON frame from the WebSocket.
@@ -455,10 +482,14 @@ impl GaemWebClient {
 
         match msg {
             ServerMsg::Welcome {
+                protocol_version,
                 player_id,
                 account,
                 friendly_fire,
             } => {
+                if protocol_version != 0 && protocol_version != PROTOCOL_VERSION {
+                    self.reload_needed = true;
+                }
                 self.local_player_id = Some(player_id);
                 self.pred_initialized = false;
                 self.pred_vx = 0.0;
@@ -469,8 +500,11 @@ impl GaemWebClient {
                 self.server_beams_raw.clear();
                 self.beam_aim_active = false;
                 self.last_hud_digest = None;
+                self.last_bgm_cmd = None;
+                self.last_beam_cmd = None;
                 let out = serde_json::json!({
                     "kind": "welcome",
+                    "protocol_version": protocol_version,
                     "player_id": player_id,
                     "account": account,
                     "friendly_fire": friendly_fire,
@@ -505,35 +539,77 @@ impl GaemWebClient {
             None => return String::new(),
         };
 
-        // 1. Audio state & events (play local beam or nearest audible teammate beam within 14 tiles)
+        // 1. Event-driven stereo audio command queue (stride-5 Int32 tuples for AudioWorklet)
         let (lx, ly, local_channeling) = self
             .local_player_id
             .and_then(|pid| snap.players.iter().find(|p| p.id == pid))
             .map(|p| (p.x, p.y, p.channeling))
             .unwrap_or((0.0, 0.0, None));
 
-        let channeling = local_channeling.or_else(|| {
-            const MAX_AUDIBLE_DIST_SQ: f32 = 14.0 * 14.0;
-            snap.players
-                .iter()
-                .filter(|p| p.alive && p.channeling.is_some())
-                .filter_map(|p| {
-                    let dx = p.x - lx;
-                    let dy = p.y - ly;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 <= MAX_AUDIBLE_DIST_SQ {
-                        Some((d2, p.channeling))
-                    } else {
-                        None
-                    }
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .and_then(|(_, ch)| ch)
-        });
+        // 1a. SFX events -> kind 1: [1, sfx_id, gain_milli, pan_milli, pitch_milli]
+        for ev in &snap.events {
+            if let Some((sfx_id, gain, pan, pitch)) = event_to_sfx(ev, lx) {
+                self.pending_audio_cmds.extend_from_slice(&[
+                    1,
+                    sfx_id as i32,
+                    (gain * 1000.0).round() as i32,
+                    (pan * 1000.0).round() as i32,
+                    (pitch * 1000.0).round() as i32,
+                ]);
+            }
+        }
 
-        self.audio.process_events(&snap.events, lx, ly);
-        self.last_channel = channeling;
-        self.audio.set_channel_sound(channeling);
+        // 1b. Continuous channeled beam -> kind 3: [3, active, beam_kind, pan_milli, 0]
+        let beam_source: Option<(ChannelKind, f32)> = local_channeling
+            .map(|ch| (ch, 0.0_f32))
+            .or_else(|| {
+                const MAX_AUDIBLE_DIST_SQ: f32 = 14.0 * 14.0;
+                snap.players
+                    .iter()
+                    .filter(|p| p.alive && p.channeling.is_some())
+                    .filter_map(|p| {
+                        let dx = p.x - lx;
+                        let dy = p.y - ly;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= MAX_AUDIBLE_DIST_SQ {
+                            Some((d2, p.channeling?, spatial_pan(p.x, lx)))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, ch, pan)| (ch, pan))
+            });
+
+        let (beam_active, beam_kind_id, beam_pan_milli) = match beam_source {
+            Some((ch, pan)) => {
+                let kind_id = match ch {
+                    ChannelKind::ShockBeam => 0u32,
+                    ChannelKind::CryoBeam => 1u32,
+                    ChannelKind::Flamethrower => 2u32,
+                };
+                (true, kind_id, (pan * 1000.0).round() as i32)
+            }
+            None => (false, 0u32, 0i32),
+        };
+        let beam_changed = match self.last_beam_cmd {
+            Some((prev_active, prev_kind, prev_pan)) => {
+                prev_active != beam_active
+                    || (beam_active
+                        && (prev_kind != beam_kind_id || (prev_pan - beam_pan_milli).abs() >= 35))
+            }
+            None => beam_active,
+        };
+        if beam_changed {
+            self.last_beam_cmd = Some((beam_active, beam_kind_id, beam_pan_milli));
+            self.pending_audio_cmds.extend_from_slice(&[
+                3,
+                if beam_active { 1 } else { 0 },
+                beam_kind_id as i32,
+                beam_pan_milli,
+                0,
+            ]);
+        }
 
         // Preserve unmodified server beam endpoints for 60/120fps local beam rotation prediction.
         self.server_beams_raw.clear();
@@ -556,9 +632,52 @@ impl GaemWebClient {
             && active_room
                 .map(|r| matches!(r.kind, RoomKind::Combat | RoomKind::BossSanctum) && !r.cleared)
                 .unwrap_or(false);
-        self.last_in_combat = in_combat;
-        self.last_is_boss = is_boss;
-        self.audio.set_in_combat(in_combat, is_boss);
+
+        // 1c. BGM mode & enemy intensity -> kind 2: [2, mode, intensity, 0, 0]
+        let bgm_mode_id: u32 = if is_boss {
+            2
+        } else if in_combat {
+            1
+        } else {
+            0
+        };
+        let active_enemies: u32 = if in_combat || is_boss {
+            snap.enemies
+                .iter()
+                .filter(|e| {
+                    e.hp > 0.0
+                        && !matches!(e.kind, EnemyKind::TrainingDummy | EnemyKind::FriendlySkull)
+                        && ((e.x - lx).powi(2) + (e.y - ly).powi(2)) <= 18.0 * 18.0
+                })
+                .count()
+                .min(255) as u32
+        } else {
+            0
+        };
+        if self.last_bgm_cmd != Some((bgm_mode_id, active_enemies)) {
+            self.last_bgm_cmd = Some((bgm_mode_id, active_enemies));
+            self.pending_audio_cmds.extend_from_slice(&[
+                2,
+                bgm_mode_id as i32,
+                active_enemies as i32,
+                0,
+                0,
+            ]);
+        }
+
+        // Keep fallback ScriptProcessor AudioEngine synced only when fallback is actually active.
+        if self.fallback_audio_active {
+            self.audio.process_events(&snap.events, lx, ly);
+            self.audio
+                .set_beam_audio(beam_active, beam_kind_id, (beam_pan_milli as f32) * 0.001);
+            let mode = match bgm_mode_id {
+                1 => BgmMode::Combat,
+                2 => BgmMode::Boss,
+                _ => BgmMode::CryptCalm,
+            };
+            self.audio.set_bgm_mode(mode);
+            self.audio.set_bgm_intensity(active_enemies as u8);
+        }
 
         // 2. Push authoritative entity pose frame stamped by server tick time
         //    (immune to mobile cellular packet arrival bursts).
@@ -832,26 +951,21 @@ impl GaemWebClient {
             );
         }
 
-        // 2. Advance local player continuously using exact `gaem-sim` movement physics + gentle correction
+        // 2. Advance local player continuously using shared `gaem_proto::movement` + gentle correction
         if let Some(pid) = self.local_player_id {
             if let Some(p) = snap.players.iter_mut().find(|p| p.id == pid) {
                 if self.pred_initialized {
-                    let tx = self.pred_x.floor() as i32;
-                    let ty = self.pred_y.floor() as i32;
-                    let ov = overlay_at(&snap.map, tx, ty);
-                    let on_ice = ov == TileOverlayKind::Ice;
-                    let on_oil = ov == TileOverlayKind::Oil;
-                    let has_skates = p.relics.contains(&RelicKind::FrostSkates);
+                    self.solid_prop_circles.clear();
+                    self.solid_prop_circles.extend(
+                        snap.props
+                            .iter()
+                            .filter(|pr| pr.active && is_solid_prop(pr.kind))
+                            .map(|pr| (pr.x, pr.y, pr.radius)),
+                    );
 
-                    let mut mx = self.local_move_x;
-                    let mut my = self.local_move_y;
-                    let m_len_sq = mx * mx + my * my;
-                    let move_mag = m_len_sq.sqrt();
-                    if move_mag > 1.0 {
-                        let inv = move_mag.recip();
-                        mx *= inv;
-                        my *= inv;
-                    }
+                    let move_mag = (self.local_move_x * self.local_move_x
+                        + self.local_move_y * self.local_move_y)
+                        .sqrt();
 
                     if move_mag > 0.05 {
                         self.stopped_time = 0.0;
@@ -860,80 +974,32 @@ impl GaemWebClient {
                     }
 
                     let can_walk = p.alive && p.self_frozen <= 0.0;
-                    if can_walk {
-                        let mut max_speed = PLAYER_MOVE_SPEED;
-                        if p.channeling.is_some() {
-                            max_speed *= 0.55;
-                        }
-                        if p.status_frozen > 0.0 {
-                            max_speed *= 0.45;
-                        }
-                        if on_oil {
-                            max_speed *= 0.82;
-                        }
-                        if on_ice && has_skates {
-                            max_speed *= 1.35;
-                        }
-                        let accel = if on_ice {
-                            PLAYER_ACCEL_ICE
-                        } else {
-                            PLAYER_ACCEL_GROUND
+                    if p.alive {
+                        let motion_params = PlayerMotionParams {
+                            move_x: self.local_move_x,
+                            move_y: self.local_move_y,
+                            channeling: p.channeling.is_some(),
+                            status_frozen: p.status_frozen > 0.0,
+                            self_frozen: p.self_frozen > 0.0,
+                            has_frost_skates: p.relics.contains(&RelicKind::FrostSkates),
+                            speed_boost: false,
                         };
-                        let k = 1.0 - (-accel * clamped_dt).exp();
-                        self.pred_vx += (mx * max_speed - self.pred_vx) * k;
-                        self.pred_vy += (my * max_speed - self.pred_vy) * k;
-
-                        (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
-                            move_circle_against_tiles(
-                                self.pred_x,
-                                self.pred_y,
-                                self.pred_vx,
-                                self.pred_vy,
-                                clamped_dt,
-                                &snap.map,
-                            );
-                        (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
-                            resolve_solid_props_and_tiles(
-                                self.pred_x,
-                                self.pred_y,
-                                self.pred_vx,
-                                self.pred_vy,
-                                &snap.props,
-                                &snap.map,
-                            );
-                    } else if p.alive && p.self_frozen > 0.0 {
-                        // Self-freeze bowling: glide smoothly along server velocity between ticks.
-                        let damping = if on_ice {
-                            if has_skates { 0.10 } else { 0.15 }
-                        } else {
-                            1.5
-                        };
-                        let half_decay = (-0.5 * damping * clamped_dt).exp();
-                        self.pred_vx *= half_decay;
-                        self.pred_vy *= half_decay;
-                        let nudge = if on_ice { 2.5 } else { 1.4 };
-                        self.pred_vx += mx * nudge * clamped_dt;
-                        self.pred_vy += my * nudge * clamped_dt;
-                        (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
-                            move_circle_against_tiles(
-                                self.pred_x,
-                                self.pred_y,
-                                self.pred_vx,
-                                self.pred_vy,
-                                clamped_dt,
-                                &snap.map,
-                            );
-                        (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
-                            resolve_solid_props_and_tiles(
-                                self.pred_x,
-                                self.pred_y,
-                                self.pred_vx,
-                                self.pred_vy,
-                                &snap.props,
-                                &snap.map,
-                            );
-                        self.pred_vx *= half_decay;
-                        self.pred_vy *= half_decay;
+                        let next_st = step_player_motion(
+                            PlayerMotionState {
+                                x: self.pred_x,
+                                y: self.pred_y,
+                                vx: self.pred_vx,
+                                vy: self.pred_vy,
+                            },
+                            &motion_params,
+                            clamped_dt,
+                            &snap.map,
+                            &self.solid_prop_circles,
+                        );
+                        self.pred_x = next_st.x;
+                        self.pred_y = next_st.y;
+                        self.pred_vx = next_st.vx;
+                        self.pred_vy = next_st.vy;
                     } else {
                         self.pred_vx = 0.0;
                         self.pred_vy = 0.0;
@@ -941,21 +1007,17 @@ impl GaemWebClient {
 
                     // Estimate current authoritative server position accounting for RTT + 75ms server tick pipeline.
                     let lead = (self.rtt_est + 0.075 + self.server_snapshot_age).clamp(0.075, 0.32);
-                    let (auth_x, auth_y, _, _) = move_circle_against_tiles(
+                    let (auth_x, auth_y, _, _) = move_circle_against_tiles_and_props(
                         self.target_server_x,
                         self.target_server_y,
                         self.target_server_vx,
                         self.target_server_vy,
+                        PLAYER_RADIUS,
                         lead,
+                        true,
+                        p.self_frozen > 0.0,
                         &snap.map,
-                    );
-                    let (auth_x, auth_y, _, _) = resolve_solid_props_and_tiles(
-                        auth_x,
-                        auth_y,
-                        self.target_server_vx,
-                        self.target_server_vy,
-                        &snap.props,
-                        &snap.map,
+                        &self.solid_prop_circles,
                     );
 
                     let ex = auth_x - self.pred_x;
@@ -984,7 +1046,7 @@ impl GaemWebClient {
                             let pull = 1.0 - (-8.0 * clamped_dt).exp();
                             let cand_x = self.pred_x + raw_ex * pull;
                             let cand_y = self.pred_y + raw_ey * pull;
-                            if !collides_solid_or_pit(cand_x, cand_y, PLAYER_RADIUS, &snap.map) {
+                            if !collides_solid_tile(cand_x, cand_y, PLAYER_RADIUS, true, &snap.map) {
                                 self.pred_x = cand_x;
                                 self.pred_y = cand_y;
                             }
@@ -997,7 +1059,7 @@ impl GaemWebClient {
                         let inv = 1.0 / dist;
                         let cand_x = self.pred_x + ex * inv * step;
                         let cand_y = self.pred_y + ey * inv * step;
-                        if !collides_solid_or_pit(cand_x, cand_y, PLAYER_RADIUS, &snap.map) {
+                        if !collides_solid_tile(cand_x, cand_y, PLAYER_RADIUS, true, &snap.map) {
                             self.pred_x = cand_x;
                             self.pred_y = cand_y;
                         }
@@ -1006,13 +1068,16 @@ impl GaemWebClient {
                     // Final solid-prop + tile clamp ensures reconciliation never pulls inside a boulder/torch.
                     if p.alive {
                         (self.pred_x, self.pred_y, self.pred_vx, self.pred_vy) =
-                            resolve_solid_props_and_tiles(
+                            resolve_circle_against_props(
                                 self.pred_x,
                                 self.pred_y,
                                 self.pred_vx,
                                 self.pred_vy,
-                                &snap.props,
+                                PLAYER_RADIUS,
+                                true,
+                                p.self_frozen > 0.0,
                                 &snap.map,
+                                &self.solid_prop_circles,
                             );
                     }
 
@@ -1168,9 +1233,30 @@ impl GaemWebClient {
             .update_and_render(snap, self.local_player_id, clamped_dt);
     }
 
-    /// Fill an output mono f32 buffer with synthesized 8-bit chiptune PCM samples.
+    /// Fallback mono PCM render path when `AudioWorklet` is unavailable.
     pub fn render_audio(&mut self, out: &mut [f32]) {
+        if !self.fallback_audio_active {
+            self.fallback_audio_active = true;
+            if let Some((mode_id, intensity)) = self.last_bgm_cmd {
+                let mode = match mode_id {
+                    1 => BgmMode::Combat,
+                    2 => BgmMode::Boss,
+                    _ => BgmMode::CryptCalm,
+                };
+                self.audio.set_bgm_mode(mode);
+                self.audio.set_bgm_intensity(intensity as u8);
+            }
+            if let Some((active, kind, pan_milli)) = self.last_beam_cmd {
+                self.audio
+                    .set_beam_audio(active, kind, (pan_milli as f32) * 0.001);
+            }
+        }
         self.audio.render_samples(out);
+    }
+
+    /// Alias matching `web/main.js` fallback audio call (`client.render_audio_samples`).
+    pub fn render_audio_samples(&mut self, out: &mut [f32]) {
+        self.render_audio(out);
     }
 }
 
@@ -1329,92 +1415,13 @@ fn lerp_angle(a: f32, b: f32, alpha: f32) -> f32 {
     a + diff * alpha
 }
 
-fn overlay_at(map: &TileMapSnapshot, tx: i32, ty: i32) -> TileOverlayKind {
-    let w = map.width as i32;
-    let h = map.height as i32;
-    if tx < 0 || ty < 0 || tx >= w || ty >= h {
-        return TileOverlayKind::None;
-    }
-    map.overlays
-        .get((ty * w + tx) as usize)
-        .copied()
-        .unwrap_or(TileOverlayKind::None)
-}
-
-/// Circle-vs-tile collision with flush wall clamping matching `gaem-sim`
-/// (`PLAYER_RADIUS = 0.36`, avoiding solid tiles & pits).
-fn move_circle_against_tiles(
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    dt: f32,
-    map: &TileMapSnapshot,
-) -> (f32, f32, f32, f32) {
-    if dt <= 0.0 || (vx.abs() < 1e-5 && vy.abs() < 1e-5) {
-        return (x, y, vx, vy);
-    }
-    let disp = (vx * vx + vy * vy).sqrt() * dt;
-    let steps = ((disp / (PLAYER_RADIUS * 0.45)).ceil() as usize).clamp(1, 8);
-    let sub_dt = dt / steps as f32;
-    let mut cx = x;
-    let mut cy = y;
-    let mut cvx = vx;
-    let mut cvy = vy;
-
-    for _ in 0..steps {
-        if cvx.abs() > 1e-5 {
-            let nx = cx + cvx * sub_dt;
-            if !collides_solid_or_pit(nx, cy, PLAYER_RADIUS, map) {
-                cx = nx;
-            } else {
-                if cvx > 0.0 {
-                    let wall_x = (nx + PLAYER_RADIUS).floor();
-                    let clamped = wall_x - PLAYER_RADIUS - 1e-3;
-                    if clamped > cx && !collides_solid_or_pit(clamped, cy, PLAYER_RADIUS, map) {
-                        cx = clamped;
-                    }
-                } else {
-                    let wall_x = (nx - PLAYER_RADIUS).floor() + 1.0;
-                    let clamped = wall_x + PLAYER_RADIUS + 1e-3;
-                    if clamped < cx && !collides_solid_or_pit(clamped, cy, PLAYER_RADIUS, map) {
-                        cx = clamped;
-                    }
-                }
-                cvx = 0.0;
-            }
-        }
-        if cvy.abs() > 1e-5 {
-            let ny = cy + cvy * sub_dt;
-            if !collides_solid_or_pit(cx, ny, PLAYER_RADIUS, map) {
-                cy = ny;
-            } else {
-                if cvy > 0.0 {
-                    let wall_y = (ny + PLAYER_RADIUS).floor();
-                    let clamped = wall_y - PLAYER_RADIUS - 1e-3;
-                    if clamped > cy && !collides_solid_or_pit(cx, clamped, PLAYER_RADIUS, map) {
-                        cy = clamped;
-                    }
-                } else {
-                    let wall_y = (ny - PLAYER_RADIUS).floor() + 1.0;
-                    let clamped = wall_y + PLAYER_RADIUS + 1e-3;
-                    if clamped < cy && !collides_solid_or_pit(cx, clamped, PLAYER_RADIUS, map) {
-                        cy = clamped;
-                    }
-                }
-                cvy = 0.0;
-            }
-        }
-    }
-    (cx, cy, cvx, cvy)
-}
-
 fn is_beam_blocking_prop(kind: PropKind) -> bool {
     matches!(
         kind,
         PropKind::StoneBoulder
             | PropKind::GlassPrism
             | PropKind::ShieldMonolith
+            | PropKind::TeslaTurret
             | PropKind::IceWall
     )
 }
@@ -1530,109 +1537,10 @@ fn ray_circle_hit_dist(
     }
 }
 
-fn is_solid_prop(kind: PropKind) -> bool {
-    matches!(
-        kind,
-        PropKind::StoneBoulder
-            | PropKind::OilCask
-            | PropKind::GlassPrism
-            | PropKind::ShieldMonolith
-            | PropKind::IceWall
-            | PropKind::Torch
-            | PropKind::CursedAltarProp
-    )
-}
-
-/// Circle-vs-solid-prop pushout followed by tile-collision safety check so
-/// predicted movement never clips through boulders/props or gets squeezed into walls.
-fn resolve_solid_props_and_tiles(
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    props: &[PropSnapshot],
-    map: &TileMapSnapshot,
-) -> (f32, f32, f32, f32) {
-    let mut cx = x;
-    let mut cy = y;
-    let mut cvx = vx;
-    let mut cvy = vy;
-
-    for _ in 0..2 {
-        let mut any_hit = false;
-        for prop in props {
-            if !prop.active || !is_solid_prop(prop.kind) {
-                continue;
-            }
-            let min_dist = PLAYER_RADIUS + prop.radius;
-            let dx = cx - prop.x;
-            let dy = cy - prop.y;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq < min_dist * min_dist {
-                any_hit = true;
-                let (nx, ny) = if dist_sq > 1e-8 {
-                    let inv = dist_sq.sqrt().recip();
-                    (dx * inv, dy * inv)
-                } else {
-                    (1.0, 0.0)
-                };
-                let target_x = prop.x + nx * min_dist;
-                let target_y = prop.y + ny * min_dist;
-                if !collides_solid_or_pit(target_x, target_y, PLAYER_RADIUS, map) {
-                    cx = target_x;
-                    cy = target_y;
-                } else {
-                    if !collides_solid_or_pit(target_x, cy, PLAYER_RADIUS, map) {
-                        cx = target_x;
-                    }
-                    if !collides_solid_or_pit(cx, target_y, PLAYER_RADIUS, map) {
-                        cy = target_y;
-                    }
-                }
-                let vn = cvx * nx + cvy * ny;
-                if vn < 0.0 {
-                    cvx -= nx * vn;
-                    cvy -= ny * vn;
-                }
-            }
-        }
-        if !any_hit {
-            break;
-        }
-    }
-
-    (cx, cy, cvx, cvy)
-}
-
-fn collides_solid_or_pit(x: f32, y: f32, radius: f32, map: &TileMapSnapshot) -> bool {
-    let w = map.width as i32;
-    let h = map.height as i32;
-    if w <= 0 || h <= 0 || map.tiles.len() < (w * h) as usize {
-        return false;
-    }
-    let min_x = (x - radius).floor() as i32;
-    let max_x = (x + radius).floor() as i32;
-    let min_y = (y - radius).floor() as i32;
-    let max_y = (y + radius).floor() as i32;
-
-    for ty in min_y..=max_y {
-        for tx in min_x..=max_x {
-            let tile = if tx < 0 || ty < 0 || tx >= w || ty >= h {
-                TileKind::Void
-            } else {
-                map.tiles[(ty * w + tx) as usize]
-            };
-            if tile.is_solid() || tile == TileKind::Pit {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gaem_proto::TileOverlayKind;
 
     #[test]
     fn ortho_screen_to_world_dir_cardinals() {
@@ -1669,28 +1577,22 @@ mod tests {
             rooms: vec![],
             active_room_id: 0,
         };
-        let props = vec![PropSnapshot {
-            id: 1,
-            kind: PropKind::StoneBoulder,
-            x: 4.0,
-            y: 4.0,
-            vx: 0.0,
-            vy: 0.0,
-            radius: 0.52,
-            hp: 100.0,
-            max_hp: 100.0,
-            heat: 0.0,
-            charge: 0.0,
-            angle: 0.0,
-            active: true,
-            owner: None,
-            relic_kind: None,
-        }];
-        let (rx, ry, rvx, _) = resolve_solid_props_and_tiles(3.6, 4.0, 5.4, 0.0, &props, &map);
+        let props = [(4.0_f32, 4.0_f32, 0.52_f32)];
+        let (rx, ry, rvx, _) = resolve_circle_against_props(
+            3.6,
+            4.0,
+            5.4,
+            0.0,
+            PLAYER_RADIUS,
+            true,
+            false,
+            &map,
+            &props,
+        );
         let dist = ((rx - 4.0).powi(2) + (ry - 4.0).powi(2)).sqrt();
         assert!(dist >= PLAYER_RADIUS + 0.52 - 1e-4);
         assert!(rvx <= 1e-4);
-        assert!(!collides_solid_or_pit(rx, ry, PLAYER_RADIUS, &map));
+        assert!(!collides_solid_tile(rx, ry, PLAYER_RADIUS, true, &map));
     }
 
     #[test]

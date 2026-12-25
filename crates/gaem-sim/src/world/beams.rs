@@ -6,7 +6,9 @@ use glam::Vec2;
 
 use crate::dungeon::PuzzleTriggerKind;
 
+use super::combat::{AoeBurstSpec, DamageSpec};
 use super::physics::segment_intersection;
+use super::tables::SINGULARITY_IMPLOSION_DAMAGE;
 use super::{ActiveBeam, DamageKind, Singularity, World, PLAYER_RADIUS};
 
 impl World {
@@ -194,7 +196,7 @@ impl World {
                             domes_to_convert.push(i);
                         }
                     }
-                    PropKind::ShieldMonolith if prop.heat > 0.5 => {
+                    PropKind::MagmaMine => {
                         mines_to_detonate.push(i);
                     }
                     PropKind::GlassPrism => {
@@ -209,7 +211,14 @@ impl World {
                             casks_to_explode.push(i);
                         }
                     }
-                    _ => {}
+                    PropKind::StoneBoulder
+                    | PropKind::ShieldMonolith
+                    | PropKind::TeslaTurret
+                    | PropKind::MoltenBell
+                    | PropKind::IceWall
+                    | PropKind::Torch
+                    | PropKind::RelicPickup
+                    | PropKind::CursedAltarProp => {}
                 }
             }
         }
@@ -243,14 +252,16 @@ impl World {
             self.enemies[eidx].status_burn = 3.0;
             self.damage_enemy(
                 eidx,
-                dps * dt,
-                DamageKind::Fire,
-                origin,
-                Some(pid),
-                false,
-                false,
-                false,
-                true,
+                DamageSpec {
+                    amount: dps * dt,
+                    kind: DamageKind::Fire,
+                    source_pos: origin,
+                    attacker: Some(pid),
+                    ignores_armor: false,
+                    breaks_boss_ward: false,
+                    heavy: false,
+                    is_dot: true,
+                },
             );
         }
 
@@ -358,15 +369,26 @@ impl World {
                             stopped = true;
                             break;
                         }
-                        PropKind::ShieldMonolith => {
-                            if prop.heat > 0.5 && kind == ChannelKind::ShockBeam {
+                        PropKind::MagmaMine => {
+                            if kind == ChannelKind::ShockBeam {
                                 hit_magma_mine = Some(i);
                             }
                             end = pt;
                             stopped = true;
                             break;
                         }
-                        _ => {}
+                        PropKind::ShieldMonolith | PropKind::TeslaTurret => {
+                            end = pt;
+                            stopped = true;
+                            break;
+                        }
+                        PropKind::OilCask
+                        | PropKind::BonePile
+                        | PropKind::ShieldDome
+                        | PropKind::MoltenBell
+                        | PropKind::Torch
+                        | PropKind::RelicPickup
+                        | PropKind::CursedAltarProp => {}
                     }
                 }
             }
@@ -452,14 +474,16 @@ impl World {
             }
             self.damage_enemy(
                 eidx,
-                dps * dt,
-                dkind,
-                origin,
-                owner,
-                false,
-                break_ward,
-                false,
-                true,
+                DamageSpec {
+                    amount: dps * dt,
+                    kind: dkind,
+                    source_pos: origin,
+                    attacker: owner,
+                    ignores_armor: false,
+                    breaks_boss_ward: break_ward,
+                    heavy: false,
+                    is_dot: true,
+                },
             );
 
             // Forked secondary chain-lightning arcs for ZZ/ZZZ (power >= 2) or Wet targets!
@@ -583,14 +607,16 @@ impl World {
             ));
             self.damage_enemy(
                 target_idx,
-                dmg,
-                DamageKind::Shock,
-                origin,
-                owner,
-                false,
-                false,
-                false,
-                is_dot,
+                DamageSpec {
+                    amount: dmg,
+                    kind: DamageKind::Shock,
+                    source_pos: origin,
+                    attacker: owner,
+                    ignores_armor: false,
+                    breaks_boss_ward: false,
+                    heavy: false,
+                    is_dot,
+                },
             );
         }
     }
@@ -627,14 +653,16 @@ impl World {
             for eidx in damaged {
                 self.damage_enemy(
                     eidx,
-                    18.0 * dt,
-                    DamageKind::Arcane,
-                    spos,
-                    owner,
-                    true,
-                    false,
-                    false,
-                    true,
+                    DamageSpec {
+                        amount: 18.0 * dt,
+                        kind: DamageKind::Arcane,
+                        source_pos: spos,
+                        attacker: owner,
+                        ignores_armor: true,
+                        breaks_boss_ward: false,
+                        heavy: false,
+                        is_dot: true,
+                    },
                 );
             }
 
@@ -677,7 +705,16 @@ impl World {
         self.singularities.retain(|s| s.ttl > 0.0);
 
         for (pos, rad, owner) in erupted {
-            self.apply_aoe_burst(pos, rad, 68.0, DamageKind::Shock, owner, 9.5, true);
+            self.apply_aoe_burst(AoeBurstSpec {
+                center: pos,
+                radius: rad,
+                damage: SINGULARITY_IMPLOSION_DAMAGE,
+                kind: DamageKind::Shock,
+                owner,
+                knockback: 9.5,
+                ignores_armor: true,
+                breaks_boss_ward: true,
+            });
             self.break_cracked_walls_in_radius(pos, rad);
             self.pending_events.push(SimEvent::Explosion {
                 x: pos.x,

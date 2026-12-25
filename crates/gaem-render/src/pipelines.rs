@@ -230,9 +230,11 @@ pub enum CharModel {
     WizardBoot = 15,
     WizardStaff = 16,
     MobLeg = 17,
+    MagmaMine = 18,
+    TeslaTurret = 19,
 }
 
-pub const CHAR_MODEL_COUNT: usize = 18;
+pub const CHAR_MODEL_COUNT: usize = 20;
 
 pub struct CharMeshBatch {
     pub mesh: GpuMesh,
