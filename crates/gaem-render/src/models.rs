@@ -1264,6 +1264,140 @@ pub fn build_tesla_turret_mesh() -> CpuMesh {
     m
 }
 
+/// Sculpted low-poly 3D Outdoor Tree (`CharModel::OutdoorTree`):
+/// gnarled flared bark trunk + 3 layered tiered canopies in neutral light-foliage tones
+/// so per-instance `tint` paints lush moonlit emerald-pine (`HighlandRuins`) OR warm
+/// golden-amber/crimson foliage (`AutumnSanctuary`) cleanly!
+pub fn build_outdoor_tree_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(280, 420);
+    let bark_lo = [0.24, 0.16, 0.12, 0.0];
+    let bark_hi = [0.42, 0.28, 0.20, 0.0];
+    let leaf_lo = [0.58, 0.64, 0.58, 0.0];
+    let leaf_mid = [0.84, 0.88, 0.84, 0.0];
+    let leaf_hi = [1.0, 1.0, 0.98, 0.0];
+
+    // Flared root base & gnarled trunk (`Y = 0.0..0.95`)
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.0,
+        0.95,
+        0.22,
+        0.22,
+        0.13,
+        0.13,
+        6,
+        bark_lo,
+        bark_hi,
+        true,
+        true,
+        0.08,
+    );
+    // 3 sculpted tiered low-poly evergreen / highland canopy tiers (`Y = 0.72..2.52`)
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        0.72,
+        1.48,
+        0.74,
+        0.74,
+        0.18,
+        0.18,
+        7,
+        leaf_lo,
+        leaf_mid,
+        true,
+        true,
+        0.10,
+    );
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        1.26,
+        2.02,
+        0.58,
+        0.58,
+        0.12,
+        0.12,
+        7,
+        leaf_lo,
+        leaf_hi,
+        true,
+        true,
+        0.10,
+    );
+    push_frustum(
+        &mut m,
+        0.0,
+        0.0,
+        1.82,
+        2.54,
+        0.38,
+        0.38,
+        0.03,
+        0.03,
+        6,
+        leaf_mid,
+        leaf_hi,
+        true,
+        true,
+        0.08,
+    );
+    m
+}
+
+/// Sculpted low-poly 3D Carved Stone Lantern Post (`CharModel::StoneLantern`):
+/// mossy/sandstone stepped plinth, slender carved stone pillar, glowing warm lantern core,
+/// and overhanging pitched pagoda stone cap (replaces dark crypt iron braziers outdoors!).
+pub fn build_stone_lantern_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(260, 390);
+    let stone_lo = [0.46, 0.48, 0.50, 0.0];
+    let stone_hi = [0.84, 0.86, 0.86, 0.0];
+    let lantern_lo = [1.0, 0.64, 0.20, 0.94];
+    let lantern_hi = [1.0, 0.94, 0.58, 0.98];
+
+    // Stepped stone pedestal base (`Y = 0.0..0.18`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 0.18, 0.30, 0.30, 0.22, 0.22, 4, stone_lo, stone_hi, true, true, 0.06);
+    // Slender carved stone post (`Y = 0.16..0.68`)
+    push_frustum(&mut m, 0.0, 0.0, 0.16, 0.68, 0.12, 0.12, 0.10, 0.10, 6, stone_lo, stone_hi, false, true, 0.04);
+    // Flared lantern gallery sill (`Y = 0.66..0.76`)
+    push_frustum(&mut m, 0.0, 0.0, 0.66, 0.76, 0.16, 0.16, 0.24, 0.24, 4, stone_lo, stone_hi, true, true, 0.05);
+    // Glowing warm lantern glass firebox (`Y = 0.76..1.04`, high emissive -> HDR Kawase bloom!)
+    push_frustum(&mut m, 0.0, 0.0, 0.76, 1.04, 0.16, 0.16, 0.16, 0.16, 4, lantern_lo, lantern_hi, false, true, 0.0);
+    // 4 delicate stone corner muntins framing the glowing glass
+    for i in 0..4 {
+        let ang = (i as f32 / 4.0) * TAU + std::f32::consts::FRAC_PI_4;
+        let cx = ang.cos() * 0.19;
+        let cz = ang.sin() * 0.19;
+        push_limb(&mut m, Vec3::new(cx, 0.75, cz), Vec3::new(cx, 1.06, cz), 0.028, 0.028, 4, stone_lo, stone_hi, false);
+    }
+    // Overhanging pitched pagoda stone roof + finial (`Y = 1.04..1.34`)
+    push_frustum(&mut m, 0.0, 0.0, 1.04, 1.24, 0.34, 0.34, 0.09, 0.09, 4, stone_lo, stone_hi, true, true, 0.08);
+    push_ellipsoid(&mut m, Vec3::new(0.0, 1.29, 0.0), Vec3::new(0.07, 0.07, 0.07), 6, 4, stone_hi, stone_lo);
+    m
+}
+
+/// Sculpted low-poly 3D Weathered Standing Stone / Ruin Monolith (`CharModel::StandingStone`):
+/// ancient tapered highland/sanctuary stone slab with a faint luminous rune seam & companion boulder.
+pub fn build_standing_stone_mesh() -> CpuMesh {
+    let mut m = CpuMesh::with_capacity(200, 300);
+    let stone_lo = [0.42, 0.46, 0.48, 0.0];
+    let stone_hi = [0.84, 0.88, 0.88, 0.0];
+    let rune_glow = [0.58, 0.96, 1.0, 0.78];
+
+    // Main tapered weathered monolith (`Y = 0.0..1.72`)
+    push_frustum(&mut m, 0.0, 0.0, 0.0, 1.48, 0.34, 0.24, 0.22, 0.15, 6, stone_lo, stone_hi, true, true, 0.10);
+    push_frustum(&mut m, 0.0, 0.0, 1.46, 1.78, 0.22, 0.15, 0.05, 0.04, 6, stone_hi, stone_hi, false, true, 0.08);
+    // Faint glowing ancient carved rune inlay on +Z face
+    push_angled_box(&mut m, Vec3::new(0.0, 0.92, 0.19), Vec3::new(0.045, 0.28, 0.025), Vec3::new(-0.08, 0.0, 0.0), rune_glow, rune_glow);
+    // Leaning weathered companion rock at base
+    push_frustum(&mut m, 0.34, 0.10, 0.0, 0.56, 0.20, 0.18, 0.11, 0.10, 5, stone_lo, stone_hi, true, true, 0.08);
+    m
+}
+
 /// Validate that a `CpuMesh` is non-empty, triangle-aligned, has valid index bounds,
 /// unit-length normals, and outward CCW winding (`CullMode::Back`-safe!).
 #[cfg(test)]

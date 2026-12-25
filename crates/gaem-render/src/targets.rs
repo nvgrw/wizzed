@@ -4,34 +4,45 @@
 use crate::pipelines::{KawaseUniform, PostUniform};
 use wgpu::util::DeviceExt;
 
-const TARGET_VIRTUAL_PIXELS: f32 = 96_000.0;
+const TARGET_VIRTUAL_PIXELS: f32 = 115_000.0;
+const MAX_SHARP_HDR_PIXELS: f32 = 2_400_000.0;
 
-/// Fixed pixel-budget (`~96,000` virtual pixels) aspect-matched virtual HUD resolution!
-/// Preserves crisp square pixels on BOTH iPhone portrait (~`212x456`) and desktop landscape (~`412x232`).
+/// Integer-divisor virtual HUD resolution (`virt = swap / k`, targeting ~96k–140k virtual pixels)
+/// so crisp 2D pixel text, icons, and the corner minimap scale by an exact uniform integer factor!
 pub fn compute_virtual_size(width: u32, height: u32) -> (u32, u32) {
-    let aspect = (width.max(1) as f32) / (height.max(1) as f32);
-    let raw_w = (TARGET_VIRTUAL_PIXELS * aspect).sqrt();
-    let raw_h = (TARGET_VIRTUAL_PIXELS / aspect).sqrt();
-    let vw = (((raw_w / 4.0).round() as u32) * 4).clamp(160, 640);
-    let vh = (((raw_h / 4.0).round() as u32) * 4).clamp(160, 640);
+    let sw = width.max(1);
+    let sh = height.max(1);
+    let area = (sw as f32) * (sh as f32);
+    let k = ((area / TARGET_VIRTUAL_PIXELS).sqrt().round() as u32).max(1);
+    let vw = (sw / k).max(160).min(640);
+    let vh = (sh / k).max(120).min(640);
     (vw, vh)
 }
 
-/// Crisp native-resolution 3D HDR target size:
-/// renders 1:1 with the physical swapchain (`780×1688` iPhone portrait, `1688×780` iPhone landscape,
-/// `1280×720` / `1920×1080` desktop) so pixel-art tiles and 3D cel silhouettes stay Retina razor-sharp,
-/// capping proportionally only when the long edge exceeds `2048px` (e.g., 4K/5K desktop monitors).
+/// Crisp native-resolution `SHARP` 3D HDR target size using a 2,400,000-pixel area budget:
+/// `1920×1080` (`2.07M`) and `1320×1818` (`2.40M`) render exact 1:1 native swapchain,
+/// while 4K/5K monitors scale both axes proportionally with zero harsh single-axis clipping.
 pub fn compute_hdr_size(swap_w: u32, swap_h: u32) -> (u32, u32) {
+    compute_hdr_size_for_mode(swap_w, swap_h, false)
+}
+
+/// Mode-aware 3D HDR target size:
+/// - `pixel_mode == false` (`SHARP`): 1:1 native swapchain up to 2.4M pixel-area budget.
+/// - `pixel_mode == true` (`PIXEL`): exact integer `swap / 2` for razor-sharp integer pixel-3D!
+pub fn compute_hdr_size_for_mode(swap_w: u32, swap_h: u32, pixel_mode: bool) -> (u32, u32) {
     let sw = swap_w.max(1);
     let sh = swap_h.max(1);
-    let max_edge = sw.max(sh);
-    if max_edge <= 2048 {
+    if pixel_mode {
+        return ((sw / 2).max(1), (sh / 2).max(1));
+    }
+    let area = (sw as f32) * (sh as f32);
+    if area <= MAX_SHARP_HDR_PIXELS {
         return (sw, sh);
     }
-    let scale = 2048.0 / max_edge as f32;
-    let even = |v: f32| -> u32 { (((v / 2.0).round() as u32) * 2).max(2) };
-    let hdr_w = even(sw as f32 * scale).min(sw).max(1);
-    let hdr_h = even(sh as f32 * scale).min(sh).max(1);
+    let scale = (MAX_SHARP_HDR_PIXELS / area).sqrt();
+    let even_floor = |v: f32| -> u32 { (((v / 2.0).floor() as u32) * 2).max(2) };
+    let hdr_w = even_floor(sw as f32 * scale).min(sw).max(1);
+    let hdr_h = even_floor(sh as f32 * scale).min(sh).max(1);
     (hdr_w, hdr_h)
 }
 
@@ -177,6 +188,7 @@ pub fn create_render_targets(
     device: &wgpu::Device,
     swap_w: u32,
     swap_h: u32,
+    pixel_mode: bool,
     hdr_format: wgpu::TextureFormat,
     hdr_scale: f32,
     inv_hdr_scale: f32,
@@ -191,7 +203,7 @@ pub fn create_render_targets(
     let sw = swap_w.max(1);
     let sh = swap_h.max(1);
     let (virt_w, virt_h) = compute_virtual_size(sw, sh);
-    let (hdr_w, hdr_h) = compute_hdr_size(sw, sh);
+    let (hdr_w, hdr_h) = compute_hdr_size_for_mode(sw, sh, pixel_mode);
     let (rw, rh) = compute_post_base_size(hdr_w, hdr_h);
 
     let make_depth = |label: &str, w: u32, h: u32| {
@@ -321,16 +333,22 @@ pub fn create_render_targets(
 
     let hdr_single_bg = make_single_bg("gaem-hdr-single-bg", &hdr_view);
 
+    // Scale bloom extract & DOF tap strides by actual `hdr_size / post_size` downsample ratio
+    // so high-DPR 2x/3x Retina buffers never alias or sparkle during bright-pass extraction!
+    let ratio_x = (hdr_w as f32 / rw as f32).max(1.0);
+    let ratio_y = (hdr_h as f32 / rh as f32).max(1.0);
+    let extract_stride = (0.5 * ratio_x.max(ratio_y)).max(0.5);
     let extract_uni = PostUniform {
         texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
-        params: [1.15, 0.25, 1.0, 0.0],
+        params: [1.15, 0.25, extract_stride, 0.0],
     };
     let (extract_uni_buf, extract_uni_bg) =
         make_uni_bg("gaem-bloom-extract-uni", bytemuck::bytes_of(&extract_uni));
 
+    let dof_stride = (0.60 * ratio_x.max(ratio_y)).max(1.0);
     let dof_uni = PostUniform {
-        texel_hdr: [1.0 / rw as f32, 1.0 / rh as f32, hdr_scale, inv_hdr_scale],
-        params: [0.0, 0.0, 1.15, 0.0],
+        texel_hdr: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32, hdr_scale, inv_hdr_scale],
+        params: [0.0, 0.0, dof_stride, 0.0],
     };
     let (dof_uni_buf, dof_uni_bg) =
         make_uni_bg("gaem-dof-blur-uni", bytemuck::bytes_of(&dof_uni));

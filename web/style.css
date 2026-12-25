@@ -44,10 +44,14 @@ html, body {
   width: 100vw;
   height: 100dvh;
   display: block;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
+  image-rendering: auto;
   cursor: crosshair;
   touch-action: none;
+}
+
+#gaem-canvas.pixel-mode {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
 }
 
 .hidden { display: none !important; }

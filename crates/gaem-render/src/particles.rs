@@ -5,8 +5,8 @@
 //! real 3D gravity (`-Y`) and crisp floor bounce at `Y = 0.04`!
 
 use gaem_proto::{
-    CastMode, ChannelKind, Element, EnemyKind, ProjectileKind, PropKind, SimEvent, TileOverlayKind,
-    WorldSnapshot,
+    BiomeKind, CastMode, ChannelKind, Element, EnemyKind, ProjectileKind, PropKind, SimEvent,
+    TileOverlayKind, WorldSnapshot,
 };
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
@@ -1422,35 +1422,134 @@ impl ParticleSystem {
             }
         }
 
-        // Subtle atmospheric Midnight Crypt dust motes floating in lit air (strictly capped!)
-        if self.particles.len() < 420 && self.rng.f32() < 0.22 {
-            let warm = self.rng.f32() < 0.45;
-            self.spawn_with(|rng| Particle {
-                pos: Vec3::new(
-                    focus_xz.x + rng.range(-9.0, 9.0),
-                    rng.range(0.35, 2.15),
-                    focus_xz.y + rng.range(-8.0, 8.0),
-                ),
-                vel: Vec3::new(
-                    rng.range(-0.22, 0.22),
-                    rng.range(0.06, 0.24),
-                    rng.range(-0.22, 0.22),
-                ),
-                drag: 0.35,
-                gravity_y: 0.05,
-                size: rng.range(0.055, 0.085),
-                color: if warm {
-                    [1.0, 0.84, 0.48]
-                } else {
-                    [0.72, 0.68, 1.0]
-                },
-                end_color: [0.35, 0.30, 0.58],
-                age: 0.0,
-                lifetime: rng.range(1.6, 2.8),
-                shape: ParticleShape::Pixel,
-                emissive: true,
-                bounce: false,
-            });
+        // Biome-specific atmospheric ambient particles (fireflies, autumn leaves, volcanic cinders, or crypt motes)
+        if self.particles.len() < 440 {
+            match snap.map.biome {
+                BiomeKind::HighlandRuins => {
+                    // Drifting soft glowing emerald-gold highland fireflies!
+                    if self.rng.f32() < 0.42 {
+                        let gold = self.rng.f32() < 0.55;
+                        self.spawn_with(|rng| Particle {
+                            pos: Vec3::new(
+                                focus_xz.x + rng.range(-10.0, 10.0),
+                                rng.range(0.35, 2.25),
+                                focus_xz.y + rng.range(-9.0, 9.0),
+                            ),
+                            vel: Vec3::new(
+                                rng.range(-0.38, 0.38),
+                                rng.range(0.08, 0.32),
+                                rng.range(-0.38, 0.38),
+                            ),
+                            drag: 0.45,
+                            gravity_y: 0.04,
+                            size: rng.range(0.075, 0.12),
+                            color: if gold {
+                                [0.88, 1.0, 0.42]
+                            } else {
+                                [0.42, 1.0, 0.72]
+                            },
+                            end_color: [0.24, 0.85, 0.56],
+                            age: 0.0,
+                            lifetime: rng.range(1.6, 3.0),
+                            shape: ParticleShape::Spark,
+                            emissive: true,
+                            bounce: false,
+                        });
+                    }
+                }
+                BiomeKind::AutumnSanctuary => {
+                    // Fluttering warm amber, honey & crimson autumn leaves drifting across the sunlit courtyard!
+                    if self.rng.f32() < 0.48 {
+                        let pick = self.rng.next_u32() % 3;
+                        let col = match pick {
+                            0 => [1.0, 0.56, 0.16],
+                            1 => [0.96, 0.28, 0.16],
+                            _ => [1.0, 0.80, 0.24],
+                        };
+                        self.spawn_with(|rng| Particle {
+                            pos: Vec3::new(
+                                focus_xz.x + rng.range(-11.0, 9.0),
+                                rng.range(1.6, 3.2),
+                                focus_xz.y + rng.range(-9.0, 9.0),
+                            ),
+                            vel: Vec3::new(
+                                rng.range(0.55, 1.35),
+                                rng.range(-0.45, -0.15),
+                                rng.range(-0.40, 0.55),
+                            ),
+                            drag: 0.28,
+                            gravity_y: -0.22,
+                            size: rng.range(0.09, 0.14),
+                            color: col,
+                            end_color: [0.68, 0.22, 0.12],
+                            age: 0.0,
+                            lifetime: rng.range(2.0, 3.6),
+                            shape: ParticleShape::Pixel,
+                            emissive: false,
+                            bounce: true,
+                        });
+                    }
+                }
+                BiomeKind::ObsidianCitadel => {
+                    // Rising glowing volcanic cinder embers
+                    if self.rng.f32() < 0.34 {
+                        self.spawn_with(|rng| Particle {
+                            pos: Vec3::new(
+                                focus_xz.x + rng.range(-10.0, 10.0),
+                                rng.range(0.15, 1.4),
+                                focus_xz.y + rng.range(-9.0, 9.0),
+                            ),
+                            vel: Vec3::new(
+                                rng.range(-0.35, 0.35),
+                                rng.range(0.35, 0.95),
+                                rng.range(-0.35, 0.35),
+                            ),
+                            drag: 0.55,
+                            gravity_y: 0.18,
+                            size: rng.range(0.06, 0.10),
+                            color: [1.0, 0.48, 0.14],
+                            end_color: [0.65, 0.12, 0.14],
+                            age: 0.0,
+                            lifetime: rng.range(1.2, 2.4),
+                            shape: ParticleShape::Spark,
+                            emissive: true,
+                            bounce: false,
+                        });
+                    }
+                }
+                BiomeKind::MidnightCrypt => {
+                    // Subtle atmospheric Midnight Crypt dust motes floating in lit air
+                    if self.rng.f32() < 0.22 {
+                        let warm = self.rng.f32() < 0.45;
+                        self.spawn_with(|rng| Particle {
+                            pos: Vec3::new(
+                                focus_xz.x + rng.range(-9.0, 9.0),
+                                rng.range(0.35, 2.15),
+                                focus_xz.y + rng.range(-8.0, 8.0),
+                            ),
+                            vel: Vec3::new(
+                                rng.range(-0.22, 0.22),
+                                rng.range(0.06, 0.24),
+                                rng.range(-0.22, 0.22),
+                            ),
+                            drag: 0.35,
+                            gravity_y: 0.05,
+                            size: rng.range(0.055, 0.085),
+                            color: if warm {
+                                [1.0, 0.84, 0.48]
+                            } else {
+                                [0.72, 0.68, 1.0]
+                            },
+                            end_color: [0.35, 0.30, 0.58],
+                            age: 0.0,
+                            lifetime: rng.range(1.6, 2.8),
+                            shape: ParticleShape::Pixel,
+                            emissive: true,
+                            bounce: false,
+                        });
+                    }
+                }
+            }
         }
     }
 }

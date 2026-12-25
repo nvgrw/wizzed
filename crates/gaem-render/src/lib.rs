@@ -26,7 +26,7 @@ pub mod shaders;
 pub mod targets;
 
 pub use camera::screen_vec_to_world_dir;
-pub use targets::{compute_hdr_size, compute_virtual_size};
+pub use targets::{compute_hdr_size, compute_hdr_size_for_mode, compute_virtual_size};
 
 use atlas::ATLAS_SIZE;
 use camera::CameraState;
@@ -66,6 +66,7 @@ pub struct Renderer {
     hdr_scale: f32,
     inv_hdr_scale: f32,
     dof_enabled: bool,
+    pixel_mode: bool,
     minimized: bool,
 
     quad_vb: wgpu::Buffer,
@@ -460,6 +461,7 @@ impl Renderer {
             &device,
             w,
             h,
+            false,
             hdr_format,
             hdr_scale,
             inv_hdr_scale,
@@ -517,6 +519,9 @@ impl Renderer {
             CharMeshBatch::new(&device, "gaem-char-mob-leg", &models::build_mob_leg_mesh(), 96),
             CharMeshBatch::new(&device, "gaem-char-magma-mine", &models::build_magma_mine_mesh(), 24),
             CharMeshBatch::new(&device, "gaem-char-tesla-turret", &models::build_tesla_turret_mesh(), 16),
+            CharMeshBatch::new(&device, "gaem-char-outdoor-tree", &models::build_outdoor_tree_mesh(), 64),
+            CharMeshBatch::new(&device, "gaem-char-stone-lantern", &models::build_stone_lantern_mesh(), 48),
+            CharMeshBatch::new(&device, "gaem-char-standing-stone", &models::build_standing_stone_mesh(), 32),
         ];
 
         let dungeon_vb = DynamicBuffer::new(
@@ -557,6 +562,7 @@ impl Renderer {
             hdr_scale,
             inv_hdr_scale,
             dof_enabled: true,
+            pixel_mode: false,
             minimized: false,
             quad_vb,
             quad_ib,
@@ -634,6 +640,32 @@ impl Renderer {
         self.dof_enabled = enabled;
     }
 
+    /// Toggle integer-clean `PIXEL` mode (`true`: HDR at exact integer `swap / 2` with sub-pixel
+    /// snapped camera & crisp center-aligned upscale) vs `SHARP` native HD mode (`false`, default:
+    /// 1:1 swapchain up to 2.4M pixel-area budget, skipping `fwidth` completely).
+    pub fn set_pixel_mode(&mut self, enabled: bool) {
+        if self.pixel_mode == enabled {
+            return;
+        }
+        self.pixel_mode = enabled;
+        self.targets = create_render_targets(
+            &self.device,
+            self.config.width,
+            self.config.height,
+            self.pixel_mode,
+            self.hdr_format,
+            self.hdr_scale,
+            self.inv_hdr_scale,
+            &self.atlas_view,
+            &self.nearest_sampler,
+            &self.linear_sampler,
+            &self.pipelines.uniform_bgl,
+            &self.pipelines.single_tex_bgl,
+            &self.pipelines.dual_tex_bgl,
+            &self.pipelines.composite_tex_bgl,
+        );
+    }
+
     /// Set platform safe-area insets `(top, right, bottom, left)` in physical swapchain pixels
     /// so top-right minimap and top-center Boss HUD stay clear of iOS status bar / Dynamic Island.
     pub fn set_safe_insets(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
@@ -666,6 +698,7 @@ impl Renderer {
                 &self.device,
                 width,
                 height,
+                self.pixel_mode,
                 self.hdr_format,
                 self.hdr_scale,
                 self.inv_hdr_scale,
@@ -1415,6 +1448,46 @@ mod tests {
             find_struct_span(&world_mod, &world_lay, "Scene3DUniform"),
             std::mem::size_of::<Scene3DUniform>()
         );
+        // Assert exact reflected WGSL member byte offsets on `Scene3DUniform`!
+        let find_member_offset = |module: &naga::Module, struct_name: &str, field: &str| -> usize {
+            let (_, ty) = module
+                .types
+                .iter()
+                .find(|(_, t)| t.name.as_deref() == Some(struct_name))
+                .unwrap_or_else(|| panic!("WGSL struct `{struct_name}` not found"));
+            let naga::TypeInner::Struct { ref members, .. } = ty.inner else {
+                panic!("`{struct_name}` is not a struct");
+            };
+            members
+                .iter()
+                .find(|m| m.name.as_deref() == Some(field))
+                .unwrap_or_else(|| panic!("field `{field}` not found on `{struct_name}`"))
+                .offset as usize
+        };
+        assert_eq!(
+            find_member_offset(&world_mod, "Scene3DUniform", "sun_dir_strength"),
+            std::mem::offset_of!(Scene3DUniform, sun_dir_strength)
+        );
+        assert_eq!(
+            find_member_offset(&world_mod, "Scene3DUniform", "sun_color_mist"),
+            std::mem::offset_of!(Scene3DUniform, sun_color_mist)
+        );
+        assert_eq!(
+            find_member_offset(&world_mod, "Scene3DUniform", "mist_color_params"),
+            std::mem::offset_of!(Scene3DUniform, mist_color_params)
+        );
+        assert_eq!(
+            find_member_offset(&world_mod, "Scene3DUniform", "map_inv_size"),
+            std::mem::offset_of!(Scene3DUniform, map_inv_size)
+        );
+        assert_eq!(
+            find_member_offset(&world_mod, "Scene3DUniform", "lights"),
+            std::mem::offset_of!(Scene3DUniform, lights)
+        );
+        assert_eq!(
+            find_member_offset(&world_mod, "Scene3DUniform", "occluders"),
+            std::mem::offset_of!(Scene3DUniform, occluders)
+        );
 
         let (bloom_mod, bloom_lay) = parse_with_layout(&shaders::bloom_extract_wgsl());
         assert_eq!(
@@ -1523,12 +1596,13 @@ mod tests {
             (virt_aspect - target_aspect).abs() < 0.02,
             "portrait aspect mismatch: {pw}x{ph} ({virt_aspect}) vs {target_aspect}"
         );
-        assert_eq!(pw % 4, 0);
-        assert_eq!(ph % 4, 0);
+        assert_eq!(390 / pw, 844 / ph);
 
         let (dw, dh) = compute_virtual_size(1920, 1080);
         let d_aspect = dw as f32 / dh as f32;
-        assert!((d_aspect - (16.0 / 9.0)).abs() < 0.03);
+        assert!((d_aspect - (16.0 / 9.0)).abs() < 0.02);
+        assert_eq!(1920 % dw, 0);
+        assert_eq!(1080 % dh, 0);
     }
 
     #[test]
@@ -1602,7 +1676,7 @@ mod tests {
         let (pw, ph) = compute_virtual_size(780, 1688);
         let (top_hud, right_hud) =
             safe_top_right_hud([118.0, 0.0, 68.0, 0.0], 780, 1688, pw as f32, ph as f32);
-        assert!(top_hud > 28.0 && top_hud < 36.0, "unexpected top_hud={top_hud}");
+        assert!(top_hud > 28.0 && top_hud < 42.0, "unexpected top_hud={top_hud}");
         assert!(right_hud.abs() < 1e-4);
     }
 
@@ -1610,12 +1684,16 @@ mod tests {
     fn hdr_resolution_and_light_cap_fade_behave_cleanly() {
         assert_eq!(compute_hdr_size(1280, 720), (1280, 720));
         assert_eq!(compute_hdr_size(1920, 1080), (1920, 1080));
+        assert_eq!(compute_hdr_size(1320, 1818), (1320, 1818)); // <= 2.4M pixel budget stays exact 1:1
         assert_eq!(compute_hdr_size(1688, 780), (1688, 780));
         assert_eq!(compute_hdr_size(780, 1688), (780, 1688));
         assert_eq!(compute_hdr_size(320, 200), (320, 200));
         let (uw, uh) = compute_hdr_size(3840, 2160);
-        assert_eq!(uw, 2048);
-        assert_eq!(uh, 1152);
+        assert!((uw as u64) * (uh as u64) <= 2_400_000);
+        assert!(uw >= 2000 && uh >= 1120);
+        // PIXEL mode renders exact integer swap / 2
+        assert_eq!(compute_hdr_size_for_mode(1280, 720, true), (640, 360));
+        assert_eq!(compute_hdr_size_for_mode(1320, 1818, true), (660, 909));
 
         assert_eq!(compute_light_cap_fade(-20.0, Some(-19.5)), 1.0);
         assert_eq!(compute_light_cap_fade(5.0, None), 1.0);
@@ -1664,6 +1742,9 @@ mod tests {
             ("mob_leg", models::build_mob_leg_mesh()),
             ("magma_mine", models::build_magma_mine_mesh()),
             ("tesla_turret", models::build_tesla_turret_mesh()),
+            ("outdoor_tree", models::build_outdoor_tree_mesh()),
+            ("stone_lantern", models::build_stone_lantern_mesh()),
+            ("standing_stone", models::build_standing_stone_mesh()),
         ];
         for (name, m) in char_meshes {
             models::assert_mesh_valid(name, &m);
@@ -2398,5 +2479,33 @@ mod tests {
         );
         assert!(uni.counts_flags[0] as usize >= 2); // dynamic lights for both telegraphs
         assert_eq!(uni.mist_color_params[3], 1.0); // FoW mist enabled while undiscovered rooms exist
+
+        // 5. Outdoor biomes emit sculpted StoneLanterns (for Torch) & OutdoorTrees on discovered perimeter walls
+        let mut outdoor = base_snap(BiomeKind::HighlandRuins);
+        outdoor.props.push(PropSnapshot {
+            id: 99,
+            kind: PropKind::Torch,
+            x: 5.0,
+            y: 5.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.35,
+            hp: 100.0,
+            max_hp: 100.0,
+            heat: 1.0,
+            charge: 0.0,
+            angle: 0.0,
+            active: true,
+            owner: None,
+            relic_kind: None,
+        });
+        fl.build_scene_3d(&outdoor, &particles, cam.cam_pos, cam.cam_fwd, Vec2::new(6.0, 6.0), 1.0, 0.016);
+        assert_eq!(fl.char_insts[CharModel::StoneLantern as usize].len(), 1);
+        assert!(fl.brazier_insts.is_empty());
+        assert!(!fl.char_insts[CharModel::OutdoorTree as usize].is_empty());
+
+        // Point-to-segment distance accurately ranks a long wall passing right next to focus!
+        let d_long_wall = crate::lighting::point_to_seg_dist(Vec2::new(10.0, 5.0), [0.0, 4.0, 40.0, 4.0]);
+        assert!((d_long_wall - 1.0).abs() < 1e-4);
     }
 }

@@ -13,8 +13,8 @@ use crate::pipelines::{
 };
 use crate::shaders::{FLAG_EMISSIVE, FLAG_FLAT_XZ, FLAG_SHADOW, FLAG_UNLIT};
 use gaem_proto::{
-    BeamSegment, ChannelKind, EnemyKind, EnemySnapshot, PlayerSnapshot, ProjectileKind, PropKind,
-    PropSnapshot, TileKind, TileOverlayKind, WizardHat, WorldSnapshot,
+    BeamSegment, BiomeKind, ChannelKind, EnemyKind, EnemySnapshot, PlayerSnapshot, ProjectileKind,
+    PropKind, PropSnapshot, TileKind, TileOverlayKind, WizardHat, WorldSnapshot,
 };
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ impl Default for FrameLists {
 impl FrameLists {
     pub fn new() -> Self {
         let char_caps: [usize; CHAR_MODEL_COUNT] = [
-            8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96, 24, 16,
+            8, 8, 8, 8, 8, 8, 8, 32, 24, 16, 16, 16, 4, 8, 16, 16, 8, 96, 24, 16, 64, 48, 32,
         ];
         let char_insts = std::array::from_fn(|i| Vec::with_capacity(char_caps[i]));
         Self {
@@ -287,9 +287,14 @@ impl FrameLists {
             }
         }
 
+        // 1b. Sculpted 3D Outdoor Scenery (trees & standing stones along discovered outdoor perimeter walls!)
+        if snap.map.biome.is_outdoor() {
+            self.emit_outdoor_scenery(snap, focus_xz, t);
+        }
+
         // 2. 3D Props & interactive relics/altars
         for prop in &snap.props {
-            self.push_prop_3d(prop, focus_xz, t, anim_fast);
+            self.push_prop_3d(prop, snap.map.biome, focus_xz, t, anim_fast);
         }
 
         // 3. True 3D Wizards + All 5 3D Hats + Articulated Boots/Staff + Self-Frozen 3D Ice Cubes
@@ -984,7 +989,136 @@ impl FrameLists {
         }
     }
 
-    fn push_prop_3d(&mut self, prop: &PropSnapshot, focus_xz: Vec2, t: f32, anim_fast: u32) {
+    /// Deterministically populate 3D `OutdoorTree`s and weathered `StandingStone`s along
+    /// perimeter walls of **discovered** rooms in outdoor biomes (`HighlandRuins`, `AutumnSanctuary`).
+    /// Strictly non-blocking (seated on solid perimeter wall parapets, never on walkable floor or near doors)
+    /// and strictly gated to discovered rooms so undiscovered zones never leak scenery!
+    fn emit_outdoor_scenery(&mut self, snap: &WorldSnapshot, focus_xz: Vec2, t: f32) {
+        let map_w = snap.map.width as i32;
+        let map_h = snap.map.height as i32;
+        if map_w <= 0 || map_h <= 0 || snap.map.tiles.len() != (map_w * map_h) as usize {
+            return;
+        }
+        let tile_at = |tx: i32, ty: i32| -> TileKind {
+            if tx < 0 || ty < 0 || tx >= map_w || ty >= map_h {
+                TileKind::Void
+            } else {
+                snap.map.tiles[(ty * map_w + tx) as usize]
+            }
+        };
+        let is_door_or_open = |k: TileKind| -> bool {
+            matches!(k, TileKind::DoorOpen | TileKind::PortcullisOpen | TileKind::PortcullisClosed)
+        };
+        let in_discovered_perimeter = |tx: i32, ty: i32| -> bool {
+            if snap.map.rooms.is_empty() {
+                return true;
+            }
+            snap.map.rooms.iter().any(|r| {
+                r.discovered
+                    && tx >= r.x as i32 - 1
+                    && tx <= (r.x + r.w) as i32
+                    && ty >= r.y as i32 - 1
+                    && ty <= (r.y + r.h) as i32
+            })
+        };
+
+        let cull_r = 18.0_f32;
+        let min_tx = ((focus_xz.x - cull_r).floor() as i32).max(0);
+        let max_tx = ((focus_xz.x + cull_r).ceil() as i32).min(map_w - 1);
+        let min_ty = ((focus_xz.y - cull_r).floor() as i32).max(0);
+        let max_ty = ((focus_xz.y + cull_r).ceil() as i32).min(map_h - 1);
+        let seed = snap.map.biome_seed;
+        let is_autumn = snap.map.biome == BiomeKind::AutumnSanctuary;
+
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                if tile_at(tx, ty) != TileKind::Wall {
+                    continue;
+                }
+                // Only place scenery on void-bordering outer perimeter walls (never interior walls or doorways)
+                let void_n = tile_at(tx, ty - 1) == TileKind::Void;
+                let void_s = tile_at(tx, ty + 1) == TileKind::Void;
+                let void_w = tile_at(tx - 1, ty) == TileKind::Void;
+                let void_e = tile_at(tx + 1, ty) == TileKind::Void;
+                if !(void_n || void_s || void_w || void_e) {
+                    continue;
+                }
+                if is_door_or_open(tile_at(tx - 1, ty))
+                    || is_door_or_open(tile_at(tx + 1, ty))
+                    || is_door_or_open(tile_at(tx, ty - 1))
+                    || is_door_or_open(tile_at(tx, ty + 1))
+                {
+                    continue;
+                }
+                if !in_discovered_perimeter(tx, ty) {
+                    continue;
+                }
+                // Avoid south front walls blocking camera view of the courtyard floor
+                if void_s && !void_n && !void_w && !void_e && tile_at(tx, ty - 1) == TileKind::Floor {
+                    continue;
+                }
+
+                let h = ((tx.wrapping_mul(374_761_393)
+                    ^ ty.wrapping_mul(668_265_263)
+                    ^ (seed as i32).wrapping_mul(1_274_126_177)) as u32)
+                    .wrapping_mul(2_246_822_519);
+                let bucket = (h >> 16) % 23;
+                let fx = tx as f32 + 0.5;
+                let fz = ty as f32 + 0.5;
+                let yaw = ((h & 0xFF) as f32 / 255.0) * std::f32::consts::TAU;
+
+                if bucket < 5 {
+                    // Sculpted 3D Outdoor Tree perched right behind/on the mossy ruined parapet!
+                    let ox = if void_w { -0.22 } else if void_e { 0.22 } else { 0.0 };
+                    let oz = if void_n { -0.22 } else if void_s { 0.22 } else { 0.0 };
+                    let s = 0.88 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.42;
+                    let sway = (t * 1.45 + fx * 0.7 + fz * 0.5).sin() * 0.028;
+                    let tint = if is_autumn {
+                        match (h >> 24) % 3 {
+                            0 => [1.0, 0.62, 0.20, 1.0],  // golden amber autumn canopy
+                            1 => [0.96, 0.34, 0.18, 1.0], // warm crimson maple
+                            _ => [1.0, 0.80, 0.28, 1.0],  // sunlit honey ochre
+                        }
+                    } else {
+                        match (h >> 24) % 3 {
+                            0 => [0.34, 0.84, 0.58, 1.0], // moonlit highland emerald pine
+                            1 => [0.28, 0.74, 0.66, 1.0], // cool spruce-teal evergreen
+                            _ => [0.44, 0.88, 0.54, 1.0], // mossy cedar green
+                        }
+                    };
+                    self.char_insts[CharModel::OutdoorTree as usize].push(PropInstance {
+                        pos_scale: [fx + ox, 0.36, fz + oz, s],
+                        rot_emissive: [sway, yaw, sway * 0.6, 0.0],
+                        tint,
+                        scale_xyz: [1.0, 1.05, 1.0, 0.0],
+                    });
+                } else if bucket == 11 {
+                    // Weathered ancient Standing Stone monolith accent on perimeter parapet
+                    let s = 0.82 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.30;
+                    let tint = if is_autumn {
+                        [1.06, 0.88, 0.68, 1.0]
+                    } else {
+                        [0.78, 0.94, 0.88, 1.0]
+                    };
+                    self.char_insts[CharModel::StandingStone as usize].push(PropInstance {
+                        pos_scale: [fx, 0.55, fz, s],
+                        rot_emissive: [0.0, yaw, 0.0, 0.0],
+                        tint,
+                        scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                    });
+                }
+            }
+        }
+    }
+
+    fn push_prop_3d(
+        &mut self,
+        prop: &PropSnapshot,
+        biome: BiomeKind,
+        focus_xz: Vec2,
+        t: f32,
+        anim_fast: u32,
+    ) {
         let cull = 18.0 + prop.radius;
         if (prop.x - focus_xz.x).abs() > cull || (prop.y - focus_xz.y).abs() > cull {
             return;
@@ -1162,47 +1296,77 @@ impl FrameLists {
                 });
             }
             PropKind::Torch => {
-                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.68, 0.58, 0.76));
-                self.brazier_insts.push(PropInstance {
-                    pos_scale: [prop.x, 0.0, prop.y, 1.0],
-                    rot_emissive: [0.0, 0.0, 0.0, 0.15],
-                    tint: [1.0, 1.0, 1.0, 1.0],
-                    scale_xyz: [1.0, 1.0, 1.0, 0.0],
-                });
-                let fsp = if (anim_fast ^ (prop.id & 1)) == 0 {
-                    SpriteId::OverlayFire0
-                } else {
-                    SpriteId::OverlayFire1
-                };
                 let flicker = torch_flicker(t, prop.id);
                 let pulse = 0.92 + 0.14 * flicker;
-                self.bb_blend.push(make_upright(
-                    prop.x,
-                    0.60,
-                    prop.y,
-                    0.50 * pulse,
-                    0.58 * pulse,
-                    fsp,
-                    [1.0, 0.88, 0.56, 0.96],
-                    true,
-                    true,
-                    0.08,
-                ));
-                self.glow_insts.push(make_glow_torch(
-                    prop.x,
-                    0.92,
-                    prop.y,
-                    2.15 * (0.94 + 0.08 * flicker),
-                    [1.0, 0.56, 0.16, 0.46 + 0.08 * flicker],
-                ));
-                self.glow_insts.push(make_glow_pool(
-                    prop.x,
-                    0.028,
-                    prop.y,
-                    3.6 * (0.95 + 0.06 * flicker),
-                    [1.0, 0.48, 0.14, 0.22 + 0.04 * flicker],
-                    0.0,
-                ));
+                self.bb_blend.push(make_shadow(prop.x, prop.y, 0.68, 0.58, 0.76));
+                if biome.is_outdoor() {
+                    // Outdoors: carved mossy/sandstone Stone Lantern post with warm glowing core!
+                    let st_tint = if biome == BiomeKind::AutumnSanctuary {
+                        [1.08, 0.90, 0.72, 1.0]
+                    } else {
+                        [0.82, 0.96, 0.88, 1.0]
+                    };
+                    self.char_insts[CharModel::StoneLantern as usize].push(PropInstance {
+                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                        rot_emissive: [0.0, (prop.id as f32) * 0.785, 0.0, 0.0],
+                        tint: st_tint,
+                        scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                    });
+                    self.glow_insts.push(make_glow_torch(
+                        prop.x,
+                        0.92,
+                        prop.y,
+                        2.25 * (0.94 + 0.08 * flicker),
+                        [1.0, 0.68, 0.24, 0.52 + 0.08 * flicker],
+                    ));
+                    self.glow_insts.push(make_glow_pool(
+                        prop.x,
+                        0.028,
+                        prop.y,
+                        3.8 * (0.95 + 0.06 * flicker),
+                        [1.0, 0.58, 0.18, 0.24 + 0.04 * flicker],
+                        0.0,
+                    ));
+                } else {
+                    self.brazier_insts.push(PropInstance {
+                        pos_scale: [prop.x, 0.0, prop.y, 1.0],
+                        rot_emissive: [0.0, 0.0, 0.0, 0.15],
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        scale_xyz: [1.0, 1.0, 1.0, 0.0],
+                    });
+                    let fsp = if (anim_fast ^ (prop.id & 1)) == 0 {
+                        SpriteId::OverlayFire0
+                    } else {
+                        SpriteId::OverlayFire1
+                    };
+                    self.bb_blend.push(make_upright(
+                        prop.x,
+                        0.60,
+                        prop.y,
+                        0.50 * pulse,
+                        0.58 * pulse,
+                        fsp,
+                        [1.0, 0.88, 0.56, 0.96],
+                        true,
+                        true,
+                        0.08,
+                    ));
+                    self.glow_insts.push(make_glow_torch(
+                        prop.x,
+                        0.92,
+                        prop.y,
+                        2.15 * (0.94 + 0.08 * flicker),
+                        [1.0, 0.56, 0.16, 0.46 + 0.08 * flicker],
+                    ));
+                    self.glow_insts.push(make_glow_pool(
+                        prop.x,
+                        0.028,
+                        prop.y,
+                        3.6 * (0.95 + 0.06 * flicker),
+                        [1.0, 0.48, 0.14, 0.22 + 0.04 * flicker],
+                        0.0,
+                    ));
+                }
             }
             PropKind::ShieldDome => {
                 let r = prop.radius.max(1.0);

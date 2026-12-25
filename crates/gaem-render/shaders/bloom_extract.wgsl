@@ -32,19 +32,23 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> FullOut {
     return out;
 }
 
-fn sample_kawase_5(uv: vec2<f32>, offset: vec2<f32>) -> vec3<f32> {
+fn sample_prefilter_9(uv: vec2<f32>, offset: vec2<f32>) -> vec3<f32> {
     let c0 = textureSample(t_src, s_lin, uv).rgb * 4.0;
-    let c1 = textureSample(t_src, s_lin, uv + vec2<f32>(-offset.x, -offset.y)).rgb;
-    let c2 = textureSample(t_src, s_lin, uv + vec2<f32>( offset.x, -offset.y)).rgb;
-    let c3 = textureSample(t_src, s_lin, uv + vec2<f32>(-offset.x,  offset.y)).rgb;
-    let c4 = textureSample(t_src, s_lin, uv + vec2<f32>( offset.x,  offset.y)).rgb;
-    return (c0 + c1 + c2 + c3 + c4) * 0.125;
+    let c1 = textureSample(t_src, s_lin, uv + vec2<f32>(-offset.x, -offset.y)).rgb * 2.0;
+    let c2 = textureSample(t_src, s_lin, uv + vec2<f32>( offset.x, -offset.y)).rgb * 2.0;
+    let c3 = textureSample(t_src, s_lin, uv + vec2<f32>(-offset.x,  offset.y)).rgb * 2.0;
+    let c4 = textureSample(t_src, s_lin, uv + vec2<f32>( offset.x,  offset.y)).rgb * 2.0;
+    let c5 = textureSample(t_src, s_lin, uv + vec2<f32>(-offset.x * 2.0, 0.0)).rgb;
+    let c6 = textureSample(t_src, s_lin, uv + vec2<f32>( offset.x * 2.0, 0.0)).rgb;
+    let c7 = textureSample(t_src, s_lin, uv + vec2<f32>(0.0, -offset.y * 2.0)).rgb;
+    let c8 = textureSample(t_src, s_lin, uv + vec2<f32>(0.0,  offset.y * 2.0)).rgb;
+    return (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8) / 16.0;
 }
 
 @fragment
 fn fs_extract(in: FullOut) -> @location(0) vec4<f32> {
     let hp = u_post.texel_hdr.xy * max(u_post.params.z, 0.5);
-    let hdr = sample_kawase_5(in.uv, hp) * u_post.texel_hdr.w;
+    let hdr = sample_prefilter_9(in.uv, hp) * u_post.texel_hdr.w;
 
     let threshold = u_post.params.x;
     let knee = max(u_post.params.y, 0.001);

@@ -151,10 +151,11 @@ let myPlayerId = null;
 let backendLabel = "";
 let toastHideTimer = null;
 
-// Performance / display preferences (auto-upgraded to Retina 2x + MAX ProMotion on WebGPU!)
+// Performance / display preferences (auto-upgraded to native Hi-DPI + MAX ProMotion on WebGPU!)
 let dprCap = 1;
 let fpsCap60 = true;
 let dofEnabled = true;
+let pixelMode = false;
 
 // Diff cache for HUD DOM updates (prevents Safari style/layout churn on 20Hz snapshots)
 const hudCache = {
@@ -1284,10 +1285,13 @@ function buildHubUI() {
   const dprBtn = document.getElementById("btn-dpr");
   const fpsBtn = document.getElementById("btn-fps");
   const dofBtn = document.getElementById("btn-dof");
+  const pixelBtn = document.getElementById("btn-pixel");
   const syncPerfButtons = () => {
     if (dprBtn) {
-      dprBtn.textContent = dprCap >= 2 ? "2× DPR" : "1× DPR";
-      dprBtn.classList.toggle("active", dprCap >= 2);
+      const nativeIntDpr = Math.min(Math.max(1, Math.round(window.devicePixelRatio || 1)), 3);
+      const activeDpr = pixelMode ? 1 : Math.min(nativeIntDpr, dprCap);
+      dprBtn.textContent = dprCap >= 2 && !pixelMode ? `${activeDpr}× DPR` : "1× DPR";
+      dprBtn.classList.toggle("active", dprCap >= 2 && !pixelMode);
     }
     if (fpsBtn) {
       fpsBtn.textContent = fpsCap60 ? "60 FPS" : "MAX FPS";
@@ -1297,13 +1301,17 @@ function buildHubUI() {
       dofBtn.textContent = dofEnabled ? "DOF ON" : "DOF OFF";
       dofBtn.classList.toggle("active", dofEnabled);
     }
+    if (pixelBtn) {
+      pixelBtn.textContent = pixelMode ? "PIXEL" : "SHARP";
+      pixelBtn.classList.add("active");
+    }
   };
   syncPerfButtons();
 
   if (dprBtn) {
     dprBtn.onclick = (e) => {
       e.currentTarget.blur();
-      dprCap = dprCap >= 2 ? 1 : 2;
+      dprCap = dprCap >= 2 ? 1 : 3;
       try {
         localStorage.setItem("gaem_dpr_cap", String(dprCap));
       } catch {}
@@ -1335,6 +1343,23 @@ function buildHubUI() {
       }
       syncPerfButtons();
       showToast(dofEnabled ? "Tilt-Shift DOF ON" : "Tilt-Shift DOF OFF", 2000);
+    };
+  }
+
+  if (pixelBtn) {
+    pixelBtn.onclick = (e) => {
+      e.currentTarget.blur();
+      pixelMode = !pixelMode;
+      try {
+        localStorage.setItem("gaem_pixel_mode", pixelMode ? "1" : "0");
+      } catch {}
+      if (client && typeof client.set_pixel_mode === "function") {
+        client.set_pixel_mode(pixelMode);
+      }
+      syncCanvasPixelModeClass();
+      syncPerfButtons();
+      applyResizeNow();
+      showToast(pixelMode ? "PIXEL Integer 3D Mode" : "SHARP Native HD Mode", 2000);
     };
   }
 
@@ -1878,11 +1903,18 @@ function formatErr(err) {
   return String(err);
 }
 
+function syncCanvasPixelModeClass() {
+  if (canvas) {
+    canvas.classList.toggle("pixel-mode", pixelMode);
+  }
+}
+
 function replaceCanvasElement() {
   const fresh = document.createElement("canvas");
   fresh.id = "gaem-canvas";
   fresh.width = Math.max(1, lastCanvasW || canvas.width || 1);
   fresh.height = Math.max(1, lastCanvasH || canvas.height || 1);
+  fresh.classList.toggle("pixel-mode", pixelMode);
   canvas.replaceWith(fresh);
   canvas = fresh;
   return fresh;
@@ -1931,18 +1963,21 @@ function initPerformanceDefaults() {
   const isWebGpu = backendLabel === "WebGPU";
   const coarse = isCoarsePointer();
 
-  // Default: Retina 2x + native ProMotion MAX on WebGPU (e.g. iPhone 18 Pro Max) & desktop;
+  // Default: Native integer Hi-DPI (up to 3x on iPhone Pro Max) + ProMotion MAX on WebGPU & desktop;
   // Battery-friendly 1x + 60Hz on coarse WebGL2 fallback. User overrides persist in localStorage.
-  dprCap = isWebGpu || !coarse ? 2 : 1;
+  dprCap = isWebGpu || !coarse ? 3 : 1;
   fpsCap60 = coarse && !isWebGpu;
   dofEnabled = true;
+  pixelMode = false;
 
   try {
     const savedDpr = localStorage.getItem("gaem_dpr_cap");
-    if (savedDpr === "1" || savedDpr === "2") dprCap = Number(savedDpr);
+    if (savedDpr === "1") dprCap = 1;
+    else if (savedDpr === "2" || savedDpr === "3") dprCap = 3;
     const savedFps = localStorage.getItem("gaem_fps_cap60");
     if (savedFps === "0" || savedFps === "1") fpsCap60 = savedFps === "1";
     dofEnabled = localStorage.getItem("gaem_dof") !== "0";
+    pixelMode = localStorage.getItem("gaem_pixel_mode") === "1";
   } catch {}
 }
 
@@ -1969,11 +2004,15 @@ function syncSafeInsets() {
 
 function applyResizeNow() {
   resizeRafId = null;
-  const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+  // PIXEL mode locks DPR=1 so 3x iPhones upscale an exact integer 3x over 2x HDR = crisp 6x pixel-3D.
+  // SHARP mode uses native integer DPR up to 3x (avoiding blurry 2-on-3 upscale on iPhone Pro Max).
+  const nativeIntDpr = Math.min(Math.max(1, Math.round(window.devicePixelRatio || 1)), 3);
+  const dpr = pixelMode ? 1 : dprCap >= 2 ? nativeIntDpr : 1;
   const vw = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 320;
   const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 240;
   const w = Math.max(1, Math.floor(vw * dpr));
   const h = Math.max(1, Math.floor(vh * dpr));
+  syncCanvasPixelModeClass();
   if (w !== lastCanvasW || h !== lastCanvasH || canvas.width !== w || canvas.height !== h) {
     lastCanvasW = w;
     lastCanvasH = h;
@@ -2056,11 +2095,15 @@ async function main() {
   const badgeEl = document.getElementById("backend-badge");
   badgeEl.textContent = backendLabel;
 
-  // Upgrade to Retina 2x DPR & native ProMotion refresh immediately when WebGPU is active
+  // Upgrade to native Hi-DPI & ProMotion refresh immediately when WebGPU is active
   initPerformanceDefaults();
   if (client && typeof client.set_dof_enabled === "function") {
     client.set_dof_enabled(dofEnabled);
   }
+  if (client && typeof client.set_pixel_mode === "function") {
+    client.set_pixel_mode(pixelMode);
+  }
+  syncCanvasPixelModeClass();
   applyResizeNow();
   syncSafeInsets();
 

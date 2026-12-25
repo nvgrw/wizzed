@@ -103,8 +103,10 @@ fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, s
     let light_count = u32(u_scene.counts_flags.x + 0.5);
     let occ_count = u32(u_scene.counts_flags.y + 0.5);
     let n = normalize(normal);
+    // Texel-snapped world lighting position (16-px tile grid) unifying 3D cel lighting & shadows with pixel tiles!
+    let lp = (floor(world_pos * 16.0) + vec3<f32>(0.5)) / 16.0;
     // Push shadow sample slightly off wall faces along XZ normal so lit faces don't self-shadow
-    let sp_xz = world_pos.xz + n.xz * 0.06;
+    let sp_xz = lp.xz + n.xz * 0.06;
 
     var diff_accum = vec3<f32>(0.0);
     var spec_accum = vec3<f32>(0.0);
@@ -137,7 +139,7 @@ fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, s
         let lpos = light.pos_radius.xyz;
         let radius = light.pos_radius.w;
 
-        let to_light = lpos - world_pos;
+        let to_light = lpos - lp;
         let dist_sq = dot(to_light, to_light);
         if (dist_sq >= radius * radius) {
             continue;
@@ -154,8 +156,9 @@ fn eval_lighting_3d(world_pos: vec3<f32>, normal: vec3<f32>, v_dir: vec3<f32>, s
         let cel_ndotl = 0.16 + band_mid * 0.46 + band_hi * 0.44;
 
         var vis = 1.0;
-        if (light.color_kind.w > 0.5 && dist > 0.25) {
-            vis = eval_shadow_vis(lpos.xz, sp_xz, occ_count, 0.08);
+        if (light.color_kind.w > 0.01 && dist > 0.25) {
+            let raw_vis = eval_shadow_vis(lpos.xz, sp_xz, occ_count, 0.08);
+            vis = mix(1.0, raw_vis, clamp(light.color_kind.w, 0.0, 1.0));
         }
 
         let core_hot = norm_d * norm_d * norm_d * 0.28;
@@ -206,8 +209,9 @@ fn eval_billboard_light(world_pos: vec3<f32>, flat_xz: bool) -> vec3<f32> {
         let ndotl = max(dot(n, to_light / dist), 0.34);
 
         var vis = 1.0;
-        if (light.color_kind.w > 0.5 && dist > 0.25) {
-            vis = eval_shadow_vis(lpos.xz, world_pos.xz, occ_count, 0.10);
+        if (light.color_kind.w > 0.01 && dist > 0.25) {
+            let raw_vis = eval_shadow_vis(lpos.xz, world_pos.xz, occ_count, 0.10);
+            vis = mix(1.0, raw_vis, clamp(light.color_kind.w, 0.0, 1.0));
         }
         let core_hot = norm_d * norm_d * norm_d * 0.22;
         let ramped_col = light.color_kind.rgb + vec3<f32>(0.88, 0.80, 0.64) * core_hot;

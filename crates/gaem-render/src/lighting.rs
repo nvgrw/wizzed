@@ -324,17 +324,17 @@ impl LightingState {
             snap.map.tiles[(y * map_w + x) as usize].blocks_light()
         };
 
-        // Horizontal (south & north) wall faces, inset slightly inside wall block so front brick faces stay lit
+        // Horizontal (south & north) wall faces: tight 0.06 inset + 0.04 corner overlap seals corner pinholes!
         for ty in 0..map_h {
-            for (dy_check, z_off) in [(1i32, 0.88f32), (-1i32, 0.12f32)] {
+            for (dy_check, z_off) in [(1i32, 0.94f32), (-1i32, 0.06f32)] {
                 let mut run_start: Option<i32> = None;
                 for tx in 0..=map_w {
                     let is_edge = tx < map_w && blocks(tx, ty) && !blocks(tx, ty + dy_check);
                     match (run_start, is_edge) {
                         (None, true) => run_start = Some(tx),
                         (Some(sx), false) => {
-                            let ax = sx as f32 + 0.08;
-                            let bx = tx as f32 - 0.08;
+                            let ax = sx as f32 - 0.04;
+                            let bx = tx as f32 + 0.04;
                             let ez = ty as f32 + z_off;
                             if bx > ax {
                                 self.cached_wall_occluders.push([ax, ez, bx, ez]);
@@ -347,9 +347,9 @@ impl LightingState {
             }
         }
 
-        // Vertical (east & west) wall faces
+        // Vertical (east & west) wall faces: tight 0.06 inset + 0.04 corner overlap
         for tx in 0..map_w {
-            for (dx_check, x_off) in [(1i32, 0.88f32), (-1i32, 0.12f32)] {
+            for (dx_check, x_off) in [(1i32, 0.94f32), (-1i32, 0.06f32)] {
                 let mut run_start: Option<i32> = None;
                 for ty in 0..=map_h {
                     let is_edge = ty < map_h && blocks(tx, ty) && !blocks(tx + dx_check, ty);
@@ -357,8 +357,8 @@ impl LightingState {
                         (None, true) => run_start = Some(ty),
                         (Some(sy), false) => {
                             let ex = tx as f32 + x_off;
-                            let az = sy as f32 + 0.08;
-                            let bz = ty as f32 - 0.08;
+                            let az = sy as f32 - 0.04;
+                            let bz = ty as f32 + 0.04;
                             if bz > az {
                                 self.cached_wall_occluders.push([ex, az, ex, bz]);
                             }
@@ -620,8 +620,14 @@ impl LightingState {
             color_kind: [0.0; 4],
         }; MAX_LIGHTS];
         let light_count = self.light_candidates.len().min(MAX_LIGHTS);
-        // Smooth fade-in/out near the 12-light cutoff so torches & spells NEVER abruptly pop!
+        // Smooth fade-in/out near BOTH the 12-light cap and the 4-shadow-caster cap (ZERO shadow popping!)
         let cutoff_score = self.light_candidates.get(MAX_LIGHTS).map(|c| c.0);
+        let shadow_cutoff = self
+            .light_candidates
+            .iter()
+            .filter(|(_, l)| l.color_kind[3] > 0.5)
+            .nth(MAX_SHADOW_LIGHTS)
+            .map(|c| c.0);
         let mut shadow_casters = 0usize;
         for (i, &(score, mut l)) in self.light_candidates.iter().take(light_count).enumerate() {
             let cap_fade = compute_light_cap_fade(score, cutoff_score);
@@ -631,6 +637,7 @@ impl LightingState {
             if l.color_kind[3] > 0.5 {
                 if shadow_casters < MAX_SHADOW_LIGHTS {
                     shadow_casters += 1;
+                    l.color_kind[3] = compute_light_cap_fade(score, shadow_cutoff);
                 } else {
                     l.color_kind[3] = 0.0;
                 }
@@ -638,7 +645,10 @@ impl LightingState {
             lights[i] = l;
         }
 
-        // Gather up to 24 nearest XZ shadow occluders (dynamic boulders/pillars + cached walls)
+        // Gather up to 24 nearest XZ shadow occluders:
+        // Cap dynamic prop occluders (`MAX_PROP_OCCLUDERS = 8` segments) so ShieldMonolith/IceWall
+        // spam NEVER evicts room walls, and rank walls by true point-to-segment distance!
+        const MAX_PROP_OCCLUDERS: usize = 8;
         self.occ_candidates.clear();
         let occ_rad = 15.0_f32;
         for prop in &snap.props {
@@ -657,21 +667,23 @@ impl LightingState {
             }
             let half = (prop.radius * 0.80).clamp(0.28, 0.45);
             self.occ_candidates
-                .push((d - 12.0, [prop.x - half, prop.y, prop.x + half, prop.y]));
+                .push((d, [prop.x - half, prop.y, prop.x + half, prop.y]));
             self.occ_candidates
-                .push((d - 11.9, [prop.x, prop.y - half, prop.x, prop.y + half]));
+                .push((d + 0.01, [prop.x, prop.y - half, prop.x, prop.y + half]));
         }
+        self.occ_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.occ_candidates.truncate(MAX_PROP_OCCLUDERS);
 
+        let prop_occ_count = self.occ_candidates.len();
         for &seg in &self.cached_wall_occluders {
-            let mid = Vec2::new((seg[0] + seg[2]) * 0.5, (seg[1] + seg[3]) * 0.5);
-            let d = mid.distance(focus_xz);
+            let d = point_to_seg_dist(focus_xz, seg);
             if d > occ_rad + 6.0 {
                 continue;
             }
             self.occ_candidates.push((d, seg));
         }
+        self.occ_candidates[prop_occ_count..].sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        self.occ_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut occluders = [[0.0f32; 4]; MAX_OCCLUDERS];
         let occ_count = self.occ_candidates.len().min(MAX_OCCLUDERS);
         for (i, &(_, seg)) in self.occ_candidates.iter().take(occ_count).enumerate() {
@@ -744,6 +756,20 @@ impl LightingState {
 
         (main_uni, refl_uni)
     }
+}
+
+/// True Euclidean distance from point `p` to 2D XZ segment `(ax, az) -> (bx, bz)`.
+#[inline]
+pub fn point_to_seg_dist(p: Vec2, seg: [f32; 4]) -> f32 {
+    let a = Vec2::new(seg[0], seg[1]);
+    let b = Vec2::new(seg[2], seg[3]);
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq < 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
 }
 
 /// Piecewise-accurate sRGB -> linear decode for CPU-side light & ambient colors.

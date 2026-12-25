@@ -408,6 +408,10 @@ impl GaemWebClient {
         self.renderer.set_dof_enabled(enabled);
     }
 
+    pub fn set_pixel_mode(&mut self, enabled: bool) {
+        self.renderer.set_pixel_mode(enabled);
+    }
+
     pub fn set_local_player_id(&mut self, id: u32) {
         self.local_player_id = Some(id);
     }
