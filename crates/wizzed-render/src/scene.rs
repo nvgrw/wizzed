@@ -1053,22 +1053,22 @@ impl FrameLists {
                 ));
             }
             TileOverlayKind::Vines => {
-                // Lush sculpted 3D briar vine thicket (grounded contact shadow + rich arching foliage!)
+                // Sculpted 3D creeping ivy vines (sinuous tendrils + pointed leaves, light shadow)
                 let h = (tx.wrapping_mul(73) ^ ty.wrapping_mul(151)) as u32;
                 let yaw = ((h & 255) as f32 / 255.0) * std::f32::consts::TAU;
-                let rustle = (t * 1.9 + cx * 0.8 + cz * 0.6).sin() * 0.025;
+                let rustle = (t * 1.9 + cx * 0.8 + cz * 0.6).sin() * 0.02;
                 let tint = match biome {
-                    BiomeKind::AutumnSanctuary => [1.08, 0.56, 0.34, 1.0],
+                    BiomeKind::AutumnSanctuary => [1.08, 0.58, 0.34, 1.0],
                     BiomeKind::DesertOasis => [0.92, 0.86, 0.46, 1.0],
                     BiomeKind::FrostTundra => [0.68, 0.90, 0.92, 1.0],
-                    _ => [0.88, 1.06, 0.78, 1.0],
+                    _ => [0.88, 1.06, 0.80, 1.0],
                 };
-                self.bb_blend.push(make_shadow_y(cx, (y - 0.01).max(0.015), cz, 1.08, 0.96, 0.66));
+                self.bb_blend.push(make_shadow_y(cx, (y - 0.01).max(0.015), cz, 1.04, 0.94, 0.40));
                 self.char_insts[CharModel::VineCoil as usize].push(PropInstance {
-                    pos_scale: [cx, (y - 0.02).max(0.0), cz, 1.16],
-                    rot_emissive: [rustle, yaw, -rustle * 0.6, 0.04],
+                    pos_scale: [cx, (y - 0.012).max(0.0), cz, 1.08],
+                    rot_emissive: [rustle, yaw, -rustle * 0.6, 0.02],
                     tint,
-                    scale_xyz: [1.08, 1.15, 1.08, 0.0],
+                    scale_xyz: [1.02, 1.04, 1.02, 0.0],
                 });
             }
             TileOverlayKind::Web => {
@@ -1225,10 +1225,10 @@ impl FrameLists {
                                 [0.76, 1.04, 0.68, 1.0]
                             };
                             self.char_insts[CharModel::VineCoil as usize].push(PropInstance {
-                                pos_scale: [fx, 0.54, ty as f32 + 1.05, 1.08],
-                                rot_emissive: [std::f32::consts::FRAC_PI_2, 0.0, 0.12, 0.03],
+                                pos_scale: [fx, 0.58, ty as f32 + 1.04, 1.02],
+                                rot_emissive: [std::f32::consts::FRAC_PI_2, 0.0, 0.12, 0.02],
                                 tint: vtint,
-                                scale_xyz: [1.08, 1.05, 0.96, 0.0],
+                                scale_xyz: [0.98, 1.02, 0.98, 0.0],
                             });
                         }
                         // Sparse decorative corner cobwebs tucked into Crypt/Citadel interior corners
@@ -1422,24 +1422,24 @@ impl FrameLists {
             return;
         }
 
-        // Interactive Vine-Bound Props: render TWO criss-crossing 3D briar wraps + thick taut tether rope!
+        // Interactive Vine-Bound Props: render TWO criss-crossing 3D creeping ivy wraps + taut vine tether!
         if prop.vine_bound {
             let vtint = match biome {
                 BiomeKind::AutumnSanctuary => [1.08, 0.58, 0.34, 1.0],
-                _ => [0.86, 1.08, 0.76, 1.0],
+                _ => [0.86, 1.08, 0.78, 1.0],
             };
-            let wrap_s = (prop.radius / 0.42).clamp(1.0, 1.38);
+            let wrap_s = (prop.radius / 0.42).clamp(0.96, 1.32);
             self.char_insts[CharModel::VineCoil as usize].push(PropInstance {
-                pos_scale: [prop.x, gy + 0.26, prop.y, wrap_s],
-                rot_emissive: [0.34, prop.id as f32 * 0.7, -0.22, 0.08],
+                pos_scale: [prop.x, gy + 0.24, prop.y, wrap_s],
+                rot_emissive: [0.34, prop.id as f32 * 0.7, -0.22, 0.04],
                 tint: vtint,
-                scale_xyz: [1.18, 1.40, 1.18, 0.0],
+                scale_xyz: [1.06, 1.18, 1.06, 0.0],
             });
             self.char_insts[CharModel::VineCoil as usize].push(PropInstance {
-                pos_scale: [prop.x, gy + 0.54, prop.y, wrap_s * 0.92],
-                rot_emissive: [-0.28, prop.id as f32 * 0.7 + 1.57, 0.24, 0.08],
+                pos_scale: [prop.x, gy + 0.50, prop.y, wrap_s * 0.90],
+                rot_emissive: [-0.28, prop.id as f32 * 0.7 + 1.57, 0.24, 0.04],
                 tint: vtint,
-                scale_xyz: [1.12, 1.25, 1.12, 0.0],
+                scale_xyz: [1.04, 1.12, 1.04, 0.0],
             });
             if prop.anchor_x.abs() > 0.1 || prop.anchor_y.abs() > 0.1 {
                 let p0 = Vec2::new(prop.x, prop.y);
@@ -1448,16 +1448,16 @@ impl FrameLists {
                 let dist = delta.length();
                 if dist > 0.25 && dist < 8.0 {
                     let yaw = (-delta.y).atan2(delta.x);
-                    let segs = ((dist / 0.68).ceil() as usize).clamp(1, 8);
+                    let segs = ((dist / 0.74).ceil() as usize).clamp(1, 8);
                     for s in 0..segs {
                         let frac = (s as f32 + 0.5) / segs as f32;
                         let pt = p0.lerp(p1, frac);
                         let sag = (frac * std::f32::consts::PI).sin() * 0.07;
                         self.char_insts[CharModel::VineCoil as usize].push(PropInstance {
-                            pos_scale: [pt.x, gy + 0.30 - sag, pt.y, 1.08],
-                            rot_emissive: [0.0, yaw, 0.0, 0.06],
+                            pos_scale: [pt.x, gy + 0.26 - sag, pt.y, 0.98],
+                            rot_emissive: [0.0, yaw, 0.0, 0.03],
                             tint: vtint,
-                            scale_xyz: [1.12, 1.02, 0.68, 0.0],
+                            scale_xyz: [1.08, 0.88, 0.44, 0.0],
                         });
                     }
                 }

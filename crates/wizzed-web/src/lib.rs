@@ -594,7 +594,7 @@ impl WizzedWebClient {
     }
 
     pub fn touch_pointer_down(&mut self, pointer_id: i32, x: f32, y: f32) -> String {
-        if !self.prefs.touch_enabled || self.ui_is_modal_open() {
+        if !self.prefs.touch_enabled || self.ui_is_modal_open() || self.ui.is_pos_over_hud(x, y) {
             return String::new();
         }
         let (consumed, action, is_heal) = self.ui.touch.on_pointer_down(

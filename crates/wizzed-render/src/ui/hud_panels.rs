@@ -24,7 +24,7 @@ pub fn draw_hud_panels(
     let compact = vm.screen_w_pts < 760.0 || vm.prefs.is_coarse_pointer;
 
     // 1. Top-Left HUD Stack (compact 218pt status card + relics popover + collapsible toolbar)
-    egui::Area::new(egui::Id::new("wizzed_hud_top_left"))
+    let top_left_resp = egui::Area::new(egui::Id::new("wizzed_hud_top_left"))
         .fixed_pos(Pos2::new(sal + 8.0, sat + 8.0))
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
@@ -274,6 +274,7 @@ pub fn draw_hud_panels(
                 }
             });
         });
+    state.hud_rects.push(top_left_resp.response.rect);
 
     // 2. Top-Center Boss Bar or Hub Summon Prompt
     if let Some(snap) = vm.snapshot {
@@ -462,7 +463,7 @@ pub fn draw_toast(
         } else {
             -(sab + 52.0)
         };
-        egui::Area::new(egui::Id::new("wizzed_toast"))
+        let toast_resp = egui::Area::new(egui::Id::new("wizzed_toast"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y_off))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
@@ -484,6 +485,9 @@ pub fn draw_toast(
                     cmds.push(UiCommand::ClickToast);
                 }
             });
+        if clickable {
+            state.hud_rects.push(toast_resp.response.rect);
+        }
     }
 }
 

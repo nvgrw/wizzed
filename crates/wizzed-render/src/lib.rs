@@ -3333,6 +3333,7 @@ mod tests {
         };
         let (out1, _) = ui.run(&vm, None, 0.016);
         assert!(!out1.shapes.is_empty(), "Hub HUD must emit egui shapes");
+        assert!((out1.pixels_per_point - 2.0).abs() < 1e-4, "expected exact 2x PPP, got {}", out1.pixels_per_point);
         assert_eq!(ui.draft_robe, RobeColor::Amethyst);
         assert_eq!(ui.draft_hat, WizardHat::SparkCrown);
 
@@ -3396,7 +3397,68 @@ mod tests {
             };
             let (out, _) = ui.run(&vm_mob, None, 0.016);
             assert!(!out.shapes.is_empty());
+            // Ensure crisp 3x PPP AND NO modal shape overflows horizontally outside the iPhone screen!
+            let (out2, _) = ui.run(&vm_mob, None, 0.016);
+            assert!(
+                (out2.pixels_per_point - 3.0).abs() < 1e-4,
+                "expected exact 3x PPP without zoom_factor drift, got {}",
+                out2.pixels_per_point
+            );
+            for cs in &out2.shapes {
+                let r = cs.shape.visual_bounding_rect();
+                if r.is_positive() && r.width() < vm_mob.screen_w_pts - 1.0 {
+                    assert!(
+                        r.min.x >= -2.0 && r.max.x <= vm_mob.screen_w_pts + 2.0,
+                        "Modal shape overflowed mobile screen width ({}pt): {:?}",
+                        vm_mob.screen_w_pts,
+                        r
+                    );
+                }
+            }
         }
+
+        // 5. Verify mobile `= MENU` button sits inside `hud_rects` (so TouchOverlay never steals it)
+        //    and responds to a single-frame fast touch tap (down + up without same-frame PointerGone)!
+        snap.phase = GamePhase::Hub;
+        let vm_hub_mob = UiViewModel {
+            snapshot: Some(&snap),
+            local_player_id: Some(1),
+            room_label: "Camp",
+            backend_fps_label: "WebGPU 60fps",
+            screen_w_pts: 844.0,
+            screen_h_pts: 390.0,
+            pixels_per_point: 3.0,
+            safe_insets_pts: [0.0, 47.0, 21.0, 47.0],
+            time_secs: 3.0,
+            prefs: &prefs,
+            leaderboard: &[],
+            leaderboard_loaded: true,
+            connection_toast: None,
+        };
+        assert!(!ui.toolbar_open);
+        let _ = ui.run(&vm_hub_mob, None, 0.016);
+        assert!(
+            !ui.hud_rects.is_empty(),
+            "top-left HUD + MENU area must register in hud_rects"
+        );
+        let hud_rect = ui.hud_rects[0];
+        // The `= MENU` button lives at the bottom-left of the top-left HUD area
+        let menu_x = hud_rect.min.x + 28.0;
+        let menu_y = hud_rect.max.y - 10.0;
+        assert!(
+            ui.is_pos_over_hud(menu_x, menu_y),
+            "MENU tap ({menu_x}, {menu_y}) must be guarded by is_pos_over_hud so TouchOverlay yields"
+        );
+        // Simulate a fast 1-frame iOS touch tap (press + release, PointerGone deferred to next frame)
+        ui.push_pointer_button(menu_x, menu_y, 0, true);
+        ui.push_pointer_button(menu_x, menu_y, 0, false);
+        let _ = ui.run(&vm_hub_mob, None, 0.016);
+        assert!(
+            ui.toolbar_open,
+            "Fast mobile touch tap on `= MENU` at ({menu_x}, {menu_y}) inside {hud_rect:?} must open toolbar!"
+        );
+        ui.push_pointer_gone();
+        let _ = ui.run(&vm_hub_mob, None, 0.016);
     }
 
     #[test]

@@ -1853,85 +1853,227 @@ pub fn build_rock_outcrop_mesh() -> CpuMesh {
     m
 }
 
-/// Sculpted 3D Lush Briar Vine Cluster (`CharModel::VineCoil`):
-/// thick dark-woody braided arching vine tendrils, 10 sculpted broad leaves, and warm golden-rose
-/// briar buds so vines pop with unmistakable high-contrast silhouette even over sunlit Meadow grass!
+/// Push a sculpted, V-folded pointed 3D ivy leaf (8 outward-CCW triangles, watertight thin blade)
+/// anchored at `base` and extending along `dir` (unit-ish), with lateral axis `side` and normal `up`.
+/// The folded midrib gives every leaf a crisp two-tone sunlit crease under 3D directional lighting!
+#[allow(clippy::too_many_arguments)]
+fn push_vine_leaf(
+    m: &mut CpuMesh,
+    base: Vec3,
+    dir: Vec3,
+    side: Vec3,
+    up: Vec3,
+    len: f32,
+    half_w: f32,
+    col_dark: [f32; 4],
+    col_light: [f32; 4],
+) {
+    let d = dir.normalize_or_zero();
+    let s = side.normalize_or_zero();
+    let u = up.normalize_or_zero();
+    let (u0, u1, u2) = white_uv_tri();
+
+    let p_base = base;
+    let p_mid_top = base + d * (len * 0.44) + u * 0.022;
+    let p_mid_bot = base + d * (len * 0.44) - u * 0.008;
+    let p_left = base + d * (len * 0.36) - s * half_w + u * 0.036;
+    let p_right = base + d * (len * 0.36) + s * half_w + u * 0.036;
+    let p_tip = base + d * len - u * 0.014;
+
+    // Ensure top triangles wind outward along +u (check orientation of (p_left - p_base) x (p_mid_top - p_base))
+    let flip = (p_left - p_base).cross(p_mid_top - p_base).dot(u) < 0.0;
+    let mut emit = |a: Vec3, b: Vec3, c: Vec3, want_dir: Vec3, col: [f32; 4]| {
+        if (b - a).cross(c - a).dot(want_dir) >= 0.0 {
+            m.push_tri(a, b, c, u0, u1, u2, col);
+        } else {
+            m.push_tri(a, c, b, u0, u1, u2, col);
+        }
+    };
+    let _ = flip;
+
+    // Top V-folded leaf blade (left/right halves catch slightly different directional highlights)
+    emit(p_base, p_left, p_mid_top, u, col_dark);
+    emit(p_base, p_mid_top, p_right, u, col_light);
+    emit(p_mid_top, p_left, p_tip, u, col_light);
+    emit(p_mid_top, p_tip, p_right, u, col_dark);
+
+    // Underside (watertight for wall-draping & boulder-wrapping vines)
+    let neg_u = -u;
+    emit(p_base, p_mid_bot, p_left, neg_u, col_dark);
+    emit(p_base, p_right, p_mid_bot, neg_u, col_dark);
+    emit(p_mid_bot, p_tip, p_left, neg_u, col_dark);
+    emit(p_mid_bot, p_right, p_tip, neg_u, col_dark);
+}
+
+/// Push a continuous smooth curving vine stem with tapering thickness and an optional spiral tendril tip.
+#[allow(clippy::too_many_arguments)]
+fn push_vine_runner(
+    m: &mut CpuMesh,
+    pts: &[Vec3],
+    r_start: f32,
+    r_end: f32,
+    sides: usize,
+    bark_lo: [f32; 4],
+    bark_hi: [f32; 4],
+    curl_sign: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let segs = pts.len() - 1;
+    for i in 0..segs {
+        let t0 = i as f32 / segs as f32;
+        let t1 = (i + 1) as f32 / segs as f32;
+        let r0 = r_start + (r_end - r_start) * t0;
+        let r1 = r_start + (r_end - r_start) * t1;
+        push_limb(m, pts[i], pts[i + 1], r0, r1, sides, bark_lo, bark_hi, true);
+    }
+
+    // Add a delicate curling spiral tendril at the runner's tip!
+    if curl_sign.abs() > 0.01 {
+        let last = pts[pts.len() - 1];
+        let prev = pts[pts.len() - 2];
+        let fwd = Vec3::new(last.x - prev.x, 0.0, last.z - prev.z).normalize_or_zero();
+        if fwd.length_squared() > 0.1 {
+            let right = Vec3::new(-fwd.z, 0.0, fwd.x) * curl_sign.signum();
+            let mut cur = last;
+            let mut dir = fwd;
+            let mut r = r_end;
+            let step_angles = [0.65_f32, 0.85, 1.05, 1.15];
+            let step_lens = [0.085_f32, 0.068, 0.052, 0.038];
+            let step_dy = [0.018_f32, 0.012, -0.008, -0.014];
+            for k in 0..step_angles.len() {
+                let ang = step_angles[k];
+                let c = ang.cos();
+                let s = ang.sin();
+                let next_dir = (dir * c + right * s).normalize_or_zero();
+                let next_right = Vec3::new(-next_dir.z, 0.0, next_dir.x) * curl_sign.signum();
+                let next = cur + next_dir * step_lens[k] + Vec3::Y * step_dy[k];
+                let r_next = (r * 0.78).max(0.006);
+                push_limb(m, cur, next, r, r_next, 4, bark_hi, bark_lo, true);
+                cur = next;
+                dir = next_dir;
+                let _ = next_right;
+                r = r_next;
+            }
+        }
+    }
+}
+
+/// Sculpted 3D Creeping Ivy Vine Cluster (`CharModel::VineCoil`):
+/// slender S-curving woody vine runners that span slightly beyond tile edges to weave naturally
+/// with neighbors, curled spiral tendril tips, and 18 sculpted pointed V-folded ivy leaves!
 pub fn build_vine_coil_mesh() -> CpuMesh {
-    let mut m = CpuMesh::with_capacity(560, 840);
-    let bark_lo = [0.10, 0.22, 0.08, 0.0];
-    let bark_hi = [0.22, 0.44, 0.14, 0.0];
-    let leaf_lo = [0.14, 0.42, 0.12, 0.0];
-    let leaf_hi = [0.42, 0.84, 0.24, 0.06];
-    let bud_lo = [0.84, 0.34, 0.20, 0.18];
-    let bud_hi = [1.0, 0.74, 0.26, 0.32];
+    let mut m = CpuMesh::with_capacity(900, 1400);
+    // Rich dark woody-olive stems & high-contrast deep-emerald/fresh-leaf ivy foliage
+    let stem_lo = [0.07, 0.17, 0.06, 0.0];
+    let stem_hi = [0.15, 0.30, 0.09, 0.0];
+    let leaf_dark = [0.09, 0.30, 0.09, 0.0];
+    let leaf_mid = [0.16, 0.48, 0.14, 0.0];
+    let leaf_hi = [0.28, 0.66, 0.19, 0.02];
 
-    // 3 thick arching intertwined woody briar vines rising up off the ground (`Y = 0.05..0.28`)
-    let pts_a = [
-        Vec3::new(-0.52, 0.06, -0.22),
-        Vec3::new(-0.18, 0.22, 0.18),
-        Vec3::new(0.18, 0.24, -0.16),
-        Vec3::new(0.52, 0.06, 0.20),
+    // 1. Primary sweeping S-curve runner (`X: -0.60 .. +0.58`), arches gently over center
+    let runner_a = [
+        Vec3::new(-0.60, 0.025, -0.26),
+        Vec3::new(-0.42, 0.065, -0.04),
+        Vec3::new(-0.22, 0.115, 0.14),
+        Vec3::new(-0.02, 0.130, 0.10),
+        Vec3::new(0.18, 0.110, -0.08),
+        Vec3::new(0.38, 0.075, -0.14),
+        Vec3::new(0.56, 0.035, 0.02),
     ];
-    for w in pts_a.windows(2) {
-        push_limb(&mut m, w[0], w[1], 0.072, 0.064, 6, bark_lo, bark_hi, true);
-    }
-    let pts_b = [
-        Vec3::new(-0.42, 0.07, 0.30),
-        Vec3::new(-0.04, 0.26, -0.06),
-        Vec3::new(0.42, 0.07, -0.28),
-    ];
-    for w in pts_b.windows(2) {
-        push_limb(&mut m, w[0], w[1], 0.064, 0.056, 6, bark_lo, bark_hi, true);
-    }
-    let pts_c = [
-        Vec3::new(-0.24, 0.06, -0.38),
-        Vec3::new(0.06, 0.18, 0.06),
-        Vec3::new(0.28, 0.06, 0.36),
-    ];
-    for w in pts_c.windows(2) {
-        push_limb(&mut m, w[0], w[1], 0.056, 0.050, 5, bark_lo, bark_hi, true);
-    }
+    push_vine_runner(&mut m, &runner_a, 0.030, 0.013, 5, stem_lo, stem_hi, 1.0);
 
-    // 10 lush sculpted angled ivy/briar leaves fanning out along the arched tendrils
-    for &(lx, ly, lz, pitch, yaw) in &[
-        (-0.34_f32, 0.19_f32, 0.04_f32, 0.24_f32, 0.45_f32),
-        (-0.14, 0.27, 0.16, -0.22, -0.60),
-        (0.02, 0.29, -0.04, 0.20, 0.85),
-        (0.20, 0.27, -0.14, -0.24, -0.35),
-        (0.36, 0.18, 0.08, 0.22, 1.15),
-        (-0.22, 0.18, 0.24, 0.26, -1.25),
-        (0.14, 0.20, 0.22, -0.18, 0.55),
-        (-0.12, 0.17, -0.26, 0.24, 1.65),
-        (0.26, 0.17, -0.24, -0.20, -1.05),
-        (0.00, 0.22, 0.28, 0.28, -0.15),
-    ] {
-        push_angled_box(
-            &mut m,
-            Vec3::new(lx, ly, lz),
-            Vec3::new(0.16, 0.036, 0.10),
-            Vec3::new(pitch, yaw, 0.14),
-            leaf_hi,
-            leaf_lo,
-        );
-    }
+    // 2. Secondary crossing runner (`Z: +0.54 .. -0.50`) weaving over the primary stem
+    let runner_b = [
+        Vec3::new(-0.36, 0.025, 0.52),
+        Vec3::new(-0.24, 0.070, 0.30),
+        Vec3::new(-0.08, 0.155, 0.08),
+        Vec3::new(0.10, 0.145, -0.10),
+        Vec3::new(0.28, 0.085, -0.26),
+        Vec3::new(0.42, 0.035, -0.46),
+    ];
+    push_vine_runner(&mut m, &runner_b, 0.026, 0.012, 5, stem_lo, stem_hi, -1.0);
 
-    // 4 small warm golden-amber / rose briar buds tucked in the foliage for crisp visual pop
-    for &(bx, by, bz) in &[
-        (-0.16_f32, 0.29_f32, 0.06_f32),
-        (0.16, 0.30, -0.06),
-        (-0.04, 0.22, -0.20),
-        (0.10, 0.22, 0.20),
-    ] {
-        push_ellipsoid(
-            &mut m,
-            Vec3::new(bx, by, bz),
-            Vec3::new(0.058, 0.052, 0.058),
-            5,
-            4,
-            bud_hi,
-            bud_lo,
-        );
-    }
+    // 3. Tertiary offshoot branching off center toward (-X, -Z) and (+X, +Z)
+    let runner_c = [
+        Vec3::new(-0.04, 0.105, 0.06),
+        Vec3::new(-0.18, 0.080, -0.14),
+        Vec3::new(-0.30, 0.055, -0.34),
+        Vec3::new(-0.22, 0.032, -0.52),
+    ];
+    push_vine_runner(&mut m, &runner_c, 0.022, 0.010, 4, stem_lo, stem_hi, 1.0);
+
+    let runner_d = [
+        Vec3::new(0.08, 0.115, 0.02),
+        Vec3::new(0.22, 0.085, 0.22),
+        Vec3::new(0.32, 0.045, 0.42),
+    ];
+    push_vine_runner(&mut m, &runner_d, 0.020, 0.010, 4, stem_lo, stem_hi, -1.0);
+
+    // Helper to sprout alternating pointed V-folded ivy leaves along a runner's points
+    let mut sprout_leaves = |pts: &[Vec3], specs: &[(usize, f32, f32, f32, f32, bool)]| {
+        for &(idx, side_sign, fan_angle, len, half_w, bright) in specs {
+            if idx == 0 || idx >= pts.len() - 1 {
+                continue;
+            }
+            let pos = pts[idx];
+            let tangent = (pts[idx + 1] - pts[idx - 1]).normalize_or_zero();
+            let horiz_t = Vec3::new(tangent.x, 0.0, tangent.z).normalize_or_zero();
+            let right = Vec3::new(-horiz_t.z, 0.0, horiz_t.x);
+            let ca = fan_angle.cos();
+            let sa = fan_angle.sin() * side_sign;
+            let leaf_dir = (horiz_t * ca + right * sa + Vec3::Y * 0.26).normalize_or_zero();
+            let leaf_side = Vec3::Y.cross(leaf_dir).normalize_or_zero();
+            let leaf_up = leaf_dir.cross(leaf_side).normalize_or_zero();
+            let (c0, c1) = if bright {
+                (leaf_mid, leaf_hi)
+            } else {
+                (leaf_dark, leaf_mid)
+            };
+            push_vine_leaf(&mut m, pos + Vec3::Y * 0.012, leaf_dir, leaf_side, leaf_up, len, half_w, c0, c1);
+        }
+    };
+
+    // 18 alternating pointed ivy leaves fanning cleanly off all 4 sinuous vine runners
+    sprout_leaves(
+        &runner_a,
+        &[
+            (1, 1.0, 0.95, 0.19, 0.072, false),
+            (1, -1.0, 1.10, 0.16, 0.062, true),
+            (2, -1.0, 0.85, 0.22, 0.084, true),
+            (2, 1.0, 1.15, 0.17, 0.066, false),
+            (3, 1.0, 0.80, 0.23, 0.088, true),
+            (4, -1.0, 0.92, 0.20, 0.076, false),
+            (4, 1.0, 1.08, 0.16, 0.062, true),
+            (5, 1.0, 0.88, 0.18, 0.068, true),
+            (5, -1.0, 1.00, 0.15, 0.056, false),
+        ],
+    );
+    sprout_leaves(
+        &runner_b,
+        &[
+            (1, -1.0, 0.92, 0.19, 0.072, true),
+            (1, 1.0, 1.08, 0.16, 0.060, false),
+            (2, 1.0, 0.85, 0.21, 0.082, true),
+            (3, -1.0, 0.88, 0.20, 0.076, false),
+            (4, 1.0, 0.95, 0.18, 0.068, true),
+            (4, -1.0, 1.05, 0.15, 0.056, false),
+        ],
+    );
+    sprout_leaves(
+        &runner_c,
+        &[
+            (1, -1.0, 0.90, 0.18, 0.068, true),
+            (2, 1.0, 0.95, 0.16, 0.062, false),
+        ],
+    );
+    sprout_leaves(
+        &runner_d,
+        &[
+            (1, 1.0, 0.88, 0.18, 0.068, true),
+        ],
+    );
     m
 }
 

@@ -172,6 +172,7 @@ pub struct UiState {
     pub wants_keyboard: bool,
     pub last_ime_focused: bool,
     pub modal_open_cached: bool,
+    pub hud_rects: Vec<Rect>,
     pub time_accum: f32,
 }
 
@@ -209,8 +210,16 @@ impl UiState {
             wants_keyboard: false,
             last_ime_focused: false,
             modal_open_cached: false,
+            hud_rects: Vec::with_capacity(8),
             time_accum: 0.0,
         }
+    }
+
+    /// True if logical screen point `(x, y)` lies over any HUD panel, toolbar, popover, or toast
+    /// (prevents mobile `TouchOverlay` from stealing taps on `= MENU` or toolbar buttons!).
+    pub fn is_pos_over_hud(&self, x: f32, y: f32) -> bool {
+        let p = Pos2::new(x, y);
+        self.hud_rects.iter().any(|r| r.expand(6.0).contains(p))
     }
 
     pub fn sync_profile(&mut self, name: String, robe: RobeColor, hat: WizardHat) {
@@ -419,7 +428,10 @@ impl UiState {
         }
 
         let ppp = vm.pixels_per_point.clamp(0.5, 4.0);
-        self.ctx.set_pixels_per_point(ppp);
+        // Never call `set_pixels_per_point(ppp)` here — in egui 0.31 it mutates `zoom_factor = ppp / prev_native`,
+        // corrupting layout scale whenever DPR changes! Setting `zoom_factor = 1.0` + `native_pixels_per_point = Some(ppp)`
+        // guarantees exact crisp native Hi-DPI rendering at every DPR and viewport size.
+        self.ctx.set_zoom_factor(1.0);
 
         let mut raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -439,6 +451,7 @@ impl UiState {
 
         let mut cmds: Vec<UiCommand> = Vec::new();
         let mut ime_focused_now = false;
+        self.hud_rects.clear();
 
         let ctx = self.ctx.clone();
         let output = ctx.run(raw_input, |ctx| {

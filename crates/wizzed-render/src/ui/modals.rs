@@ -110,8 +110,9 @@ fn draw_loadout_modal(
     cmds: &mut Vec<UiCommand>,
 ) -> bool {
     let mut name_focused = false;
-    let max_w = (vm.screen_w_pts - 28.0).clamp(300.0, 680.0);
-    let max_h = (vm.screen_h_pts - 36.0).clamp(260.0, 540.0);
+    let safe_x = vm.safe_insets_pts[1].max(vm.safe_insets_pts[3]);
+    let max_w = (vm.screen_w_pts - safe_x * 2.0 - 28.0).clamp(280.0, 680.0);
+    let max_h = (vm.screen_h_pts - vm.safe_insets_pts[0] - vm.safe_insets_pts[2] - 28.0).clamp(240.0, 540.0);
     let two_col = max_w >= 540.0;
 
     egui::Window::new("WIZZED — WIZARD & LEADERBOARD")
@@ -386,7 +387,8 @@ fn draw_relic_draft_modal(
     time_left: f32,
     cmds: &mut Vec<UiCommand>,
 ) {
-    let max_w = (vm.screen_w_pts - 28.0).clamp(290.0, 560.0);
+    let safe_x = vm.safe_insets_pts[1].max(vm.safe_insets_pts[3]);
+    let max_w = (vm.screen_w_pts - safe_x * 2.0 - 28.0).clamp(280.0, 580.0);
     egui::Window::new("CHOOSE A RELIC")
         .id(egui::Id::new("wizzed_relic_draft_modal"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -394,14 +396,16 @@ fn draw_relic_draft_modal(
         .resizable(false)
         .title_bar(false)
         .order(egui::Order::Tooltip)
-        .default_width(max_w)
+        .fixed_size(Vec2::new(max_w, 0.0))
         .max_width(max_w)
         .show(ctx, |ui| {
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("CHOOSE A RELIC")
                         .strong()
-                        .size(15.0)
+                        .size(14.5)
                         .color(COL_ACCENT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -422,16 +426,29 @@ fn draw_relic_draft_modal(
 
             let horiz = max_w >= 460.0;
             let draw_card = |ui: &mut egui::Ui, rk: wizzed_proto::RelicKind| -> bool {
-                let card_w = if horiz { (max_w - 44.0) / 3.0 } else { max_w - 24.0 };
+                let avail = ui.available_width().max(110.0);
                 let resp = Frame::NONE
                     .fill(COL_BG_CARD)
                     .stroke(Stroke::new(2.0_f32, COL_BORDER_HI))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_width(card_w - 20.0);
-                        ui.label(RichText::new(rk.name()).strong().size(12.5).color(COL_ACCENT));
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(rk.description()).size(11.0).color(COL_TEXT));
+                        ui.vertical(|ui| {
+                            ui.set_width((avail - 20.0).max(90.0));
+                            ui.set_max_width((avail - 20.0).max(90.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(rk.name()).strong().size(12.5).color(COL_ACCENT),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(rk.description()).size(10.5).color(COL_TEXT),
+                                )
+                                .wrap(),
+                            );
+                        });
                     })
                     .response
                     .interact(Sense::click());
@@ -447,9 +464,9 @@ fn draw_relic_draft_modal(
             };
 
             if horiz {
-                ui.horizontal(|ui| {
-                    for rk in choices {
-                        if draw_card(ui, rk) {
+                ui.columns(3, |cols| {
+                    for (idx, rk) in choices.iter().copied().enumerate() {
+                        if draw_card(&mut cols[idx], rk) {
                             state.picked_draft_key = Some((floor, choices));
                             cmds.push(UiCommand::SendClientMsg(ClientMsg::PickRelic(rk)));
                         }
@@ -475,7 +492,8 @@ fn draw_end_modal(
     show_endless: bool,
     cmds: &mut Vec<UiCommand>,
 ) {
-    let max_w = (vm.screen_w_pts - 28.0).clamp(280.0, 440.0);
+    let safe_x = vm.safe_insets_pts[1].max(vm.safe_insets_pts[3]);
+    let max_w = (vm.screen_w_pts - safe_x * 2.0 - 28.0).clamp(260.0, 440.0);
     egui::Window::new("RUN SUMMARY")
         .id(egui::Id::new("wizzed_end_modal"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -483,15 +501,16 @@ fn draw_end_modal(
         .resizable(false)
         .title_bar(false)
         .order(egui::Order::Tooltip)
-        .default_width(max_w)
+        .fixed_size(Vec2::new(max_w, 0.0))
         .max_width(max_w)
         .show(ctx, |ui| {
+            ui.set_width(max_w);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(title).strong().size(18.0).color(COL_ACCENT));
                 ui.add_space(6.0);
-                ui.label(RichText::new(subtitle).size(12.0).color(COL_TEXT));
+                ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(COL_TEXT)).wrap());
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if show_endless {
                         let next_btn = egui::Button::new(
                             RichText::new("DESCEND NEXT FLOOR")
@@ -516,9 +535,10 @@ fn draw_end_modal(
 }
 
 fn draw_spell_guide_modal(state: &mut UiState, ctx: &egui::Context, vm: &UiViewModel<'_>) {
-    let max_w = (vm.screen_w_pts - 28.0).clamp(300.0, 700.0);
-    let max_h = (vm.screen_h_pts - 36.0).clamp(260.0, 520.0);
-    let two_col = max_w >= 560.0;
+    let safe_x = vm.safe_insets_pts[1].max(vm.safe_insets_pts[3]);
+    let max_w = (vm.screen_w_pts - safe_x * 2.0 - 28.0).clamp(280.0, 700.0);
+    let max_h = (vm.screen_h_pts - vm.safe_insets_pts[0] - vm.safe_insets_pts[2] - 28.0).clamp(240.0, 520.0);
+    let two_col = max_w >= 540.0;
 
     egui::Window::new("SPELL & ALCHEMY GUIDE")
         .id(egui::Id::new("wizzed_guide_modal"))

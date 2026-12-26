@@ -737,7 +737,10 @@ function bindPlatformInput() {
     }
     if (activeTouchUiPointers.delete(e.pointerId)) {
       client.ui_pointer_button(x, y, 0, false);
-      client.ui_pointer_gone();
+      // Defer PointerGone until AFTER the next frame processes the click (prevents egui swallowing fast iOS taps!)
+      requestAnimationFrame(() => {
+        if (client && activeTouchUiPointers.size === 0) client.ui_pointer_gone();
+      });
     }
   };
 
@@ -751,23 +754,45 @@ function bindPlatformInput() {
     }
   }, { passive: true });
 
-  // iOS zero-finger safety net + pinch/double-tap zoom guards
+  // iOS zero-finger safety net + pinch/double-tap zoom guards.
+  // IMPORTANT: On iOS Safari, `touchend` fires BEFORE `pointerup`! Never wipe
+  // `activeTouchUiPointers` or call `touch_reset()` synchronously inside `touchend`,
+  // otherwise `pointerup` loses the button release and taps on MENU / modals never click!
   const preventGesture = (e) => e.preventDefault();
   document.addEventListener("gesturestart", preventGesture, { passive: false });
   document.addEventListener("gesturechange", preventGesture, { passive: false });
   document.addEventListener("gestureend", preventGesture, { passive: false });
   document.addEventListener("dblclick", (e) => e.preventDefault(), { passive: false });
-  document.addEventListener("touchend", (e) => {
-    if (e.touches && e.touches.length === 0 && client) {
-      client.touch_reset();
-      activeTouchUiPointers.clear();
+
+  let liveTouchCount = 0;
+  let zeroFingerResetTimer = null;
+  const scheduleZeroFingerSafetyReset = () => {
+    if (zeroFingerResetTimer !== null) clearTimeout(zeroFingerResetTimer);
+    zeroFingerResetTimer = setTimeout(() => {
+      zeroFingerResetTimer = null;
+      if (liveTouchCount === 0 && client) {
+        client.touch_reset();
+        if (activeTouchUiPointers.size > 0) {
+          activeTouchUiPointers.clear();
+          client.ui_pointer_gone();
+        }
+      }
+    }, 80);
+  };
+  document.addEventListener("touchstart", (e) => {
+    liveTouchCount = e.touches ? e.touches.length : 1;
+    if (zeroFingerResetTimer !== null) {
+      clearTimeout(zeroFingerResetTimer);
+      zeroFingerResetTimer = null;
     }
   }, { passive: true });
+  document.addEventListener("touchend", (e) => {
+    liveTouchCount = e.touches ? e.touches.length : 0;
+    if (liveTouchCount === 0) scheduleZeroFingerSafetyReset();
+  }, { passive: true });
   document.addEventListener("touchcancel", (e) => {
-    if ((!e.touches || e.touches.length === 0) && client) {
-      client.touch_reset();
-      activeTouchUiPointers.clear();
-    }
+    liveTouchCount = e.touches ? e.touches.length : 0;
+    if (liveTouchCount === 0) scheduleZeroFingerSafetyReset();
   }, { passive: true });
 }
 
