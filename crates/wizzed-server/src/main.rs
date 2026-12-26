@@ -104,6 +104,7 @@ enum WorldCmd {
         display_name: Option<String>,
     },
     ToggleFriendlyFire(bool),
+    SetPaused(bool),
     PickRelic {
         player_id: PlayerId,
         relic: RelicKind,
@@ -280,15 +281,15 @@ fn build_cors_layer(allow_dev: bool) -> CorsLayer {
 }
 
 /// Advances the empty-world reset timer when 0 players are connected outside `GamePhase::Hub`.
-/// Cancels immediately if any player reconnects (preserving hot-join across brief refreshes or
-/// mobile screen locks). Returns `true` when the timeout expires and resets the world to Camp Hub.
+/// Cancels immediately if any player reconnects OR while the run is explicitly paused (`world.is_paused()`),
+/// so players can pause and step away safely without timing out to Camp Hub.
 fn maybe_reset_empty_world(
     world: &mut World,
     empty_elapsed_secs: &mut f32,
     dt: f32,
     timeout_secs: f32,
 ) -> bool {
-    if timeout_secs <= 0.0 || world.player_count() > 0 || world.is_hub() {
+    if timeout_secs <= 0.0 || world.player_count() > 0 || world.is_hub() || world.is_paused() {
         *empty_elapsed_secs = 0.0;
         return false;
     }
@@ -512,6 +513,9 @@ fn handle_world_cmd(
         WorldCmd::ToggleFriendlyFire(enabled) => {
             friendly_fire.store(enabled, Ordering::Relaxed);
             world.set_friendly_fire(enabled);
+        }
+        WorldCmd::SetPaused(paused) => {
+            world.set_paused(paused);
         }
         WorldCmd::PickRelic { player_id, relic } => {
             world.pick_relic(player_id, relic);
@@ -910,6 +914,9 @@ async fn handle_client_text(
                 .send(WorldCmd::ToggleFriendlyFire(enabled))
                 .await;
         }
+        ClientMsg::SetPaused(paused) => {
+            let _ = state.world_tx.send(WorldCmd::SetPaused(paused)).await;
+        }
         ClientMsg::PickRelic(relic) => {
             let _ = state
                 .world_tx
@@ -1070,5 +1077,25 @@ mod tests {
             ));
         }
         assert!(!world.is_hub());
+    }
+
+    #[test]
+    fn paused_empty_world_never_resets_to_hub() {
+        let mut world = World::new_run(123, 1);
+        world.set_paused(true);
+        assert!(world.is_paused());
+        let mut empty_elapsed = 0.0f32;
+        // Simulate 30+ minutes with 0 connected players while paused -> must NEVER reset to Hub!
+        for _ in 0..40_000 {
+            assert!(!maybe_reset_empty_world(
+                &mut world,
+                &mut empty_elapsed,
+                SIM_TICK_SECS,
+                60.0
+            ));
+        }
+        assert!(!world.is_hub());
+        assert!(world.is_paused());
+        assert_eq!(empty_elapsed, 0.0);
     }
 }

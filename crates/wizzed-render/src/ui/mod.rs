@@ -164,6 +164,7 @@ pub struct UiState {
     pub owned_relics: Vec<RelicKind>,
     pub relics_initialized: bool,
     pub picked_draft_key: Option<(u8, [RelicKind; 3])>,
+    last_event_tick: u64,
 
     // Platform input routing state
     raw_events: Vec<egui::Event>,
@@ -204,6 +205,7 @@ impl UiState {
             owned_relics: Vec::new(),
             relics_initialized: false,
             picked_draft_key: None,
+            last_event_tick: 0,
             raw_events: Vec::with_capacity(32),
             modifiers: egui::Modifiers::NONE,
             wants_pointer: false,
@@ -267,6 +269,9 @@ impl UiState {
             return true;
         }
         if let Some(s) = snap {
+            if s.paused {
+                return true;
+            }
             match &s.phase {
                 GamePhase::Victory { .. } | GamePhase::GameOver { .. } => return true,
                 GamePhase::RelicDraft {
@@ -379,8 +384,32 @@ impl UiState {
             }
         }
 
-        // Track new relic pickups for automatic golden toast notifications & smooth HP trail
+        // Track new relic pickups & combat room clears for automatic golden toast notifications & smooth HP trail
         if let Some(snap) = vm.snapshot {
+            if snap.tick != self.last_event_tick {
+                self.last_event_tick = snap.tick;
+                for ev in &snap.events {
+                    if let wizzed_proto::SimEvent::RoomCleared {
+                        room_label,
+                        rooms_cleared,
+                        total_combat_rooms,
+                        ..
+                    } = ev
+                    {
+                        let msg = if *total_combat_rooms > 0 && *rooms_cleared >= *total_combat_rooms
+                        {
+                            format!("ALL CHAMBERS CLEARED! ({room_label})")
+                        } else if *total_combat_rooms > 0 {
+                            format!(
+                                "ROOM CLEARED! {room_label} ({rooms_cleared}/{total_combat_rooms})"
+                            )
+                        } else {
+                            format!("ROOM CLEARED! {room_label}")
+                        };
+                        self.show_toast(msg, 3.6, true);
+                    }
+                }
+            }
             if !matches!(snap.phase, GamePhase::RelicDraft { .. }) {
                 self.picked_draft_key = None;
             }

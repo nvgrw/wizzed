@@ -577,7 +577,29 @@ impl WizzedWebClient {
     }
 
     pub fn ui_close_modals(&mut self) -> bool {
-        self.ui.close_all_modals()
+        if self.ui.close_all_modals() {
+            return true;
+        }
+        // If no local UI modal was open and the run is paused, ESC resumes cleanly!
+        if self.latest_snap.as_ref().map(|s| s.paused).unwrap_or(false) {
+            self.pending_ui_cmds
+                .push(UiCommand::SendClientMsg(wizzed_proto::ClientMsg::SetPaused(false)));
+            return true;
+        }
+        false
+    }
+
+    /// Toggle server-authoritative pause during an active run (`P` shortcut).
+    pub fn ui_toggle_pause(&mut self) {
+        if let Some(snap) = &self.latest_snap {
+            if matches!(
+                snap.phase,
+                GamePhase::ActiveRun { .. } | GamePhase::RelicDraft { .. }
+            ) {
+                self.pending_ui_cmds
+                    .push(UiCommand::SendClientMsg(wizzed_proto::ClientMsg::SetPaused(!snap.paused)));
+            }
+        }
     }
 
     pub fn ui_wants_pointer(&self) -> bool {
@@ -1208,8 +1230,8 @@ impl WizzedWebClient {
                 self.target_server_vy = p.vy;
                 self.server_snapshot_age = 0.0;
 
-                let predict_active =
-                    matches!(snap.phase, GamePhase::Hub | GamePhase::ActiveRun { .. });
+                let predict_active = !snap.paused
+                    && matches!(snap.phase, GamePhase::Hub | GamePhase::ActiveRun { .. });
 
                 if !self.pred_initialized || server_jumped || !p.alive {
                     self.pred_x = p.x;
@@ -1496,7 +1518,8 @@ impl WizzedWebClient {
 
         // 2. Advance local player continuously using shared `wizzed_proto::movement` + gentle correction
         self.aim_active_timer = (self.aim_active_timer - clamped_dt).max(0.0);
-        let predict_active = matches!(snap.phase, GamePhase::Hub | GamePhase::ActiveRun { .. });
+        let predict_active =
+            !snap.paused && matches!(snap.phase, GamePhase::Hub | GamePhase::ActiveRun { .. });
 
         if let Some(pid) = self.local_player_id {
             if let Some(p) = snap.players.iter_mut().find(|p| p.id == pid) {
@@ -2313,6 +2336,7 @@ mod tests {
             tick: 1,
             time: 0.05,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             map: TileMapSnapshot {
                 width: 8,

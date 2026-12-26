@@ -568,6 +568,15 @@ function bindPlatformInput() {
       return;
     }
 
+    if (e.code === "KeyP" && !e.repeat && !client.ui_wants_keyboard() && document.activeElement !== imeProxy) {
+      e.preventDefault();
+      if (typeof client.ui_toggle_pause === "function") {
+        client.ui_toggle_pause();
+        clearHeldDesktopInputs();
+      }
+      return;
+    }
+
     if (client.ui_wants_keyboard() || client.ui_is_modal_open()) {
       if (document.activeElement !== imeProxy) {
         client.ui_key(e.code, e.key, true, e.ctrlKey, e.altKey, e.metaKey, e.shiftKey);
@@ -1072,6 +1081,11 @@ async function main() {
       fpsFrames = 0;
       fpsStart = performance.now();
       scheduleResize();
+      // If Safari suspended the tab (e.g., locked iPhone while paused), reconnect immediately on return!
+      if (!sessionReplaced && (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING)) {
+        reconnectAttempt = 0;
+        connectWebSocket();
+      }
       if (audioCtx && audioCtx.state !== "running") {
         audioCtx.resume().then(() => recoverResumedAudio()).catch(() => {});
       }

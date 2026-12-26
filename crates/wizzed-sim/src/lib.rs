@@ -3397,4 +3397,81 @@ mod tests {
         let p2 = s2.players.iter().find(|p| p.id == pid).unwrap();
         assert_eq!(p2.hp, p2.max_hp, "Close-range FF Cluster Mortar must not self-damage caster (hp={})", p2.hp);
     }
+
+    #[test]
+    fn test_room_cleared_event_and_pause_reconnect_preserve_state() {
+        let mut world = World::new_run(77, 1);
+        let pid = world.add_player("acct-pause".into(), "N".into(), RobeColor::Amethyst, WizardHat::SparkCrown);
+        world.debug_grant_relic(pid, RelicKind::FrostSkates);
+
+        // Step into first combat room to trigger its encounter
+        let combat_room = world
+            .map()
+            .rooms
+            .iter()
+            .find(|r| r.kind == RoomKind::Combat)
+            .cloned()
+            .expect("floor 1 must have a combat room");
+        let cx = combat_room.x as f32 + combat_room.w as f32 * 0.5;
+        let cy = combat_room.y as f32 + combat_room.h as f32 * 0.5;
+        world.debug_teleport_player(pid, cx, cy);
+        for _ in 0..25 {
+            world.step(0.05);
+        }
+
+        // Pause freezes simulation time, run timer, and enemy positions completely!
+        world.set_paused(true);
+        assert!(world.is_paused());
+        let before = world.snapshot_readonly();
+        assert!(before.paused);
+        let t_before = before.time;
+        let enemies_before: Vec<(u32, f32, f32)> = before
+            .enemies
+            .iter()
+            .map(|e| (e.id, e.x, e.y))
+            .collect();
+        for _ in 0..40 {
+            world.step(0.05);
+        }
+        let after_pause = world.snapshot_readonly();
+        assert_eq!(after_pause.time, t_before, "Paused world must freeze sim time");
+        let enemies_after: Vec<(u32, f32, f32)> = after_pause
+            .enemies
+            .iter()
+            .map(|e| (e.id, e.x, e.y))
+            .collect();
+        assert_eq!(enemies_before, enemies_after, "Paused world must freeze all mobs");
+
+        // Disconnect while paused & reconnect later -> exact tile & relics restored!
+        world.remove_player(pid);
+        assert_eq!(world.player_count(), 0);
+        assert!(world.is_paused());
+        let pid2 = world.add_player("acct-pause".into(), "N".into(), RobeColor::Amethyst, WizardHat::SparkCrown);
+        let rejoined = world.snapshot_readonly();
+        let p2 = rejoined.players.iter().find(|p| p.id == pid2).unwrap();
+        assert!((p2.x - cx).abs() < 1.0 && (p2.y - cy).abs() < 1.0, "Reconnecting player must resume at exact room position");
+        assert!(p2.relics.contains(&RelicKind::FrostSkates), "Reconnecting player must keep relics");
+
+        // Unpause & clear all enemies in the combat room -> RoomCleared event + ROOM CLEARED! text emitted!
+        world.set_paused(false);
+        assert!(!world.is_paused());
+        let mut saw_room_cleared = false;
+        let mut saw_floating = false;
+        world.debug_clear_enemies();
+        for _ in 0..10 {
+            world.step(0.05);
+            let s = world.snapshot();
+            if s.events
+                .iter()
+                .any(|e| matches!(e, SimEvent::RoomCleared { rooms_cleared, .. } if *rooms_cleared >= 1))
+            {
+                saw_room_cleared = true;
+            }
+            if s.floating_texts.iter().any(|ft| ft.text == "ROOM CLEARED!") {
+                saw_floating = true;
+            }
+        }
+        assert!(saw_room_cleared, "Clearing all mobs in a combat room must emit SimEvent::RoomCleared");
+        assert!(saw_floating, "Clearing all mobs in a combat room must spawn ROOM CLEARED! floating text");
+    }
 }

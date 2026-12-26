@@ -5,7 +5,7 @@ pub mod movement;
 
 /// Wire protocol version checked during WebSocket `Welcome` handshake so stale
 /// browser tabs detect breaking protocol deployments and cleanly auto-reload.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 pub type PlayerId = u32;
 pub type EntityId = u32;
@@ -438,6 +438,8 @@ pub struct CompactWorldSnapshot {
     pub time: f32,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub friendly_fire: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
     pub phase: GamePhase,
     pub map: CompactTileMap,
     pub players: Vec<PlayerSnapshot>,
@@ -501,6 +503,7 @@ impl CompactWorldSnapshot {
             tick: snap.tick,
             time: snap.time,
             friendly_fire: snap.friendly_fire,
+            paused: snap.paused,
             phase: snap.phase,
             map: CompactTileMap {
                 width: snap.map.width,
@@ -558,6 +561,7 @@ impl CompactWorldSnapshot {
         dst.tick = self.tick;
         dst.time = self.time;
         dst.friendly_fire = self.friendly_fire;
+        dst.paused = self.paused;
         dst.phase = self.phase;
         dst.map.width = self.map.width;
         dst.map.height = self.map.height;
@@ -608,6 +612,7 @@ impl CompactWorldSnapshot {
             tick: self.tick,
             time: self.time,
             friendly_fire: self.friendly_fire,
+            paused: self.paused,
             phase: self.phase,
             map: TileMapSnapshot {
                 width: self.map.width,
@@ -988,6 +993,13 @@ pub enum SimEvent {
         x: f32,
         y: f32,
     },
+    RoomCleared {
+        x: f32,
+        y: f32,
+        room_label: String,
+        rooms_cleared: u8,
+        total_combat_rooms: u8,
+    },
     PlayerDown {
         player_id: PlayerId,
         killer_name: String,
@@ -1021,6 +1033,8 @@ pub struct WorldSnapshot {
     pub tick: u64,
     pub time: f32,
     pub friendly_fire: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub phase: GamePhase,
     pub map: TileMapSnapshot,
     pub players: Vec<PlayerSnapshot>,
@@ -1219,6 +1233,7 @@ pub enum ClientMsg {
         display_name: Option<String>,
     },
     ToggleFriendlyFire(bool),
+    SetPaused(bool),
     PickRelic(RelicKind),
     ContinueEndless,
     ReturnToHub,
@@ -1293,6 +1308,7 @@ mod tests {
             tick: 1,
             time: 0.05,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             map: TileMapSnapshot {
                 width: 2,

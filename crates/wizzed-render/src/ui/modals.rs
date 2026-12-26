@@ -48,54 +48,58 @@ pub fn draw_modals(
     }
 
     if let Some(snap) = vm.snapshot {
-        match &snap.phase {
-            GamePhase::RelicDraft {
-                floor,
-                choices,
-                time_left,
-                picked_by,
-            } => {
-                let already_local = state.picked_draft_key == Some((*floor, *choices));
-                let already_srv = vm
-                    .local_player_id
-                    .map(|id| picked_by.contains(&id))
-                    .unwrap_or(false);
-                if !already_local && !already_srv {
-                    draw_relic_draft_modal(state, ctx, vm, *floor, *choices, *time_left, cmds);
+        if snap.paused && !state.show_loadout && !state.show_guide {
+            draw_pause_modal(ctx, vm, snap, cmds);
+        } else {
+            match &snap.phase {
+                GamePhase::RelicDraft {
+                    floor,
+                    choices,
+                    time_left,
+                    picked_by,
+                } => {
+                    let already_local = state.picked_draft_key == Some((*floor, *choices));
+                    let already_srv = vm
+                        .local_player_id
+                        .map(|id| picked_by.contains(&id))
+                        .unwrap_or(false);
+                    if !already_local && !already_srv {
+                        draw_relic_draft_modal(state, ctx, vm, *floor, *choices, *time_left, cmds);
+                    }
                 }
+                GamePhase::Victory {
+                    floor,
+                    clear_secs,
+                    seed,
+                } => {
+                    draw_end_modal(
+                        ctx,
+                        vm,
+                        &format!("FLOOR {} CLEARED!", floor),
+                        &format!("The Reliquary Lich fell in {:.1}s (Seed {}).", clear_secs, seed),
+                        true,
+                        cmds,
+                    );
+                }
+                GamePhase::GameOver {
+                    floor,
+                    rooms_cleared,
+                    seed,
+                } => {
+                    draw_end_modal(
+                        ctx,
+                        vm,
+                        "PARTY WIPED",
+                        &format!(
+                            "Reached Floor {}, cleared {} chambers (Seed {}).",
+                            floor, rooms_cleared, seed
+                        ),
+                        false,
+                        cmds,
+                    );
+                }
+                _ => {}
             }
-            GamePhase::Victory {
-                floor,
-                clear_secs,
-                seed,
-            } => {
-                draw_end_modal(
-                    ctx,
-                    vm,
-                    &format!("FLOOR {} CLEARED!", floor),
-                    &format!("The Reliquary Lich fell in {:.1}s (Seed {}).", clear_secs, seed),
-                    true,
-                    cmds,
-                );
-            }
-            GamePhase::GameOver {
-                floor,
-                rooms_cleared,
-                seed,
-            } => {
-                draw_end_modal(
-                    ctx,
-                    vm,
-                    "PARTY WIPED",
-                    &format!(
-                        "Reached Floor {}, cleared {} chambers (Seed {}).",
-                        floor, rooms_cleared, seed
-                    ),
-                    false,
-                    cmds,
-                );
-            }
-            _ => {}
         }
     }
 
@@ -481,6 +485,77 @@ fn draw_relic_draft_modal(
                     ui.add_space(6.0);
                 }
             }
+        });
+}
+
+fn draw_pause_modal(
+    ctx: &egui::Context,
+    vm: &UiViewModel<'_>,
+    snap: &wizzed_proto::WorldSnapshot,
+    cmds: &mut Vec<UiCommand>,
+) {
+    let safe_x = vm.safe_insets_pts[1].max(vm.safe_insets_pts[3]);
+    let max_w = (vm.screen_w_pts - safe_x * 2.0 - 28.0).clamp(260.0, 420.0);
+    let progress_line = match &snap.phase {
+        GamePhase::ActiveRun {
+            floor,
+            rooms_cleared,
+            total_combat_rooms,
+            ..
+        } => format!(
+            "Floor {floor} • {rooms_cleared}/{total_combat_rooms} combat rooms cleared"
+        ),
+        GamePhase::RelicDraft { floor, .. } => format!("Floor {floor} • Relic Draft paused"),
+        _ => "Run paused".to_string(),
+    };
+
+    egui::Window::new("GAME PAUSED")
+        .id(egui::Id::new("wizzed_pause_modal"))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .order(egui::Order::Tooltip)
+        .fixed_size(Vec2::new(max_w, 0.0))
+        .max_width(max_w)
+        .show(ctx, |ui| {
+            ui.set_width(max_w);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("GAME PAUSED").strong().size(18.0).color(COL_ACCENT));
+                ui.add_space(4.0);
+                ui.label(RichText::new(progress_line).size(11.5).color(COL_TEXT));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Simulation & idle lobby timeout are frozen. Step away safely anytime.",
+                        )
+                        .size(10.5)
+                        .color(COL_MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    let resume_btn = egui::Button::new(
+                        RichText::new("> RESUME RUN")
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(22, 16, 36)),
+                    )
+                    .fill(COL_ACCENT)
+                    .stroke(Stroke::new(1.5_f32, COL_ACCENT));
+                    if ui.add(resume_btn).clicked() {
+                        cmds.push(UiCommand::SendClientMsg(ClientMsg::SetPaused(false)));
+                    }
+                    if ui
+                        .button(RichText::new("RETURN TO HUB").strong().size(11.5))
+                        .clicked()
+                    {
+                        cmds.push(UiCommand::SendClientMsg(ClientMsg::ReturnToHub));
+                    }
+                });
+            });
         });
 }
 

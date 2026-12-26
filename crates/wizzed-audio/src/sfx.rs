@@ -264,6 +264,7 @@ pub fn event_to_sfx(ev: &SimEvent, cam_x: f32, cam_y: f32) -> Option<(u32, f32, 
             let atten = distance_attenuation(*x, *y, cam_x, cam_y).max(0.65);
             Some((sfx_id::SECRET_FOUND, atten, spatial_pan(*x, cam_x) * 0.5, 1.0))
         }
+        SimEvent::RoomCleared { .. } => Some((sfx_id::SECRET_FOUND, 0.95, 0.0, 1.12)),
         SimEvent::PlayerDown { friendly_fire, .. } => {
             let id = if *friendly_fire {
                 sfx_id::PLAYER_DOWN_FF

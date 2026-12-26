@@ -82,6 +82,7 @@ impl World {
             tick: self.tick,
             time: self.time,
             friendly_fire: self.friendly_fire,
+            paused: self.paused,
             phase: self.phase.clone(),
             map: CompactTileMap {
                 width: self.map.width,
@@ -272,6 +273,7 @@ impl World {
             tick: self.tick,
             time: self.time,
             friendly_fire: self.friendly_fire,
+            paused: self.paused,
             phase: self.phase.clone(),
             map: TileMapSnapshot {
                 width: self.map.width,

@@ -255,6 +255,20 @@ pub(super) struct ActiveSpawnTelegraph {
     pub(super) is_boss: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct StashedPlayer {
+    pub(super) pos: Vec2,
+    pub(super) aim: Vec2,
+    pub(super) hp: f32,
+    pub(super) max_hp: f32,
+    pub(super) alive: bool,
+    pub(super) second_wind_ready: bool,
+    pub(super) relics: Vec<RelicKind>,
+    pub(super) ward_element: Option<Element>,
+    pub(super) ward_hp: f32,
+    pub(super) heal_cd: f32,
+}
+
 pub struct World {
     tick: u64,
     time: f32,
@@ -264,6 +278,7 @@ pub struct World {
     next_text_id: u32,
 
     friendly_fire: bool,
+    paused: bool,
     phase: GamePhase,
     current_floor: u8,
     current_seed: u64,
@@ -284,6 +299,7 @@ pub struct World {
 
     map: DungeonMap,
     players: Vec<Player>,
+    stashed_players: std::collections::HashMap<String, StashedPlayer>,
     enemies: Vec<Enemy>,
     pending_room_spawns: Vec<PendingEnemySpawn>,
     active_telegraphs: Vec<ActiveSpawnTelegraph>,
@@ -335,6 +351,19 @@ impl World {
     pub fn step(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.1);
         self.tick += 1;
+
+        // While paused during an active run / relic draft, freeze all simulation timers,
+        // enemies, projectiles, overlays, and player movement cleanly while still broadcasting
+        // live snapshots (`self.tick` advances so clients stay synced).
+        if self.paused {
+            if !matches!(self.phase, GamePhase::ActiveRun { .. } | GamePhase::RelicDraft { .. }) {
+                self.paused = false;
+            } else {
+                self.clear_player_edge_triggers();
+                return;
+            }
+        }
+
         self.time += dt;
 
         // Decay screen shake & hitstop

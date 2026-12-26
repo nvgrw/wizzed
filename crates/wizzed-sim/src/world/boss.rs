@@ -572,7 +572,7 @@ impl World {
         }
 
         // Check Combat Room clears (must wait for both pending spawns & active summon telegraphs!)
-        let mut newly_cleared = 0u8;
+        let mut newly_cleared_rooms: Vec<(f32, f32, String)> = Vec::new();
         for room in &mut self.map.rooms {
             if room.kind == RoomKind::Combat && room.discovered && !room.cleared {
                 let remaining_enemies = self
@@ -589,14 +589,35 @@ impl World {
                     .any(|t| t.room_id == room.id);
                 if !remaining_enemies && !remaining_pending && !remaining_telegraphs {
                     room.cleared = true;
-                    newly_cleared += 1;
+                    let cx = room.x as f32 + room.w as f32 * 0.5;
+                    let cy = room.y as f32 + room.h as f32 * 0.5;
+                    newly_cleared_rooms.push((cx, cy, room.label.clone()));
                 }
             }
         }
-        if newly_cleared > 0 {
-            self.rooms_cleared = self.rooms_cleared.saturating_add(newly_cleared);
+        if !newly_cleared_rooms.is_empty() {
+            self.rooms_cleared = self.rooms_cleared.saturating_add(newly_cleared_rooms.len() as u8);
             if let GamePhase::ActiveRun { rooms_cleared, .. } = &mut self.phase {
                 *rooms_cleared = self.rooms_cleared;
+            }
+            let total_combat = self.total_combat_rooms;
+            let cleared_now = self.rooms_cleared;
+            for (cx, cy, label) in newly_cleared_rooms {
+                // Anchor floating text above an alive player in/near the room when possible so it's in view!
+                let text_pos = self
+                    .players
+                    .iter()
+                    .find(|p| p.alive)
+                    .map(|p| Vec2::new(p.pos.x, p.pos.y - 0.6))
+                    .unwrap_or_else(|| Vec2::new(cx, cy));
+                self.spawn_floating_text(text_pos, "ROOM CLEARED!", [110, 255, 165], 1.35);
+                self.pending_events.push(SimEvent::RoomCleared {
+                    x: text_pos.x,
+                    y: text_pos.y,
+                    room_label: label,
+                    rooms_cleared: cleared_now,
+                    total_combat_rooms: total_combat,
+                });
             }
         }
 

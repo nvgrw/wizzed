@@ -669,7 +669,9 @@ impl ParticleSystem {
                 self.hitstop_timer = self.hitstop_timer.max(0.06);
                 self.spawn_shockwave(*x, *y, 2.6, [0.76, 0.72, 0.88], 0.30);
             }
-            SimEvent::DoorOpened { x, y } | SimEvent::SecretFound { x, y } => {
+            SimEvent::DoorOpened { x, y }
+            | SimEvent::SecretFound { x, y }
+            | SimEvent::RoomCleared { x, y, .. } => {
                 if !Self::in_range(*x, *y, focus_xz, ev_rad) {
                     return;
                 }

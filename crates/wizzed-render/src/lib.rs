@@ -2022,6 +2022,7 @@ mod tests {
             tick: 0,
             time: 0.0,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             map: TileMapSnapshot {
                 width: 10,
@@ -2174,6 +2175,7 @@ mod tests {
             tick: 10,
             time: 1.5,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             map: TileMapSnapshot {
                 width: 12,
@@ -2447,6 +2449,7 @@ mod tests {
             tick: 1,
             time: 1.0,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             map: TileMapSnapshot {
                 width: 12,
@@ -2603,6 +2606,7 @@ mod tests {
             tick: 1,
             time: 1.0,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             map: TileMapSnapshot {
                 width: 12,
@@ -2819,6 +2823,7 @@ mod tests {
             tick: 1,
             time: 1.0,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::ActiveRun {
                 floor: 1,
                 seed: 77,
@@ -3082,6 +3087,7 @@ mod tests {
             tick: 1,
             time: 1.0,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::ActiveRun {
                 floor: 1,
                 seed: 101,
@@ -3252,6 +3258,7 @@ mod tests {
             tick: 10,
             time: 1.5,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             map: TileMapSnapshot {
                 width: 8,
@@ -3459,6 +3466,59 @@ mod tests {
         );
         ui.push_pointer_gone();
         let _ = ui.run(&vm_hub_mob, None, 0.016);
+
+        // 6. Verify RoomCleared toast & Paused modal on mobile screen bounds
+        snap.phase = GamePhase::ActiveRun {
+            floor: 1,
+            seed: 7,
+            elapsed_secs: 12.0,
+            rooms_cleared: 1,
+            total_combat_rooms: 3,
+        };
+        snap.tick = 42;
+        snap.events = vec![wizzed_proto::SimEvent::RoomCleared {
+            x: 4.0,
+            y: 4.0,
+            room_label: "Meadow".into(),
+            rooms_cleared: 1,
+            total_combat_rooms: 3,
+        }];
+        snap.paused = true;
+        let vm_paused = UiViewModel {
+            snapshot: Some(&snap),
+            local_player_id: Some(1),
+            room_label: "F1 Meadow",
+            backend_fps_label: "WebGPU 60fps",
+            screen_w_pts: 844.0,
+            screen_h_pts: 390.0,
+            pixels_per_point: 3.0,
+            safe_insets_pts: [0.0, 47.0, 21.0, 47.0],
+            time_secs: 4.0,
+            prefs: &prefs,
+            leaderboard: &[],
+            leaderboard_loaded: true,
+            connection_toast: None,
+        };
+        assert!(ui.is_modal_open(Some(&snap), Some(1)));
+        let _ = ui.run(&vm_paused, None, 0.016);
+        let (out_paused, _) = ui.run(&vm_paused, None, 0.016);
+        assert!(
+            ui.transient_toast
+                .as_ref()
+                .map(|t| t.text.contains("ROOM CLEARED!"))
+                .unwrap_or(false),
+            "RoomCleared event must display a ROOM CLEARED! toast banner"
+        );
+        for cs in &out_paused.shapes {
+            let r = cs.shape.visual_bounding_rect();
+            if r.is_positive() && r.width() < vm_paused.screen_w_pts - 1.0 {
+                assert!(
+                    r.min.x >= -2.0 && r.max.x <= vm_paused.screen_w_pts + 2.0,
+                    "Paused modal shape overflowed mobile screen: {:?}",
+                    r
+                );
+            }
+        }
     }
 
     #[test]

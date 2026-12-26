@@ -211,10 +211,28 @@ pub fn draw_hud_panels(
             };
             ui.set_max_width(toolbar_max_w);
             ui.horizontal_wrapped(|ui| {
+                let can_pause = vm
+                    .snapshot
+                    .map(|s| matches!(s.phase, GamePhase::ActiveRun { .. } | GamePhase::RelicDraft { .. }))
+                    .unwrap_or(false);
+                let is_paused = vm.snapshot.map(|s| s.paused).unwrap_or(false);
+
                 if compact {
                     let lbl = if state.toolbar_open { "X MENU" } else { "= MENU" };
                     if ui.button(RichText::new(lbl).strong().size(11.0)).clicked() {
                         state.toolbar_open = !state.toolbar_open;
+                    }
+                }
+                if can_pause {
+                    let pause_lbl = if is_paused { "> RESUME" } else { "|| PAUSE" };
+                    if toggle_btn(ui, pause_lbl, is_paused)
+                        .on_hover_text("Pause run & prevent idle reset to Hub (P)")
+                        .clicked()
+                    {
+                        state.toolbar_open = false;
+                        cmds.push(UiCommand::SendClientMsg(
+                            wizzed_proto::ClientMsg::SetPaused(!is_paused),
+                        ));
                     }
                 }
                 if show_items {

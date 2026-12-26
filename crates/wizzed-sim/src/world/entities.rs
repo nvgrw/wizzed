@@ -11,7 +11,7 @@ use crate::dungeon::{build_hub_map, generate_procedural_floor};
 
 use super::tables::{enemy_stats, prop_stats};
 use super::{
-    fresh_entropy_seed, Enemy, PendingEnemySpawn, Player, Prop, StatDelta, World,
+    fresh_entropy_seed, Enemy, PendingEnemySpawn, Player, Prop, StashedPlayer, StatDelta, World,
     MAX_ACTIONS_PER_TICK, PLAYER_MAX_HP, PLAYER_RADIUS,
 };
 
@@ -26,6 +26,7 @@ impl World {
             next_entity_id: 100,
             next_text_id: 1,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::Hub,
             current_floor: 0,
             current_seed: 0,
@@ -44,6 +45,7 @@ impl World {
             fire_spread_timer: 0.0,
             map,
             players: Vec::new(),
+            stashed_players: std::collections::HashMap::new(),
             enemies: Vec::new(),
             pending_room_spawns: Vec::new(),
             active_telegraphs: Vec::new(),
@@ -81,6 +83,7 @@ impl World {
             next_entity_id: 100,
             next_text_id: 1,
             friendly_fire: true,
+            paused: false,
             phase: GamePhase::ActiveRun {
                 floor,
                 seed,
@@ -105,6 +108,7 @@ impl World {
             fire_spread_timer: 0.0,
             map,
             players: Vec::new(),
+            stashed_players: std::collections::HashMap::new(),
             enemies: Vec::new(),
             pending_room_spawns: Vec::new(),
             active_telegraphs: Vec::new(),
@@ -391,35 +395,69 @@ impl World {
     ) -> PlayerId {
         let id = self.next_player_id;
         self.next_player_id += 1;
-        let pos = self.find_safe_hot_join_pos();
+        let restored = if !matches!(self.phase, GamePhase::Hub) {
+            self.stashed_players.remove(&account_id)
+        } else {
+            None
+        };
+        let pos = restored
+            .as_ref()
+            .map(|s| s.pos)
+            .unwrap_or_else(|| self.find_safe_hot_join_pos());
+        let (aim, hp, max_hp, alive, second_wind_ready, relics, ward_element, ward_hp, heal_cd) =
+            if let Some(s) = restored {
+                (
+                    s.aim,
+                    s.hp,
+                    s.max_hp,
+                    s.alive,
+                    s.second_wind_ready,
+                    s.relics,
+                    s.ward_element,
+                    s.ward_hp,
+                    s.heal_cd,
+                )
+            } else {
+                (
+                    Vec2::new(1.0, 0.0),
+                    PLAYER_MAX_HP,
+                    PLAYER_MAX_HP,
+                    true,
+                    false,
+                    Vec::new(),
+                    None,
+                    0.0,
+                    0.0,
+                )
+            };
         self.players.push(Player {
             id,
             account_id,
             name,
             pos,
             vel: Vec2::ZERO,
-            aim: Vec2::new(1.0, 0.0),
-            hp: PLAYER_MAX_HP,
-            max_hp: PLAYER_MAX_HP,
-            alive: true,
-            second_wind_ready: false,
+            aim,
+            hp,
+            max_hp,
+            alive,
+            second_wind_ready,
             hub_revive_timer: 0.0,
             robe,
             hat,
-            relics: Vec::new(),
+            relics,
             queue: Vec::new(),
             status_wet: 0.0,
             status_burn: 0.0,
             status_frozen: 0.0,
             self_frozen: 0.0,
-            ward_element: None,
-            ward_hp: 0.0,
+            ward_element,
+            ward_hp,
             channeling: None,
             channel_power: 1,
             channel_timer: 0.0,
             channel_just_started: false,
             speed_boost_timer: 0.0,
-            heal_cd: 0.0,
+            heal_cd,
             invuln_timer: 0.0,
             anim_time: 0.0,
             facing_left: false,
@@ -439,6 +477,27 @@ impl World {
     }
 
     pub fn remove_player(&mut self, id: PlayerId) {
+        // Stash player progress during an active/paused run so stepping away on mobile
+        // (tab suspend / WebSocket reconnect) restores exact tile, HP, and relics!
+        if !matches!(self.phase, GamePhase::Hub | GamePhase::GameOver { .. }) {
+            if let Some(p) = self.players.iter().find(|p| p.id == id) {
+                self.stashed_players.insert(
+                    p.account_id.clone(),
+                    StashedPlayer {
+                        pos: p.pos,
+                        aim: p.aim,
+                        hp: p.hp,
+                        max_hp: p.max_hp,
+                        alive: p.alive,
+                        second_wind_ready: p.second_wind_ready,
+                        relics: p.relics.clone(),
+                        ward_element: p.ward_element,
+                        ward_hp: p.ward_hp,
+                        heal_cd: p.heal_cd,
+                    },
+                );
+            }
+        }
         self.players.retain(|p| p.id != id);
         self.sync_solo_second_wind();
 
@@ -473,6 +532,25 @@ impl World {
 
     pub fn set_friendly_fire(&mut self, enabled: bool) {
         self.friendly_fire = enabled;
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused && matches!(self.phase, GamePhase::ActiveRun { .. } | GamePhase::RelicDraft { .. }) {
+            self.paused = true;
+            for p in &mut self.players {
+                p.pending_actions.clear();
+                p.input.move_x = 0.0;
+                p.input.move_y = 0.0;
+                p.input.cast_forward_down = false;
+            }
+        } else if !paused {
+            self.paused = false;
+        }
+    }
+
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     pub fn apply_input(&mut self, id: PlayerId, input: PlayerInput) {
@@ -578,6 +656,10 @@ impl World {
     }
 
     pub(super) fn start_floor(&mut self, seed: u64, floor: u8, keep_relics: bool) {
+        self.paused = false;
+        if !keep_relics {
+            self.stashed_players.clear();
+        }
         self.current_floor = floor;
         self.current_seed = seed;
         self.run_elapsed_secs = 0.0;
@@ -651,6 +733,8 @@ impl World {
     }
 
     pub fn return_to_hub(&mut self) {
+        self.paused = false;
+        self.stashed_players.clear();
         self.map = build_hub_map();
         self.current_floor = 0;
         self.current_seed = 0;
