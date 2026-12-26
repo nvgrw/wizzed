@@ -4,3 +4,5 @@
 *.db-wal
 *.db-shm
 .DS_Store
+docker-compose.override.yml
+AGENTS.local.md

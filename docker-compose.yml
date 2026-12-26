@@ -3,8 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: wizzed
     restart: unless-stopped
+    ports:
+      - "8080:8080"
     environment:
       - WIZZED_BIND=0.0.0.0:8080
       - WIZZED_STATIC_DIR=/app/web
@@ -13,12 +14,6 @@ services:
       - RUST_LOG=wizzed_server=info
     volumes:
       - wizzed-data:/data
-    networks:
-      - vibe-proxy
 
 volumes:
   wizzed-data:
-
-networks:
-  vibe-proxy:
-    external: true

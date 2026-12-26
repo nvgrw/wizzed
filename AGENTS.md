@@ -1,21 +1,19 @@
-# Wizzed — Workspace & Deployment Notes
+# Wizzed — Repository & Architecture Notes
 
-- **Public URL:** `https://h.vangerow.net/wizzed/`
-- **Caddy route:** Registered in `/workspace/vibe/apps/wizzed.caddy` (`redir /wizzed /wizzed/ 308` + `handle_path /wizzed/* { encode zstd gzip; reverse_proxy wizzed:8080 }`) and listed in `/workspace/vibe/www/apps.json`.
-- **Docker network:** Attached to the external DinD Docker network `vibe-proxy` (`restart: unless-stopped`), with SQLite persisted in the `wizzed-data` named volume.
-- **Reload Caddy after route edits:** `docker exec vibe-caddy caddy reload --config /etc/caddy/Caddyfile`
-- **Architecture (Wizzed):** Modular pure-Rust workspace with a minimal HTML/JS/touch/PWA wrapper in `web/` and data-driven `data/*.toml` blueprints/biomes/balance/encounters so all core crates remain clean and native-portable:
-  - `wizzed-proto`: Wire protocol (`PROTOCOL_VERSION = 9`, `BiomeKind`, `SpawnTelegraph`, `CompactWorldSnapshot`, `ClientMsg::SetPaused`, `SimEvent::RoomCleared`, ordered `InputAction` incl. `CastHeal`, dedicated `PropKind::MagmaMine`/`TeslaTurret`), validated `data/*.toml` config loader (`--data-dir` / `WIZZED_DATA_DIR`), and shared pure-Rust `wizzed_proto::movement` (`PLAYER_MAX_SPEED = 5.8`, identical player motion & circle-tile/prop collision shared between `wizzed-sim` and `wizzed-web`).
-  - `wizzed-sim`: Authoritative 20Hz simulation (`src/world/` modular split, `dungeon.rs`, `spells.rs`) featuring spacious `120×90` procedural 5×5 spine-with-branches zones across 6 per-room biomes (`HighlandRuins`, `AutumnSanctuary`, `DesertOasis`, `FrostTundra`, `Catacombs`, `ObsidianCitadel`) plus outdoor `Camp` Hub, encounter-on-entry `0.9s` spawn telegraphs, server-culled anti-peek fog-of-war, 9 shuffle-bag puzzles with automated bypass fuzzer, dual flow-field tactical AI with mass-weighted separation & `0.38s` telegraphed melee windups, 1-tap `HEAL` Mend (`+38 HP` + ally heal + burn cleanse), `0.55s` post-hit i-frames, unified wall-LOS `aoe_reaches`, and high-impact physics props.
-  - `wizzed-render`: Pure-Rust `wgpu 24` True 3D HD-2D renderer (`src/{targets,camera,lighting,scene,hud,pipelines,mesh,models,atlas,particles,preview}.rs` + `src/ui/` pure-Rust `egui-wgpu` HUD/modals/multi-touch + external `shaders/*.wgsl` with shared `prelude.wgsl`), supporting WebGPU, WebGL2 fallback, and native desktop backends.
-  - `wizzed-audio` & `wizzed-audio-worklet`: Zero-allocation seeded 6-biome procedural multi-section composer + stereo PolyBLEP chiptune synthesizer compiled as a standalone zero-`wasm-bindgen` WASM module running directly inside `AudioWorkletProcessor`.
-  - `wizzed-server`: Lock-free single-owner `World` actor (`watch::channel` coalescing snapshots, idle event drain, 60s empty-world Hub auto-reset via `WIZZED_EMPTY_RESET_SECS`, `DbWorker` SQLite thread, WS `4001` `session_replaced` eviction).
-  - `wizzed-web`: Thin `wasm-bindgen` bridge (shared `wizzed_proto::movement` client prediction/reconciliation, 2-snapshot remote interpolation, 60/120fps local beam rotation prediction, auto-face walk + aim override, stride-5 audio command queue, protocol-version auto-reload hook).
-- **Auth abstraction:** `wizzed-server` uses an `IdentityProvider` trait + `AccountStore` trait keyed by opaque `account_id` (currently backed by Cloudflare Access `Cf-Access-Authenticated-User-Email` with a local dev fallback; public snapshots/leaderboard expose only hashed `public_id`).
-- **Headless testing & builds (via cached DinD toolchain `wizzed-toolchain:latest`):**
-  - Unit, simulation, movement-parity, puzzle-fuzzer, PolyBLEP/composer & Naga WGSL → MSL + GLSL ES 3.00 + reflected struct-span/member-offset contract tests:
-    `docker run --rm -v /workspace/wizzed:/workspace/wizzed -v wizzed-cargo-registry:/usr/local/cargo/registry -v wizzed-cargo-target:/workspace/wizzed/target -w /workspace/wizzed wizzed-toolchain:latest cargo test --workspace --exclude wizzed-web --exclude wizzed-audio-worklet`
+> **Public MIT repository:** Keep personal hostnames, reverse-proxy routes, credentials, and host-specific deployment overrides out of tracked files. Put local deployment notes in `AGENTS.local.md` and Compose overrides in `docker-compose.override.yml` (both gitignored).
+
+- **Architecture:** Modular pure-Rust workspace with a minimal HTML/JS/PWA platform wrapper in `web/` and data-driven `data/*.toml` blueprints, biomes, balance, and encounters so core crates stay portable:
+  - `wizzed-proto`: Wire protocol (`PROTOCOL_VERSION = 9`, `BiomeKind`, `SpawnTelegraph`, `CompactWorldSnapshot`, `ClientMsg::SetPaused`, `SimEvent::RoomCleared`, ordered `InputAction`), validated `data/*.toml` config loader (`--data-dir` / `WIZZED_DATA_DIR`), and shared pure-Rust `wizzed_proto::movement` (identical player motion & circle-tile/prop collision shared between `wizzed-sim` and `wizzed-web`).
+  - `wizzed-sim`: Authoritative 20Hz simulation (`src/world/`, `dungeon.rs`, `spells.rs`) featuring `120×90` procedural multi-biome dungeons across 6 biomes plus Camp Hub, encounter-on-entry spawn telegraphs, server-culled anti-peek fog-of-war, shuffle-bag puzzles with bypass fuzzing, dual flow-field tactical AI, pause & reconnect player-state stashing, and physics-driven elemental alchemy.
+  - `wizzed-render`: Pure-Rust `wgpu 24` True 3D HD-2D renderer (`src/{targets,camera,lighting,scene,hud,pipelines,mesh,models,atlas,particles,preview}.rs`, `src/ui/` pure-Rust `egui-wgpu` HUD/modals/multi-touch, and `shaders/*.wgsl`), supporting WebGPU, WebGL2 fallback, and native desktop backends.
+  - `wizzed-audio` & `wizzed-audio-worklet`: Zero-allocation seeded 6-biome procedural synthesizer & SFX engine compiled as a standalone WASM `AudioWorkletProcessor`.
+  - `wizzed-server`: Single-owner `World` actor (`watch::channel` coalescing snapshots, 60s empty-world Hub auto-reset via `WIZZED_EMPTY_RESET_SECS` suspended while paused, SQLite `DbWorker`, WS `4001` `session_replaced` eviction).
+  - `wizzed-web`: Thin `wasm-bindgen` bridge (shared movement prediction/reconciliation, remote interpolation, local beam rotation prediction, stride-5 audio command queue, protocol-version auto-reload).
+- **Auth abstraction:** `wizzed-server` uses `IdentityProvider` + `AccountStore` traits keyed by opaque `account_id` (supports reverse-proxy `Cf-Access-Authenticated-User-Email` header or local dev guest fallback via `WIZZED_ALLOW_DEV_AUTH`; public snapshots/leaderboards expose only hashed `public_id`).
+- **Build & Test:**
+  - Quick start with Docker Compose: `docker compose up --build` (serves on `http://localhost:8080`).
+  - Pre-baked toolchain image (optional, for fast local tests): `docker build -f Dockerfile.toolchain -t wizzed-toolchain:latest .`
+  - Unit, simulation, movement-parity, puzzle-fuzzer, audio & Naga WGSL/MSL/GLSL tests:
+    `cargo test --workspace --exclude wizzed-web --exclude wizzed-audio-worklet`
   - Headless 2-player dungeon playthrough:
-    `docker run --rm -v /workspace/wizzed:/workspace/wizzed -v wizzed-cargo-registry:/usr/local/cargo/registry -v wizzed-cargo-target:/workspace/wizzed/target -w /workspace/wizzed wizzed-toolchain:latest cargo run -p wizzed-sim --example sim_runner`
-  - Production build & deploy:
-    `cd /workspace/wizzed && docker compose up -d --build`
+    `cargo run -p wizzed-sim --example sim_runner`
