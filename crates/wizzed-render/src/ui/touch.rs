@@ -109,14 +109,14 @@ impl TouchOverlay {
 
     fn compute_layout(&self, w: f32, h: f32, safe: [f32; 4]) -> (Vec<CircleBtn>, Vec<RectBtn>, CircleBtn) {
         let [_, sar, sab, _] = safe;
-        let scale = (h.min(w) / 390.0).clamp(0.80, 1.15);
-        let cast_r = 40.0 * scale;
-        let el_r = 25.0 * scale;
-        let cast_c = Pos2::new(w - sar - 18.0 - cast_r, h - sab - 16.0 - cast_r);
+        let scale = (h.min(w) / 390.0).clamp(0.76, 1.12);
+        let cast_r = 38.0 * scale;
+        let el_r = 22.0 * scale;
+        let cast_c = Pos2::new(w - sar - 16.0 - cast_r, h - sab - 16.0 - cast_r);
 
-        // Curved 4-element arc above-left of the CAST orb
-        let arc_r = 104.0 * scale;
-        let angles_deg = [182.0_f32, 148.0, 114.0, 80.0];
+        // Curved 4-element arc cleanly above-left of CAST (160°..76° -> zero overlap with SELF/AREA/HEAL!)
+        let arc_r = 114.0 * scale;
+        let angles_deg = [160.0_f32, 132.0, 104.0, 76.0];
         let elems = [Element::Fire, Element::Ice, Element::Shock, Element::Shield];
         let mut circles = Vec::with_capacity(4);
         for (&ang, &el) in angles_deg.iter().zip(elems.iter()) {
@@ -132,34 +132,36 @@ impl TouchOverlay {
             });
         }
 
-        let aux_w = 46.0 * scale;
-        let aux_h = 30.0 * scale;
+        let aux_w = 44.0 * scale;
+        let aux_h = 26.0 * scale;
         let gap = 6.0 * scale;
         let heal_w = 48.0 * scale;
-        let heal_h = 38.0 * scale;
+        let heal_h = 36.0 * scale;
 
-        // Emerald HEAL button immediately left of CAST
+        // Emerald HEAL button cleanly left of CAST bottom-half
         let heal_rect = Rect::from_center_size(
-            Pos2::new(cast_c.x - cast_r - 10.0 * scale - heal_w * 0.5, cast_c.y + 4.0 * scale),
+            Pos2::new(cast_c.x - cast_r - 12.0 * scale - heal_w * 0.5, cast_c.y + 16.0 * scale),
             Vec2::new(heal_w, heal_h),
         );
-        // SELF & AREA stacked left of HEAL
+        // SELF & AREA stacked neatly left of HEAL (strictly below FIRE at dy = -39)
         let self_rect = Rect::from_center_size(
-            Pos2::new(heal_rect.min.x - gap - aux_w * 0.5, heal_rect.min.y + aux_h * 0.35),
+            Pos2::new(heal_rect.min.x - gap - aux_w * 0.5, cast_c.y + 4.0 * scale),
             Vec2::new(aux_w, aux_h),
         );
         let area_rect = Rect::from_center_size(
             Pos2::new(self_rect.center().x, self_rect.max.y + gap + aux_h * 0.5),
             Vec2::new(aux_w, aux_h),
         );
-        // CLR & USE tucked neatly above CAST
+        // CLR & USE tucked neatly between CAST and the upper arc
+        let small_w = 38.0 * scale;
+        let small_h = 24.0 * scale;
         let clr_rect = Rect::from_center_size(
-            Pos2::new(cast_c.x - aux_w * 0.52, cast_c.y - cast_r - gap - aux_h * 0.5),
-            Vec2::new(aux_w * 0.88, aux_h * 0.85),
+            Pos2::new(cast_c.x - small_w * 0.56, cast_c.y - cast_r - 10.0 * scale - small_h * 0.5),
+            Vec2::new(small_w, small_h),
         );
         let use_rect = Rect::from_center_size(
-            Pos2::new(cast_c.x + aux_w * 0.52, clr_rect.center().y),
-            Vec2::new(aux_w * 0.88, aux_h * 0.85),
+            Pos2::new(cast_c.x + small_w * 0.56, clr_rect.center().y),
+            Vec2::new(small_w, small_h),
         );
 
         let rects = vec![
@@ -175,6 +177,20 @@ impl TouchOverlay {
             radius: cast_r,
         };
         (circles, rects, cast_btn)
+    }
+
+    #[cfg(test)]
+    pub fn debug_layout_rects(&self, w: f32, h: f32, safe: [f32; 4]) -> Vec<Rect> {
+        let (circles, rects, cast_btn) = self.compute_layout(w, h, safe);
+        let mut out = Vec::new();
+        for c in circles {
+            out.push(Rect::from_center_size(c.center, Vec2::splat(c.radius * 2.0)));
+        }
+        for r in rects {
+            out.push(r.rect);
+        }
+        out.push(Rect::from_center_size(cast_btn.center, Vec2::splat(cast_btn.radius * 2.0)));
+        out
     }
 
     /// Process a touch pointer down event; returns `(consumed, Option<InputAction>)`.

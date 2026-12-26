@@ -3416,8 +3416,8 @@ mod tests {
         assert!(st.move_x > 0.9 && st.aim_x > 0.9);
 
         // Simultaneously right thumb taps CAST orb -> cast_down true, release fires Forward cast!
-        let cast_x = w - safe[1] - 18.0 - 40.0;
-        let cast_y = h - safe[2] - 16.0 - 40.0;
+        let cast_x = w - safe[1] - 16.0 - 38.0;
+        let cast_y = h - safe[2] - 16.0 - 38.0;
         let (c_cast, _, _) = touch.on_pointer_down(2, TouchOverlay::pos(cast_x, cast_y), w, h, safe);
         assert!(c_cast);
         assert!(touch.current_input().cast_down);
@@ -3427,6 +3427,26 @@ mod tests {
         assert!(!touch.current_input().cast_down);
         // Left stick must still be active!
         assert!(touch.current_input().move_x > 0.9);
+
+        // Verify ZERO touch control buttons overlap on iPhone landscape & portrait!
+        for (tw, th, tsafe) in [
+            (844.0_f32, 390.0_f32, [0.0, 47.0, 21.0, 47.0]),
+            (932.0_f32, 430.0_f32, [0.0, 59.0, 21.0, 59.0]),
+            (390.0_f32, 844.0_f32, [47.0, 0.0, 34.0, 0.0]),
+        ] {
+            let rects = touch.debug_layout_rects(tw, th, tsafe);
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let inter = rects[i].intersect(rects[j]);
+                    assert!(
+                        !inter.is_positive(),
+                        "Touch buttons {i} and {j} overlapped on {tw}x{th}: {:?} vs {:?}",
+                        rects[i],
+                        rects[j]
+                    );
+                }
+            }
+        }
 
         touch.reset();
         assert_eq!(touch.current_input().move_x, 0.0);

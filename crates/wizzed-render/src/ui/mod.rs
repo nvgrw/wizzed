@@ -418,7 +418,10 @@ impl UiState {
             self.touch.reset();
         }
 
-        let raw_input = egui::RawInput {
+        let ppp = vm.pixels_per_point.clamp(0.5, 4.0);
+        self.ctx.set_pixels_per_point(ppp);
+
+        let mut raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
                 Vec2::new(vm.screen_w_pts.max(1.0), vm.screen_h_pts.max(1.0)),
@@ -430,6 +433,9 @@ impl UiState {
             focused: true,
             ..Default::default()
         };
+        if let Some(vp) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.native_pixels_per_point = Some(ppp);
+        }
 
         let mut cmds: Vec<UiCommand> = Vec::new();
         let mut ime_focused_now = false;

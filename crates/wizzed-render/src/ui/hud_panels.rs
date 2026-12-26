@@ -23,19 +23,19 @@ pub fn draw_hud_panels(
     let [sat, _sar, sab, sal] = vm.safe_insets_pts;
     let compact = vm.screen_w_pts < 760.0 || vm.prefs.is_coarse_pointer;
 
-    // 1. Top-Left HUD Stack (status card + relics popover + collapsible toolbar)
+    // 1. Top-Left HUD Stack (compact 218pt status card + relics popover + collapsible toolbar)
     egui::Area::new(egui::Id::new("wizzed_hud_top_left"))
         .fixed_pos(Pos2::new(sal + 8.0, sat + 8.0))
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            ui.set_max_width((vm.screen_w_pts - sal - 130.0).max(200.0));
-
+            let panel_w = 218.0_f32;
             Frame::NONE
                 .fill(COL_BG_PANEL)
                 .stroke(Stroke::new(2.0_f32, COL_BORDER))
                 .inner_margin(Margin::symmetric(9, 7))
                 .show(ui, |ui| {
-                    ui.set_min_width(210.0);
+                    ui.set_width(panel_w);
+                    ui.set_max_width(panel_w);
 
                     // Title + Room badge + Backend/FPS badge
                     ui.horizontal(|ui| {
@@ -57,7 +57,7 @@ pub fn draw_hud_panels(
                     // Local HP + Ward bar
                     let (hp_ratio, ward_ratio, hp_text, status_chips, relics) =
                         extract_local_status(vm);
-                    let bar_w = 212.0;
+                    let bar_w = panel_w;
                     let bar_h = 16.0;
                     let (bar_rect, _) =
                         ui.allocate_exact_size(Vec2::new(bar_w, bar_h), Sense::hover());
@@ -204,6 +204,12 @@ pub fn draw_hud_panels(
 
             // Toolbar (collapsible on mobile/compact screens, expanded on wide desktop)
             let show_items = !compact || state.toolbar_open;
+            let toolbar_max_w = if compact {
+                (vm.screen_w_pts - sal - 260.0).clamp(218.0, 340.0)
+            } else {
+                (vm.screen_w_pts - sal - 160.0).max(260.0)
+            };
+            ui.set_max_width(toolbar_max_w);
             ui.horizontal_wrapped(|ui| {
                 if compact {
                     let lbl = if state.toolbar_open { "X MENU" } else { "= MENU" };
@@ -314,15 +320,19 @@ pub fn draw_hud_panels(
                         });
                 });
         } else if matches!(snap.phase, GamePhase::Hub) && !modal_open {
+            // Keep Hub summon prompt neatly centered in the open gap between top-left HUD & top-right minimap
+            let avail_center = (vm.screen_w_pts - sal - _sar - 380.0).clamp(180.0, 340.0);
+            let banner_offset_x = if compact { 28.0 } else { 0.0 };
             egui::Area::new(egui::Id::new("wizzed_summon_banner"))
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, sat + 12.0))
+                .anchor(Align2::CENTER_TOP, Vec2::new(banner_offset_x, sat + 8.0))
                 .order(egui::Order::Middle)
                 .show(ctx, |ui| {
                     Frame::NONE
                         .fill(COL_BG_PANEL)
                         .stroke(Stroke::new(2.0_f32, COL_BORDER_HI))
-                        .inner_margin(Margin::symmetric(12, 6))
+                        .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
+                            ui.set_max_width(avail_center);
                             let txt = if snap.players_on_summon > 0 {
                                 format!(
                                     "SUMMONING RUN... ({}/{})",
@@ -330,11 +340,11 @@ pub fn draw_hud_panels(
                                     snap.players.len().max(1)
                                 )
                             } else {
-                                "STEP ON THE CENTER SUMMON CIRCLE TO START A RUN".to_string()
+                                "STEP ON SUMMON CIRCLE TO START".to_string()
                             };
-                            ui.label(RichText::new(txt).strong().size(11.0).color(COL_ACCENT));
-                            let bw = 240.0;
-                            let (rect, _) = ui.allocate_exact_size(Vec2::new(bw, 6.0), Sense::hover());
+                            ui.label(RichText::new(txt).strong().size(10.5).color(COL_ACCENT));
+                            let bw = avail_center.min(220.0);
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(bw, 5.0), Sense::hover());
                             let p = ui.painter();
                             p.rect_filled(rect, 1.0, Color32::from_rgb(22, 16, 40));
                             let frac = snap.summon_progress.clamp(0.0, 1.0);
