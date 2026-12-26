@@ -13,7 +13,7 @@ use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Stroke
 use serde::{Deserialize, Serialize};
 use wizzed_proto::{
     ClientMsg, Element, GamePhase, InputAction, LeaderboardEntry, PlayerId, RelicKind, RobeColor,
-    WizardHat, WorldSnapshot,
+    RoomKind, SimEvent, WizardHat, WorldSnapshot,
 };
 
 pub use touch::{TouchInputOut, TouchOverlay};
@@ -123,6 +123,15 @@ pub struct UiToast {
     pub clickable: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct RoomBanner {
+    pub title: String,
+    pub subtitle: String,
+    pub remaining_secs: f32,
+    pub total_secs: f32,
+    pub is_complete: bool,
+}
+
 /// Read-only per-frame view model passed into [`UiState::run`].
 pub struct UiViewModel<'a> {
     pub snapshot: Option<&'a WorldSnapshot>,
@@ -158,13 +167,16 @@ pub struct UiState {
     pub preview_yaw: f32,
     pub preview_dragging: bool,
 
-    // Smooth HP trail & transient toasts
+    // Smooth HP trail, room clear celebration banner & transient toasts
     pub hp_trail_ratio: f32,
+    pub room_banner: Option<RoomBanner>,
     pub transient_toast: Option<UiToast>,
     pub owned_relics: Vec<RelicKind>,
     pub relics_initialized: bool,
     pub picked_draft_key: Option<(u8, [RelicKind; 3])>,
-    last_event_tick: u64,
+    last_event_tick: Option<u64>,
+    run_banner_key: Option<(u8, u64)>,
+    announced_cleared_rooms: Vec<u8>,
 
     // Platform input routing state
     raw_events: Vec<egui::Event>,
@@ -201,11 +213,14 @@ impl UiState {
             preview_yaw: 0.38,
             preview_dragging: false,
             hp_trail_ratio: 1.0,
+            room_banner: None,
             transient_toast: None,
             owned_relics: Vec::new(),
             relics_initialized: false,
             picked_draft_key: None,
-            last_event_tick: 0,
+            last_event_tick: None,
+            run_banner_key: None,
+            announced_cleared_rooms: Vec::new(),
             raw_events: Vec::with_capacity(32),
             modifiers: egui::Modifiers::NONE,
             wants_pointer: false,
@@ -246,6 +261,189 @@ impl UiState {
             is_relic,
             clickable: false,
         });
+    }
+
+    pub fn show_room_banner(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        secs: f32,
+        is_complete: bool,
+    ) {
+        let total = secs.max(1.0);
+        self.room_banner = Some(RoomBanner {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            remaining_secs: total,
+            total_secs: total,
+            is_complete,
+        });
+    }
+
+    /// Observe an authoritative snapshot immediately upon receipt (safe to call both on WebSocket
+    /// arrival and during `UiState::run`). Deduplicates by `snap.tick` and combines event-driven
+    /// triggers with an authoritative `room.cleared` state-diff fallback so a `ROOM CLEARED!`
+    /// banner can never be lost if multiple ticks coalesce between render frames.
+    pub fn observe_snapshot(&mut self, snap: &WorldSnapshot) {
+        if self.last_event_tick == Some(snap.tick) {
+            return;
+        }
+        self.last_event_tick = Some(snap.tick);
+
+        let run_key = match &snap.phase {
+            GamePhase::Hub => None,
+            GamePhase::ActiveRun { floor, seed, .. }
+            | GamePhase::Victory { floor, seed, .. }
+            | GamePhase::GameOver { floor, seed, .. } => Some((*floor, *seed)),
+            GamePhase::RelicDraft { floor, .. } => Some((
+                *floor,
+                self.run_banner_key
+                    .filter(|(f, _)| *f == *floor)
+                    .map(|(_, s)| s)
+                    .unwrap_or(0),
+            )),
+        };
+
+        let has_room_cleared_event = snap
+            .events
+            .iter()
+            .any(|ev| matches!(ev, SimEvent::RoomCleared { .. }));
+
+        match run_key {
+            None => {
+                self.run_banner_key = None;
+                self.announced_cleared_rooms.clear();
+            }
+            Some(key) if self.run_banner_key != Some(key) => {
+                self.run_banner_key = Some(key);
+                self.announced_cleared_rooms.clear();
+                // Establish baseline for rooms already cleared before hot-join (unless cleared this tick).
+                if !has_room_cleared_event {
+                    for r in &snap.map.rooms {
+                        if r.kind == RoomKind::Combat && r.cleared {
+                            self.announced_cleared_rooms.push(r.id);
+                        }
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+
+        let mut fired_clear_banner = false;
+        for ev in &snap.events {
+            if let SimEvent::RoomCleared {
+                room_label,
+                rooms_cleared,
+                total_combat_rooms,
+                ..
+            } = ev
+            {
+                for r in &snap.map.rooms {
+                    if r.kind == RoomKind::Combat
+                        && r.cleared
+                        && !self.announced_cleared_rooms.contains(&r.id)
+                    {
+                        self.announced_cleared_rooms.push(r.id);
+                    }
+                }
+                let is_all = *total_combat_rooms > 0 && *rooms_cleared >= *total_combat_rooms;
+                let (title, subtitle, dur) = if is_all {
+                    (
+                        "ALL CHAMBERS CLEARED!",
+                        format!("{room_label} • {rooms_cleared}/{total_combat_rooms}"),
+                        4.0,
+                    )
+                } else if *total_combat_rooms > 0 {
+                    (
+                        "ROOM CLEARED!",
+                        format!("{room_label} • {rooms_cleared}/{total_combat_rooms} Chambers"),
+                        3.6,
+                    )
+                } else {
+                    ("ROOM CLEARED!", room_label.clone(), 3.6)
+                };
+                self.show_room_banner(title, subtitle, dur, is_all);
+                fired_clear_banner = true;
+            }
+        }
+
+        if !fired_clear_banner && run_key.is_some() {
+            // Authoritative state-diff fallback: if any combat chamber transitioned to `cleared`
+            // (even across dropped/resynced events), guarantee the ROOM CLEARED banner still shows!
+            let mut newly_cleared: Option<(u8, String)> = None;
+            for r in &snap.map.rooms {
+                if r.kind == RoomKind::Combat
+                    && r.cleared
+                    && !self.announced_cleared_rooms.contains(&r.id)
+                {
+                    self.announced_cleared_rooms.push(r.id);
+                    newly_cleared = Some((r.id, r.label.clone()));
+                }
+            }
+            if let Some((_, room_label)) = newly_cleared {
+                let (rooms_cleared, total_combat_rooms) = match &snap.phase {
+                    GamePhase::ActiveRun {
+                        rooms_cleared,
+                        total_combat_rooms,
+                        ..
+                    } => (*rooms_cleared, *total_combat_rooms),
+                    GamePhase::RelicDraft { .. } => {
+                        let n = snap
+                            .map
+                            .rooms
+                            .iter()
+                            .filter(|r| r.kind == RoomKind::Combat && r.cleared)
+                            .count() as u8;
+                        (n, n)
+                    }
+                    _ => {
+                        let n = snap
+                            .map
+                            .rooms
+                            .iter()
+                            .filter(|r| r.kind == RoomKind::Combat && r.cleared)
+                            .count() as u8;
+                        (n, 0)
+                    }
+                };
+                let is_all = total_combat_rooms > 0 && rooms_cleared >= total_combat_rooms;
+                let (title, subtitle, dur) = if is_all {
+                    (
+                        "ALL CHAMBERS CLEARED!",
+                        format!("{room_label} • {rooms_cleared}/{total_combat_rooms}"),
+                        4.0,
+                    )
+                } else if total_combat_rooms > 0 {
+                    (
+                        "ROOM CLEARED!",
+                        format!("{room_label} • {rooms_cleared}/{total_combat_rooms} Chambers"),
+                        3.6,
+                    )
+                } else {
+                    ("ROOM CLEARED!", room_label, 3.6)
+                };
+                self.show_room_banner(title, subtitle, dur, is_all);
+                fired_clear_banner = true;
+            }
+        }
+
+        if !fired_clear_banner {
+            if snap
+                .events
+                .iter()
+                .any(|ev| matches!(ev, SimEvent::DoorOpened { .. }))
+            {
+                let room_name = snap
+                    .map
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == snap.map.active_room_id)
+                    .map(|r| r.label.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Path Ahead Open".to_string());
+                self.show_room_banner("GATE UNLOCKED!", room_name, 2.8, false);
+            }
+        }
     }
 
     pub fn toggle_guide(&mut self) {
@@ -377,6 +575,12 @@ impl UiState {
         if self.show_loadout && !self.preview_dragging {
             self.preview_yaw = (self.preview_yaw + dt * 0.72) % std::f32::consts::TAU;
         }
+        if let Some(b) = &mut self.room_banner {
+            b.remaining_secs -= dt;
+            if b.remaining_secs <= 0.0 {
+                self.room_banner = None;
+            }
+        }
         if let Some(t) = &mut self.transient_toast {
             t.remaining_secs -= dt;
             if t.remaining_secs <= 0.0 {
@@ -384,32 +588,9 @@ impl UiState {
             }
         }
 
-        // Track new relic pickups & combat room clears for automatic golden toast notifications & smooth HP trail
+        // Track new relic pickups & combat room clears for celebration banners & smooth HP trail
         if let Some(snap) = vm.snapshot {
-            if snap.tick != self.last_event_tick {
-                self.last_event_tick = snap.tick;
-                for ev in &snap.events {
-                    if let wizzed_proto::SimEvent::RoomCleared {
-                        room_label,
-                        rooms_cleared,
-                        total_combat_rooms,
-                        ..
-                    } = ev
-                    {
-                        let msg = if *total_combat_rooms > 0 && *rooms_cleared >= *total_combat_rooms
-                        {
-                            format!("ALL CHAMBERS CLEARED! ({room_label})")
-                        } else if *total_combat_rooms > 0 {
-                            format!(
-                                "ROOM CLEARED! {room_label} ({rooms_cleared}/{total_combat_rooms})"
-                            )
-                        } else {
-                            format!("ROOM CLEARED! {room_label}")
-                        };
-                        self.show_toast(msg, 3.6, true);
-                    }
-                }
-            }
+            self.observe_snapshot(snap);
             if !matches!(snap.phase, GamePhase::RelicDraft { .. }) {
                 self.picked_draft_key = None;
             }
@@ -504,7 +685,10 @@ impl UiState {
             // 3. Modals (Wizard Loadout + 3D Preview + Leaderboard, Relic Draft, Spell Guide, Victory/Game Over)
             ime_focused_now = modals::draw_modals(self, ctx, vm, preview_tex, &mut cmds);
 
-            // 4. Connection / Relic / Pointer-Lock Toast banner
+            // 4. Dedicated Top-Center Room Cleared / Gate Unlocked celebration banner
+            hud_panels::draw_room_banner(self, ctx, vm);
+
+            // 5. Connection / Relic / Pointer-Lock Toast banner
             hud_panels::draw_toast(self, ctx, vm, &mut cmds);
         });
 

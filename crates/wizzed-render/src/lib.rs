@@ -3467,7 +3467,8 @@ mod tests {
         ui.push_pointer_gone();
         let _ = ui.run(&vm_hub_mob, None, 0.016);
 
-        // 6. Verify RoomCleared toast & Paused modal on mobile screen bounds
+        // 6. Verify RoomCleared celebration banner (including coalesced-tick & state-diff resilience)
+        //    and Paused modal on mobile screen bounds
         snap.phase = GamePhase::ActiveRun {
             floor: 1,
             seed: 7,
@@ -3483,6 +3484,11 @@ mod tests {
             rooms_cleared: 1,
             total_combat_rooms: 3,
         }];
+        // Simulate 2 WebSocket snapshots arriving before a single `rAF` frame (tick 42 observed,
+        // then tick 43 overwrites `snap.events` with `[]` before `ui.run()` executes!).
+        ui.observe_snapshot(&snap);
+        snap.tick = 43;
+        snap.events.clear();
         snap.paused = true;
         let vm_paused = UiViewModel {
             snapshot: Some(&snap),
@@ -3503,22 +3509,62 @@ mod tests {
         let _ = ui.run(&vm_paused, None, 0.016);
         let (out_paused, _) = ui.run(&vm_paused, None, 0.016);
         assert!(
-            ui.transient_toast
+            ui.room_banner
                 .as_ref()
-                .map(|t| t.text.contains("ROOM CLEARED!"))
+                .map(|b| b.title == "ROOM CLEARED!" && b.subtitle.contains("Meadow"))
                 .unwrap_or(false),
-            "RoomCleared event must display a ROOM CLEARED! toast banner"
+            "RoomCleared event must display the dedicated ROOM CLEARED! banner even when a later tick overwrites snap.events before frame()"
         );
         for cs in &out_paused.shapes {
             let r = cs.shape.visual_bounding_rect();
             if r.is_positive() && r.width() < vm_paused.screen_w_pts - 1.0 {
                 assert!(
                     r.min.x >= -2.0 && r.max.x <= vm_paused.screen_w_pts + 2.0,
-                    "Paused modal shape overflowed mobile screen: {:?}",
+                    "Paused modal / banner shape overflowed mobile screen: {:?}",
                     r
                 );
             }
         }
+
+        // 7. Verify state-diff fallback: combat room flipping `cleared = true` with empty events
+        //    still triggers the ROOM CLEARED! banner, and never double-fires on subsequent ticks.
+        ui.room_banner = None;
+        snap.paused = false;
+        snap.tick = 44;
+        snap.map.rooms.push(wizzed_proto::RoomInfo {
+            id: 3,
+            kind: RoomKind::Combat,
+            x: 10,
+            y: 10,
+            w: 18,
+            h: 12,
+            discovered: true,
+            cleared: true,
+            label: "Brambles".into(),
+            biome: BiomeKind::HighlandRuins,
+        });
+        snap.phase = GamePhase::ActiveRun {
+            floor: 1,
+            seed: 7,
+            elapsed_secs: 25.0,
+            rooms_cleared: 2,
+            total_combat_rooms: 3,
+        };
+        ui.observe_snapshot(&snap);
+        assert!(
+            ui.room_banner
+                .as_ref()
+                .map(|b| b.title == "ROOM CLEARED!" && b.subtitle.contains("Brambles"))
+                .unwrap_or(false),
+            "Combat room transitioning to cleared=true must trigger ROOM CLEARED! banner even without SimEvent"
+        );
+        ui.room_banner = None;
+        snap.tick = 45;
+        ui.observe_snapshot(&snap);
+        assert!(
+            ui.room_banner.is_none(),
+            "Already-announced cleared room must not re-trigger banner on subsequent ticks"
+        );
     }
 
     #[test]

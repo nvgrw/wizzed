@@ -460,6 +460,83 @@ pub fn draw_hud_panels(
     }
 }
 
+pub fn draw_room_banner(
+    state: &UiState,
+    ctx: &egui::Context,
+    vm: &UiViewModel<'_>,
+) {
+    let Some(banner) = &state.room_banner else {
+        return;
+    };
+    let elapsed = (banner.total_secs - banner.remaining_secs).max(0.0);
+    let fade_in = (elapsed / 0.18).clamp(0.0, 1.0);
+    let fade_out = (banner.remaining_secs / 0.55).clamp(0.0, 1.0);
+    let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+    if alpha <= 0.01 {
+        return;
+    }
+
+    let [sat, _sar, _sab, _sal] = vm.safe_insets_pts;
+    let base_y = if vm.screen_w_pts >= 680.0 {
+        sat + 12.0
+    } else {
+        sat + 78.0
+    };
+    let slide_y = (1.0 - fade_in) * -10.0;
+    let max_w = (vm.screen_w_pts - 40.0).clamp(200.0, 340.0);
+
+    let accent = if banner.is_complete { COL_ACCENT } else { COL_HEAL };
+    let border_col = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        (alpha * 255.0).round() as u8,
+    );
+    let bg_col = Color32::from_rgba_unmultiplied(16, 12, 30, (alpha * 238.0).round() as u8);
+    let title_col = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        (alpha * 255.0).round() as u8,
+    );
+    let sub_col = Color32::from_rgba_unmultiplied(
+        COL_TEXT.r(),
+        COL_TEXT.g(),
+        COL_TEXT.b(),
+        (alpha * 235.0).round() as u8,
+    );
+
+    egui::Area::new(egui::Id::new("wizzed_room_banner"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, base_y + slide_y))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(bg_col)
+                .stroke(Stroke::new(2.0_f32, border_col))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(18, 8))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(&banner.title)
+                                .strong()
+                                .size(16.0)
+                                .color(title_col),
+                        );
+                        if !banner.subtitle.is_empty() {
+                            ui.label(
+                                RichText::new(&banner.subtitle)
+                                    .size(11.0)
+                                    .color(sub_col),
+                            );
+                        }
+                    });
+                });
+        });
+}
+
 pub fn draw_toast(
     state: &mut UiState,
     ctx: &egui::Context,

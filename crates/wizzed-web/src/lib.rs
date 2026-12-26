@@ -7,8 +7,8 @@ use wizzed_proto::movement::{
 };
 use wizzed_proto::{
     BiomeKind, ChannelKind, Element, EnemyKind, EntityId, GamePhase, LeaderboardEntry, PlayerId,
-    PropKind, RelicKind, RobeColor, RoomKind, ServerMsg, TileKind, TileMapSnapshot, WorldSnapshot,
-    PROTOCOL_VERSION,
+    PropKind, RelicKind, RobeColor, RoomKind, ServerMsg, SimEvent, TileKind, TileMapSnapshot,
+    WorldSnapshot, PROTOCOL_VERSION,
 };
 use wizzed_render::{
     ActiveBackend, HostPrefs, KeymapPreset, Renderer, UiCommand, UiState, UiViewModel,
@@ -208,6 +208,7 @@ pub struct WizzedWebClient {
     fallback_audio_active: bool,
     reload_needed: bool,
     pending_audio_cmds: Vec<i32>,
+    pending_frame_events: Vec<SimEvent>,
     last_bgm_cmd: Option<(u32, u32)>,
     last_beam_cmd: Option<(bool, u32, i32)>,
     last_biome_cmd: Option<(u8, u32)>,
@@ -303,6 +304,7 @@ fn build_web_client(renderer: Renderer, sample_rate: f32) -> WizzedWebClient {
         fallback_audio_active: false,
         reload_needed: false,
         pending_audio_cmds: Vec::with_capacity(64),
+        pending_frame_events: Vec::with_capacity(16),
         last_bgm_cmd: None,
         last_beam_cmd: None,
         last_biome_cmd: None,
@@ -896,6 +898,7 @@ impl WizzedWebClient {
                 self.last_bgm_cmd = None;
                 self.last_beam_cmd = None;
                 self.last_biome_cmd = None;
+                self.pending_frame_events.clear();
                 self.ui.sync_profile(
                     account.display_name.clone(),
                     account.robe,
@@ -956,7 +959,23 @@ impl WizzedWebClient {
                     (pitch * 1000.0).round() as i32,
                 ]);
             }
+            // Buffer events across coalesced 20Hz snapshots so 3D particles never drop a tick's
+            // bursts if 2+ WebSocket frames arrive between consecutive `requestAnimationFrame`s.
+            let high_priority = matches!(
+                ev,
+                SimEvent::RoomCleared { .. }
+                    | SimEvent::DoorOpened { .. }
+                    | SimEvent::SecretFound { .. }
+                    | SimEvent::BossWardBreak { .. }
+                    | SimEvent::RunVictory { .. }
+            );
+            if self.pending_frame_events.len() < 64 || high_priority {
+                self.pending_frame_events.push(ev.clone());
+            }
         }
+        // Observe snapshot immediately in UI state so `RoomCleared` / `DoorOpened` banners
+        // never get overwritten by a subsequent WebSocket tick before `frame()` runs!
+        self.ui.observe_snapshot(snap);
 
         // 1b. Continuous channeled beam -> kind 3: [3, active, beam_kind, pan_milli, 0]
         let beam_source: Option<(ChannelKind, f32)> = local_channeling
@@ -1793,6 +1812,10 @@ impl WizzedWebClient {
             }
         };
         self.room_label = room_label;
+
+        if !self.pending_frame_events.is_empty() {
+            snap.events = std::mem::take(&mut self.pending_frame_events);
+        }
 
         let conn_toast = self
             .connection_toast

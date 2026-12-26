@@ -603,13 +603,19 @@ impl World {
             let total_combat = self.total_combat_rooms;
             let cleared_now = self.rooms_cleared;
             for (cx, cy, label) in newly_cleared_rooms {
-                // Anchor floating text above an alive player in/near the room when possible so it's in view!
+                // Anchor floating text above an alive player nearest the cleared room so it's in view!
+                let center = Vec2::new(cx, cy);
                 let text_pos = self
                     .players
                     .iter()
-                    .find(|p| p.alive)
+                    .filter(|p| p.alive)
+                    .min_by(|a, b| {
+                        a.pos
+                            .distance_squared(center)
+                            .total_cmp(&b.pos.distance_squared(center))
+                    })
                     .map(|p| Vec2::new(p.pos.x, p.pos.y - 0.6))
-                    .unwrap_or_else(|| Vec2::new(cx, cy));
+                    .unwrap_or(center);
                 self.spawn_floating_text(text_pos, "ROOM CLEARED!", [110, 255, 165], 1.35);
                 self.pending_events.push(SimEvent::RoomCleared {
                     x: text_pos.x,
